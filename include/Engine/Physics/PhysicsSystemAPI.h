@@ -1,6 +1,7 @@
 #pragma once
 #include <Engine/Export.h>
 #include <Engine/Physics/PhysicsTypes.h>
+#include <Engine/Math/AABB.h>
 #include <Engine/Math/Vec3.h>
 #include <Engine/Math/Real.h>
 #include <Engine/Math/Quat.h>
@@ -44,6 +45,43 @@ namespace Zero
         ShapeID shape    = InvalidShapeID;
         Vec3    position = { 0.0f, 0.0f, 0.0f };
         Quat    rotation = Quat::Identity();
+    };
+
+    struct VolumeBox {
+        Vec3     center      = { 0.0f, 0.0f, 0.0f };
+        Vec3     halfExtents = { 0.5f, 0.5f, 0.5f };
+        uint32_t subId       = 0;
+    };
+
+    struct VolumeBoxSink {
+        void* context = nullptr;
+        void (*emit)(void* context, const VolumeBox& box) noexcept = nullptr;
+
+        void Emit(const VolumeBox& box) const noexcept {
+            if (emit)
+                emit(context, box);
+        }
+    };
+
+    struct VolumeRayHit {
+        Vec3     normal   = { 0.0f, 1.0f, 0.0f };
+        float    fraction = 1.0f;
+        uint32_t subId    = 0;
+    };
+
+    // Thread-safe generic volume collider provider (game-agnostic).
+    // Coordinates are in shape-local space relative to the owning body's position.
+    class ICustomVolumeCollider {
+    public:
+        virtual ~ICustomVolumeCollider() = default;
+
+        [[nodiscard]] virtual AABB GetLocalBounds() const noexcept = 0;
+        virtual void QuerySolidBoxes(const AABB& localBox, const VolumeBoxSink& sink) const noexcept = 0;
+        [[nodiscard]] virtual bool CastRay(const Vec3& origin,
+                                           const Vec3& dir,
+                                           VolumeRayHit& ioHit) const noexcept = 0;
+        [[nodiscard]] virtual Vec3 GetSurfaceNormal(uint32_t subId,
+                                                    const Vec3& localSurfacePos) const noexcept = 0;
     };
 
     struct BodyDesc {
@@ -171,6 +209,7 @@ namespace Zero
                                               std::span<const uint32_t> indices);
         [[nodiscard]] ShapeID CreateCompoundShape(std::span<const CompoundSubShape> subShapes,
                                                   bool mutableCompound = false);
+        [[nodiscard]] ShapeID CreateCustomVolumeShape(const ICustomVolumeCollider* provider);
         void DestroyShape(ShapeID shape);
         [[nodiscard]] bool IsShapeValid(ShapeID shape) const noexcept;
 
