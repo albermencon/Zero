@@ -647,3 +647,139 @@ TEST_CASE("Physics (Double Precision): Sub-millimeter resting contact and Raycas
     CHECK(ApproxEq(hit.position.y, worldPos.y + 0.5, 1e-3));
 }
 #endif
+
+namespace
+{
+    class MockFloorVolume final : public ICustomVolumeCollider
+    {
+    public:
+        [[nodiscard]] AABB GetLocalBounds() const noexcept override
+        {
+            return AABB{ Vec3{ -50.0f, -10.0f, -50.0f }, Vec3{ 50.0f, 50.0f, 50.0f } };
+        }
+
+        void QuerySolidBoxes(const AABB& localBox, const VolumeBoxSink& sink) const noexcept override
+        {
+            // Solid floor slab spanning y in [-2.0, 0.0], x/z in [-50, 50]
+            if (localBox.max.y >= -2.0f && localBox.min.y <= 0.0f &&
+                localBox.max.x >= -50.0f && localBox.min.x <= 50.0f &&
+                localBox.max.z >= -50.0f && localBox.min.z <= 50.0f)
+            {
+                sink.Emit(VolumeBox{
+                    Vec3{ 0.0f, -1.0f, 0.0f },
+                    Vec3{ 50.0f, 1.0f, 50.0f },
+                    0u
+                });
+            }
+        }
+
+        [[nodiscard]] bool CastRay(const Vec3& origin,
+                                   const Vec3& dir,
+                                   VolumeRayHit& ioHit) const noexcept override
+        {
+            // Intersect ray with top plane y = 0.0 from above
+            if (std::fabs(dir.y) < 1e-6f)
+                return false;
+
+            const float t = (0.0f - origin.y) / dir.y;
+            if (t < 0.0f || t >= ioHit.fraction)
+                return false;
+
+            const float hx = origin.x + dir.x * t;
+            const float hz = origin.z + dir.z * t;
+            if (hx < -50.0f || hx > 50.0f || hz < -50.0f || hz > 50.0f)
+                return false;
+
+            ioHit.fraction = t;
+            ioHit.normal   = (dir.y < 0.0f) ? Vec3{ 0.0f, 1.0f, 0.0f } : Vec3{ 0.0f, -1.0f, 0.0f };
+            ioHit.subId    = (dir.y < 0.0f) ? 0u : 1u;
+            return true;
+        }
+
+        [[nodiscard]] Vec3 GetSurfaceNormal(uint32_t subId, const Vec3&) const noexcept override
+        {
+            return (subId == 0u) ? Vec3{ 0.0f, 1.0f, 0.0f } : Vec3{ 0.0f, -1.0f, 0.0f };
+        }
+    };
+}
+
+TEST_CASE("Physics: CustomVolumeShape collision, raycast, and overlap")
+{
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    REQUIRE(world.Init(PhysicsWorldConfig::Default()));
+
+    MockFloorVolume volume;
+    const ShapeID volShape = world.CreateCustomVolumeShape(&volume);
+    REQUIRE(volShape.IsValid());
+
+    BodyDesc floorDesc;
+    floorDesc.motion   = MotionType::Static;
+    floorDesc.shape    = volShape;
+    floorDesc.position = RVec3{ Real(0.0), Real(0.0), Real(0.0) };
+    floorDesc.layer    = PhysicsLayer::Static;
+    floorDesc.userData = Entity{ 500 };
+    const BodyID floorBody = world.CreateBody(floorDesc);
+    REQUIRE(floorBody.IsValid());
+
+    const ShapeID boxShape = world.CreateBoxShape(Vec3{ 0.5f, 0.5f, 0.5f });
+    BodyDesc boxDesc;
+    boxDesc.motion   = MotionType::Dynamic;
+    boxDesc.shape    = boxShape;
+    boxDesc.position = RVec3{ Real(0.0), Real(3.0), Real(0.0) };
+    boxDesc.layer    = PhysicsLayer::Dynamic;
+    boxDesc.userData = Entity{ 501 };
+    const BodyID boxBody = world.CreateBody(boxDesc);
+    REQUIRE(boxBody.IsValid());
+
+    bool sawContact = false;
+    for (int i = 0; i < 120; ++i)
+    {
+        world.ClearContactEvents();
+        world.Step(1.0f / 60.0f, 1);
+        for (const auto& ev : world.GetContactEvents())
+        {
+            if ((ev.entityA == Entity{ 500 } && ev.entityB == Entity{ 501 }) ||
+                (ev.entityA == Entity{ 501 } && ev.entityB == Entity{ 500 }))
+            {
+                sawContact = true;
+            }
+        }
+    }
+
+    CHECK(sawContact);
+    const RVec3 boxPos = world.GetPosition(boxBody);
+    CHECK(boxPos.y >= Real(0.45));
+    CHECK(boxPos.y <= Real(0.56));
+
+    // Raycast against CustomVolumeShape
+    HitResult hit{};
+    const bool didHit = world.Raycast(
+        RVec3{ Real(5.0), Real(5.0), Real(5.0) },
+        Vec3{ 0.0f, -1.0f, 0.0f },
+        20.0f,
+        MakeMask(PhysicsLayer::Static),
+        hit);
+    REQUIRE(didHit);
+    CHECK(hit.bodyId == floorBody);
+    CHECK(hit.entity == Entity{ 500 });
+    CHECK(ApproxEq(hit.position.y, 0.0, 1e-3));
+    CHECK(ApproxEq(hit.normal.y, 1.0, 1e-3));
+
+    // OverlapBox against CustomVolumeShape
+    std::array<BodyID, 4> overlaps{};
+    const uint32_t ovCount = world.OverlapBox(
+        RVec3{ Real(5.0), Real(0.1), Real(5.0) },
+        Vec3{ 0.5f, 0.5f, 0.5f },
+        Quat::Identity(),
+        MakeMask(PhysicsLayer::Static),
+        overlaps);
+    REQUIRE(ovCount == 1);
+    CHECK(overlaps[0] == floorBody);
+
+    world.DestroyBody(boxBody);
+    world.DestroyBody(floorBody);
+    world.DestroyShape(boxShape);
+    world.DestroyShape(volShape);
+}

@@ -16,9 +16,16 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/Shape.h>
+#include <Jolt/Physics/Collision/Shape/ScaleHelpers.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/TransformedShape.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 
@@ -40,6 +47,8 @@ namespace Zero
     namespace
     {
         // Reference-counted Jolt global initialization
+
+        void RegisterCustomVolumeShape();
 
         std::mutex g_joltGlobalMutex;
         uint32_t   g_joltRefCount = 0;
@@ -80,6 +89,7 @@ namespace Zero
 
                 JPH::Factory::sInstance = new JPH::Factory();
                 JPH::RegisterTypes();
+                RegisterCustomVolumeShape();
             }
             ++g_joltRefCount;
         }
@@ -130,6 +140,473 @@ namespace Zero
         [[nodiscard]] inline Quat ToZero(const JPH::Quat& q) noexcept
         {
             return Quat{ q.GetX(), q.GetY(), q.GetZ(), q.GetW() };
+        }
+
+        class CustomVolumeShape final : public JPH::Shape
+        {
+        public:
+            JPH_OVERRIDE_NEW_DELETE
+
+            explicit CustomVolumeShape(const ICustomVolumeCollider* provider) noexcept
+                : JPH::Shape(JPH::EShapeType::User1, JPH::EShapeSubType::User1)
+                , m_provider(provider)
+            {
+            }
+
+            bool MustBeStatic() const override { return true; }
+
+            JPH::AABox GetLocalBounds() const override
+            {
+                if (!m_provider)
+                    return JPH::AABox(JPH::Vec3::sZero(), JPH::Vec3::sZero());
+
+                const AABB bounds = m_provider->GetLocalBounds();
+                const JPH::Vec3 bMin(
+                    std::min(bounds.min.x, bounds.max.x),
+                    std::min(bounds.min.y, bounds.max.y),
+                    std::min(bounds.min.z, bounds.max.z));
+                const JPH::Vec3 bMax(
+                    std::max(bounds.min.x, bounds.max.x),
+                    std::max(bounds.min.y, bounds.max.y),
+                    std::max(bounds.min.z, bounds.max.z));
+                return JPH::AABox(bMin, bMax);
+            }
+
+            JPH::uint GetSubShapeIDBitsRecursive() const override
+            {
+                return kSubShapeBits;
+            }
+
+            float GetInnerRadius() const override
+            {
+                return 0.0f;
+            }
+
+            JPH::MassProperties GetMassProperties() const override
+            {
+                return JPH::MassProperties();
+            }
+
+            const JPH::PhysicsMaterial* GetMaterial(const JPH::SubShapeID&) const override
+            {
+                return JPH::PhysicsMaterial::sDefault;
+            }
+
+            JPH::Vec3 GetSurfaceNormal(const JPH::SubShapeID& inSubShapeID,
+                                       JPH::Vec3Arg inLocalSurfacePosition) const override
+            {
+                if (!m_provider)
+                    return JPH::Vec3::sAxisY();
+
+                JPH::SubShapeID remainder;
+                const uint32_t subId = inSubShapeID.PopID(kSubShapeBits, remainder);
+                const Vec3 n = m_provider->GetSurfaceNormal(
+                    subId,
+                    ToZero(inLocalSurfacePosition));
+                const float lenSq = n.LengthSquared();
+                if (lenSq < 1e-12f)
+                    return JPH::Vec3::sAxisY();
+                return ToJolt(n / std::sqrt(lenSq));
+            }
+
+            void GetSubmergedVolume(JPH::Mat44Arg,
+                                    JPH::Vec3Arg,
+                                    const JPH::Plane&,
+                                    float& outTotalVolume,
+                                    float& outSubmergedVolume,
+                                    JPH::Vec3& outCenterOfBuoyancy
+#ifdef JPH_DEBUG_RENDERER
+                                    , JPH::RVec3Arg
+#endif
+                                    ) const override
+            {
+                outTotalVolume      = 0.0f;
+                outSubmergedVolume  = 0.0f;
+                outCenterOfBuoyancy = JPH::Vec3::sZero();
+            }
+
+#ifdef JPH_DEBUG_RENDERER
+            void Draw(JPH::DebugRenderer*,
+                      JPH::RMat44Arg,
+                      JPH::Vec3Arg,
+                      JPH::ColorArg,
+                      bool,
+                      bool) const override
+            {
+            }
+#endif
+
+            bool CastRay(const JPH::RayCast& inRay,
+                         const JPH::SubShapeIDCreator& inSubShapeIDCreator,
+                         JPH::RayCastResult& ioHit) const override
+            {
+                if (!m_provider)
+                    return false;
+
+                VolumeRayHit hit;
+                hit.fraction = ioHit.mFraction;
+                if (!m_provider->CastRay(ToZero(inRay.mOrigin), ToZero(inRay.mDirection), hit))
+                    return false;
+
+                if (hit.fraction < ioHit.mFraction)
+                {
+                    ioHit.mFraction    = hit.fraction;
+                    ioHit.mSubShapeID2 = PushSubID(inSubShapeIDCreator, hit.subId).GetID();
+                    return true;
+                }
+                return false;
+            }
+
+            void CastRay(const JPH::RayCast& inRay,
+                         const JPH::RayCastSettings& inRayCastSettings,
+                         const JPH::SubShapeIDCreator& inSubShapeIDCreator,
+                         JPH::CastRayCollector& ioCollector,
+                         const JPH::ShapeFilter& inShapeFilter) const override
+            {
+                if (!m_provider || !inShapeFilter.ShouldCollide(this, inSubShapeIDCreator.GetID()))
+                    return;
+
+                const float maxFrac = ioCollector.GetPositiveEarlyOutFraction();
+                VolumeRayHit hit;
+                hit.fraction = std::min(maxFrac, 1.0f);
+                if (!m_provider->CastRay(ToZero(inRay.mOrigin), ToZero(inRay.mDirection), hit))
+                    return;
+
+                if (!inRayCastSettings.mTreatConvexAsSolid && hit.fraction <= 0.0f)
+                    return;
+
+                if (hit.fraction < maxFrac)
+                {
+                    JPH::RayCastResult res;
+                    res.mBodyID      = JPH::TransformedShape::sGetBodyID(ioCollector.GetContext());
+                    res.mFraction    = std::max(0.0f, hit.fraction);
+                    res.mSubShapeID2 = PushSubID(inSubShapeIDCreator, hit.subId).GetID();
+                    ioCollector.AddHit(res);
+                }
+            }
+
+            void CollidePoint(JPH::Vec3Arg inPoint,
+                              const JPH::SubShapeIDCreator& inSubShapeIDCreator,
+                              JPH::CollidePointCollector& ioCollector,
+                              const JPH::ShapeFilter& inShapeFilter) const override
+            {
+                if (!m_provider || !inShapeFilter.ShouldCollide(this, inSubShapeIDCreator.GetID()))
+                    return;
+
+                struct PointCtx
+                {
+                    const CustomVolumeShape*      self;
+                    JPH::Vec3                     point;
+                    const JPH::SubShapeIDCreator* creator;
+                    JPH::CollidePointCollector*   collector;
+                    const JPH::ShapeFilter*       filter;
+                } ctx{ this, inPoint, &inSubShapeIDCreator, &ioCollector, &inShapeFilter };
+
+                const Vec3 p = ToZero(inPoint);
+                const AABB queryBox{
+                    Vec3{ p.x - 1e-4f, p.y - 1e-4f, p.z - 1e-4f },
+                    Vec3{ p.x + 1e-4f, p.y + 1e-4f, p.z + 1e-4f }
+                };
+
+                VolumeBoxSink sink;
+                sink.context = &ctx;
+                sink.emit = [](void* raw, const VolumeBox& box) noexcept
+                {
+                    auto* c = static_cast<PointCtx*>(raw);
+                    if (c->collector->ShouldEarlyOut())
+                        return;
+
+                    const JPH::Vec3 diff = (c->point - ToJolt(box.center)).Abs();
+                    if (diff.GetX() <= box.halfExtents.x &&
+                        diff.GetY() <= box.halfExtents.y &&
+                        diff.GetZ() <= box.halfExtents.z)
+                    {
+                        const JPH::SubShapeID subId = PushSubID(*c->creator, box.subId).GetID();
+                        if (c->filter->ShouldCollide(c->self, subId))
+                        {
+                            c->collector->AddHit({
+                                JPH::TransformedShape::sGetBodyID(c->collector->GetContext()),
+                                subId
+                            });
+                        }
+                    }
+                };
+
+                m_provider->QuerySolidBoxes(queryBox, sink);
+            }
+
+            void CollideSoftBodyVertices(JPH::Mat44Arg,
+                                         JPH::Vec3Arg,
+                                         const JPH::CollideSoftBodyVertexIterator&,
+                                         JPH::uint,
+                                         int) const override
+            {
+            }
+
+            void GetTrianglesStart(GetTrianglesContext&,
+                                   const JPH::AABox&,
+                                   JPH::Vec3Arg,
+                                   JPH::QuatArg,
+                                   JPH::Vec3Arg) const override
+            {
+            }
+
+            int GetTrianglesNext(GetTrianglesContext&,
+                                 int,
+                                 JPH::Float3*,
+                                 const JPH::PhysicsMaterial**) const override
+            {
+                return 0;
+            }
+
+            Stats GetStats() const override
+            {
+                return Stats(sizeof(*this), 0);
+            }
+
+            float GetVolume() const override
+            {
+                return 0.0f;
+            }
+
+            bool IsValidScale(JPH::Vec3Arg inScale) const override
+            {
+                return !JPH::ScaleHelpers::IsZeroScale(inScale);
+            }
+
+            static void sRegister()
+            {
+                JPH::ShapeFunctions& f = JPH::ShapeFunctions::sGet(JPH::EShapeSubType::User1);
+                f.mConstruct = nullptr;
+                f.mColor     = JPH::Color::sGreen;
+
+                for (JPH::EShapeSubType s : JPH::sConvexSubShapeTypes)
+                {
+                    JPH::CollisionDispatch::sRegisterCollideShape(
+                        s, JPH::EShapeSubType::User1, &sCollideShapeVsVolume);
+                    JPH::CollisionDispatch::sRegisterCollideShape(
+                        JPH::EShapeSubType::User1, s, &JPH::CollisionDispatch::sReversedCollideShape);
+
+                    JPH::CollisionDispatch::sRegisterCastShape(
+                        s, JPH::EShapeSubType::User1, &sCastShapeVsVolume);
+                    JPH::CollisionDispatch::sRegisterCastShape(
+                        JPH::EShapeSubType::User1, s, &JPH::CollisionDispatch::sReversedCastShape);
+                }
+
+                JPH::CollisionDispatch::sRegisterCollideShape(
+                    JPH::EShapeSubType::User1, JPH::EShapeSubType::User1, &sCollideNoOp);
+                JPH::CollisionDispatch::sRegisterCastShape(
+                    JPH::EShapeSubType::User1, JPH::EShapeSubType::User1, &sCastNoOp);
+            }
+
+        private:
+            static constexpr JPH::uint kSubShapeBits = 24;
+
+            static JPH::SubShapeIDCreator PushSubID(const JPH::SubShapeIDCreator& creator,
+                                                    uint32_t subId) noexcept
+            {
+                const JPH::uint written = creator.GetNumBitsWritten();
+                if (written >= JPH::SubShapeID::MaxBits)
+                    return creator;
+                const JPH::uint bits   = std::min<JPH::uint>(kSubShapeBits, JPH::SubShapeID::MaxBits - written);
+                const JPH::uint masked = (bits == 32) ? subId : (subId & ((1u << bits) - 1u));
+                return creator.PushID(masked, bits);
+            }
+
+            static void sCollideNoOp(const JPH::Shape*, const JPH::Shape*,
+                                     JPH::Vec3Arg, JPH::Vec3Arg,
+                                     JPH::Mat44Arg, JPH::Mat44Arg,
+                                     const JPH::SubShapeIDCreator&, const JPH::SubShapeIDCreator&,
+                                     const JPH::CollideShapeSettings&,
+                                     JPH::CollideShapeCollector&,
+                                     const JPH::ShapeFilter&)
+            {
+            }
+
+            static void sCastNoOp(const JPH::ShapeCast&, const JPH::ShapeCastSettings&,
+                                  const JPH::Shape*, JPH::Vec3Arg, const JPH::ShapeFilter&,
+                                  JPH::Mat44Arg, const JPH::SubShapeIDCreator&,
+                                  const JPH::SubShapeIDCreator&, JPH::CastShapeCollector&)
+            {
+            }
+
+            static AABB UnscaleBox(const JPH::AABox& box, JPH::Vec3Arg scale) noexcept
+            {
+                const JPH::Vec3 invScale = JPH::Vec3::sReplicate(1.0f) / scale;
+                const JPH::Vec3 a = box.mMin * invScale;
+                const JPH::Vec3 b = box.mMax * invScale;
+                const JPH::Vec3 lo = JPH::Vec3::sMin(a, b);
+                const JPH::Vec3 hi = JPH::Vec3::sMax(a, b);
+                return AABB{ ToZero(lo), ToZero(hi) };
+            }
+
+            static void sCollideShapeVsVolume(const JPH::Shape* inShape1,
+                                              const JPH::Shape* inShape2,
+                                              JPH::Vec3Arg inScale1,
+                                              JPH::Vec3Arg inScale2,
+                                              JPH::Mat44Arg inCenterOfMassTransform1,
+                                              JPH::Mat44Arg inCenterOfMassTransform2,
+                                              const JPH::SubShapeIDCreator& inSubShapeIDCreator1,
+                                              const JPH::SubShapeIDCreator& inSubShapeIDCreator2,
+                                              const JPH::CollideShapeSettings& inCollideShapeSettings,
+                                              JPH::CollideShapeCollector& ioCollector,
+                                              const JPH::ShapeFilter& inShapeFilter)
+            {
+                JPH_ASSERT(inShape2->GetSubType() == JPH::EShapeSubType::User1);
+                const auto* volShape = static_cast<const CustomVolumeShape*>(inShape2);
+                if (!volShape->m_provider || ioCollector.ShouldEarlyOut())
+                    return;
+
+                const JPH::Mat44 invT2 = inCenterOfMassTransform2.InversedRotationTranslation();
+                const JPH::Mat44 t1In2 = invT2 * inCenterOfMassTransform1;
+                JPH::AABox bounds1In2  = inShape1->GetWorldSpaceBounds(t1In2, inScale1);
+                bounds1In2.ExpandBy(JPH::Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance + 1e-3f));
+
+                const AABB queryBox = UnscaleBox(bounds1In2, inScale2);
+                const JPH::Vec3 absScale2 = inScale2.Abs();
+
+                struct CollideCtx
+                {
+                    const JPH::Shape*               shape1;
+                    JPH::Vec3                       scale1;
+                    JPH::Vec3                       scale2;
+                    JPH::Vec3                       absScale2;
+                    JPH::Mat44                      t1;
+                    JPH::Mat44                      t2;
+                    const JPH::SubShapeIDCreator*   creator1;
+                    const JPH::SubShapeIDCreator*   creator2;
+                    const JPH::CollideShapeSettings* settings;
+                    JPH::CollideShapeCollector*     collector;
+                    const JPH::ShapeFilter*         filter;
+                } ctx{
+                    inShape1, inScale1, inScale2, absScale2,
+                    inCenterOfMassTransform1, inCenterOfMassTransform2,
+                    &inSubShapeIDCreator1, &inSubShapeIDCreator2,
+                    &inCollideShapeSettings, &ioCollector, &inShapeFilter
+                };
+
+                VolumeBoxSink sink;
+                sink.context = &ctx;
+                sink.emit = [](void* raw, const VolumeBox& box) noexcept
+                {
+                    auto* c = static_cast<CollideCtx*>(raw);
+                    if (c->collector->ShouldEarlyOut())
+                        return;
+
+                    const float hx = std::max(std::fabs(box.halfExtents.x) * c->absScale2.GetX(), 1e-4f);
+                    const float hy = std::max(std::fabs(box.halfExtents.y) * c->absScale2.GetY(), 1e-4f);
+                    const float hz = std::max(std::fabs(box.halfExtents.z) * c->absScale2.GetZ(), 1e-4f);
+                    const float minExt = std::min({ hx, hy, hz });
+                    const float convexRadius = std::min(JPH::cDefaultConvexRadius, minExt * 0.25f);
+
+                    JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
+                    voxelBox.SetEmbedded();
+
+                    const JPH::Vec3 localPos = ToJolt(box.center) * c->scale2;
+                    const JPH::Mat44 boxTransform = c->t2 * JPH::Mat44::sTranslation(localPos);
+                    const JPH::SubShapeIDCreator subCreator2 = PushSubID(*c->creator2, box.subId);
+
+                    JPH::CollisionDispatch::sCollideShapeVsShape(
+                        c->shape1,
+                        &voxelBox,
+                        c->scale1,
+                        JPH::Vec3::sReplicate(1.0f),
+                        c->t1,
+                        boxTransform,
+                        *c->creator1,
+                        subCreator2,
+                        *c->settings,
+                        *c->collector,
+                        *c->filter);
+                };
+
+                volShape->m_provider->QuerySolidBoxes(queryBox, sink);
+            }
+
+            static void sCastShapeVsVolume(const JPH::ShapeCast& inShapeCast,
+                                           const JPH::ShapeCastSettings& inShapeCastSettings,
+                                           const JPH::Shape* inShape,
+                                           JPH::Vec3Arg inScale,
+                                           const JPH::ShapeFilter& inShapeFilter,
+                                           JPH::Mat44Arg inCenterOfMassTransform2,
+                                           const JPH::SubShapeIDCreator& inSubShapeIDCreator1,
+                                           const JPH::SubShapeIDCreator& inSubShapeIDCreator2,
+                                           JPH::CastShapeCollector& ioCollector)
+            {
+                JPH_ASSERT(inShape->GetSubType() == JPH::EShapeSubType::User1);
+                const auto* volShape = static_cast<const CustomVolumeShape*>(inShape);
+                if (!volShape->m_provider || ioCollector.ShouldEarlyOut())
+                    return;
+
+                JPH::AABox sweptBounds = inShapeCast.mShapeWorldBounds;
+                sweptBounds.Encapsulate(JPH::AABox(
+                    inShapeCast.mShapeWorldBounds.mMin + inShapeCast.mDirection,
+                    inShapeCast.mShapeWorldBounds.mMax + inShapeCast.mDirection));
+                sweptBounds.ExpandBy(JPH::Vec3::sReplicate(1e-3f));
+
+                const AABB queryBox = UnscaleBox(sweptBounds, inScale);
+                const JPH::Vec3 absScale2 = inScale.Abs();
+
+                struct CastCtx
+                {
+                    const JPH::ShapeCast*         cast;
+                    const JPH::ShapeCastSettings* settings;
+                    JPH::Vec3                     scale2;
+                    JPH::Vec3                     absScale2;
+                    const JPH::ShapeFilter*       filter;
+                    JPH::Mat44                    t2;
+                    const JPH::SubShapeIDCreator* creator1;
+                    const JPH::SubShapeIDCreator* creator2;
+                    JPH::CastShapeCollector*      collector;
+                } ctx{
+                    &inShapeCast, &inShapeCastSettings, inScale, absScale2,
+                    &inShapeFilter, inCenterOfMassTransform2,
+                    &inSubShapeIDCreator1, &inSubShapeIDCreator2, &ioCollector
+                };
+
+                VolumeBoxSink sink;
+                sink.context = &ctx;
+                sink.emit = [](void* raw, const VolumeBox& box) noexcept
+                {
+                    auto* c = static_cast<CastCtx*>(raw);
+                    if (c->collector->ShouldEarlyOut())
+                        return;
+
+                    const float hx = std::max(std::fabs(box.halfExtents.x) * c->absScale2.GetX(), 1e-4f);
+                    const float hy = std::max(std::fabs(box.halfExtents.y) * c->absScale2.GetY(), 1e-4f);
+                    const float hz = std::max(std::fabs(box.halfExtents.z) * c->absScale2.GetZ(), 1e-4f);
+                    const float minExt = std::min({ hx, hy, hz });
+                    const float convexRadius = std::min(JPH::cDefaultConvexRadius, minExt * 0.25f);
+
+                    JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
+                    voxelBox.SetEmbedded();
+
+                    const JPH::Vec3 localPos = ToJolt(box.center) * c->scale2;
+                    const JPH::ShapeCast localCast = c->cast->PostTranslated(-localPos);
+                    const JPH::Mat44 boxTransform = c->t2 * JPH::Mat44::sTranslation(localPos);
+                    const JPH::SubShapeIDCreator subCreator2 = PushSubID(*c->creator2, box.subId);
+
+                    JPH::CollisionDispatch::sCastShapeVsShapeLocalSpace(
+                        localCast,
+                        *c->settings,
+                        &voxelBox,
+                        JPH::Vec3::sReplicate(1.0f),
+                        *c->filter,
+                        boxTransform,
+                        *c->creator1,
+                        subCreator2,
+                        *c->collector);
+                };
+
+                volShape->m_provider->QuerySolidBoxes(queryBox, sink);
+            }
+
+            const ICustomVolumeCollider* m_provider = nullptr;
+        };
+
+        void RegisterCustomVolumeShape()
+        {
+            CustomVolumeShape::sRegister();
         }
 
         [[nodiscard]] inline JPH::BodyID ToJolt(BodyID id) noexcept
@@ -1061,6 +1538,15 @@ namespace Zero
             }
             return m_impl->RegisterShape(res.Get());
         }
+    }
+
+    ShapeID PhysicsWorld::CreateCustomVolumeShape(const ICustomVolumeCollider* provider)
+    {
+        if (!IsInitialized() || !provider)
+            return InvalidShapeID;
+
+        JPH::RefConst<JPH::Shape> shape = new CustomVolumeShape(provider);
+        return m_impl->RegisterShape(std::move(shape));
     }
 
     void PhysicsWorld::DestroyShape(ShapeID shape)
