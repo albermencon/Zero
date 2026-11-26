@@ -658,19 +658,35 @@ namespace
             return AABB{ Vec3{ -50.0f, -10.0f, -50.0f }, Vec3{ 50.0f, 50.0f, 50.0f } };
         }
 
-        void QuerySolidBoxes(const AABB& localBox, const VolumeBoxSink& sink) const noexcept override
+        [[nodiscard]] bool QueryOccupancy(int32_t minX,
+                                          int32_t minY,
+                                          int32_t minZ,
+                                          uint32_t sizeX,
+                                          uint32_t sizeY,
+                                          uint32_t sizeZ,
+                                          uint64_t* outColumns) const noexcept override
         {
-            // Solid floor slab spanning y in [-2.0, 0.0], x/z in [-50, 50]
-            if (localBox.max.y >= -2.0f && localBox.min.y <= 0.0f &&
-                localBox.max.x >= -50.0f && localBox.min.x <= 50.0f &&
-                localBox.max.z >= -50.0f && localBox.min.z <= 50.0f)
+            // Solid floor cells spanning y in [-2, -1] (world y in [-2.0, 0.0)), x/z in [-50, 49]
+            const int32_t x0 = std::max(minX, -50);
+            const int32_t x1 = std::min(minX + static_cast<int32_t>(sizeX), 50);
+            const int32_t y0 = std::max(minY, -2);
+            const int32_t y1 = std::min(minY + static_cast<int32_t>(sizeY), 0);
+            const int32_t z0 = std::max(minZ, -50);
+            const int32_t z1 = std::min(minZ + static_cast<int32_t>(sizeZ), 50);
+            if (x0 >= x1 || y0 >= y1 || z0 >= z1)
+                return false;
+
+            const uint32_t countY = static_cast<uint32_t>(y1 - y0);
+            const uint64_t yMask  = ((countY == 64u) ? ~0ULL : ((1ULL << countY) - 1ULL))
+                                  << static_cast<uint32_t>(y0 - minY);
+            for (int32_t z = z0; z < z1; ++z)
             {
-                sink.Emit(VolumeBox{
-                    Vec3{ 0.0f, -1.0f, 0.0f },
-                    Vec3{ 50.0f, 1.0f, 50.0f },
-                    0u
-                });
+                const uint32_t dz = static_cast<uint32_t>(z - minZ);
+                uint64_t* row = outColumns + dz * sizeX;
+                for (int32_t x = x0; x < x1; ++x)
+                    row[static_cast<uint32_t>(x - minX)] |= yMask;
             }
+            return true;
         }
 
         [[nodiscard]] bool CastRay(const Vec3& origin,
@@ -782,4 +798,527 @@ TEST_CASE("Physics: CustomVolumeShape collision, raycast, and overlap")
     world.DestroyBody(floorBody);
     world.DestroyShape(boxShape);
     world.DestroyShape(volShape);
+}
+
+TEST_CASE("Physics: AllowedDOFs::TranslationOnly and SetGravityFactor")
+{
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    REQUIRE(world.Init(PhysicsWorldConfig::Default()));
+
+    const ShapeID floorShape = world.CreateBoxShape(Vec3{ 20.0f, 0.5f, 20.0f });
+    BodyDesc floorDesc;
+    floorDesc.motion   = MotionType::Static;
+    floorDesc.shape    = floorShape;
+    floorDesc.position = RVec3{ Real(0.0), Real(-0.5), Real(0.0) };
+    floorDesc.layer    = PhysicsLayer::Static;
+    const BodyID floorBody = world.CreateBody(floorDesc);
+    REQUIRE(floorBody.IsValid());
+
+    const ShapeID capShape = world.CreateCapsuleShape(0.55f, 0.35f);
+    BodyDesc capDesc;
+    capDesc.motion      = MotionType::Dynamic;
+    capDesc.shape       = capShape;
+    capDesc.position    = RVec3{ Real(0.0), Real(2.0), Real(0.0) };
+    capDesc.layer       = PhysicsLayer::Dynamic;
+    capDesc.allowedDOFs = AllowedDOFs::TranslationOnly;
+    const BodyID capBody = world.CreateBody(capDesc);
+    REQUIRE(capBody.IsValid());
+
+    // Zero gravity keeps capsule hovering
+    world.SetGravityFactor(capBody, 0.0f);
+    for (int i = 0; i < 30; ++i)
+        world.Step(1.0f / 60.0f, 1);
+    CHECK(ApproxEq(static_cast<double>(world.GetPosition(capBody).y), 2.0, 1e-4));
+
+    // Re-enable gravity and apply horizontal push; rotation must remain identity
+    world.SetGravityFactor(capBody, 1.0f);
+    world.SetLinearVelocity(capBody, Vec3{ 3.0f, 0.0f, 0.0f });
+    for (int i = 0; i < 90; ++i)
+        world.Step(1.0f / 60.0f, 1);
+
+    const RVec3 pos = world.GetPosition(capBody);
+    const Quat  rot = world.GetRotation(capBody);
+    CHECK(pos.x > Real(1.0));
+    CHECK(pos.y >= Real(0.85));
+    CHECK(pos.y <= Real(0.95));
+    CHECK(ApproxEq(rot.x, 0.0, 1e-4));
+    CHECK(ApproxEq(rot.y, 0.0, 1e-4));
+    CHECK(ApproxEq(rot.z, 0.0, 1e-4));
+    CHECK(ApproxEq(std::fabs(rot.w), 1.0, 1e-4));
+
+    world.DestroyBody(capBody);
+    world.DestroyBody(floorBody);
+    world.DestroyShape(capShape);
+    world.DestroyShape(floorShape);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Option 2: ColliderComponent layout, Scheduler order, PhysicsWorld counters,
+//    Custom / CustomWithProxy sync, runtime switching, and RaycastCombined
+// ---------------------------------------------------------------------------
+TEST_CASE("Physics: ColliderComponent PhysicsSolver layout and factory defaults")
+{
+    static_assert(sizeof(ColliderComponent) == 56);
+    static_assert(alignof(ColliderComponent) == 4);
+
+    constexpr ColliderComponent defBox = ColliderComponent::Box(Vec3{ 1.0f, 1.0f, 1.0f });
+    CHECK(defBox.solver == PhysicsSolver::Default);
+
+    constexpr ColliderComponent cusCap = ColliderComponent::Capsule(
+        0.55f, 0.35f, MotionType::Dynamic, PhysicsLayer::Dynamic, PhysicsSolver::Custom);
+    CHECK(cusCap.solver == PhysicsSolver::Custom);
+
+    constexpr ColliderComponent proxySph = ColliderComponent::Sphere(
+        0.5f, MotionType::Kinematic, PhysicsLayer::Kinematic, PhysicsSolver::CustomWithProxy);
+    CHECK(proxySph.solver == PhysicsSolver::CustomWithProxy);
+
+    constexpr ColliderComponent cusShape = ColliderComponent::FromShape(
+        InvalidShapeID, MotionType::Dynamic, PhysicsLayer::Dynamic, PhysicsSolver::Custom);
+    CHECK(cusShape.solver == PhysicsSolver::Custom);
+}
+
+TEST_CASE("Physics: Scheduler orders FixedStep systems by SystemDescriptor::order")
+{
+    ScopedPoolInit poolGuard(2);
+
+    std::vector<int> trace;
+
+    // Intentionally register PostStep (+100), Custom (0), PreStep (-100) out of order
+    SystemDescriptor postDesc;
+    postDesc.name                  = "Post";
+    postDesc.phase                 = SchedulePhase::FixedStep;
+    postDesc.affinity              = ThreadAffinity::MainThread;
+    postDesc.order                 = ScheduleOrder::PostPhysicsSync;
+    postDesc.access.reads          = MaskOf<TransformComponent, RigidBodyComponent>();
+    postDesc.access.writes         = MaskOf<TransformComponent, RigidBodyComponent>();
+    postDesc.access.resourceWrites = ResourceBit::PhysicsWorld;
+    postDesc.execute               = [&](EcsRegistry&, EcsCommandQueue&, float, uint64_t) {
+        trace.push_back(100);
+    };
+
+    SystemDescriptor customA;
+    customA.name          = "CustomA";
+    customA.phase         = SchedulePhase::FixedStep;
+    customA.affinity      = ThreadAffinity::MainThread;
+    customA.order         = ScheduleOrder::CustomSolver;
+    customA.access.reads  = MaskOf<TransformComponent, RigidBodyComponent>();
+    customA.access.writes = MaskOf<TransformComponent, RigidBodyComponent>();
+    customA.execute       = [&](EcsRegistry&, EcsCommandQueue&, float, uint64_t) {
+        trace.push_back(1);
+    };
+
+    SystemDescriptor customB;
+    customB.name          = "CustomB";
+    customB.phase         = SchedulePhase::FixedStep;
+    customB.affinity      = ThreadAffinity::MainThread;
+    customB.order         = ScheduleOrder::CustomSolver;
+    customB.access.reads  = MaskOf<TransformComponent, RigidBodyComponent>();
+    customB.access.writes = MaskOf<TransformComponent, RigidBodyComponent>();
+    customB.execute       = [&](EcsRegistry&, EcsCommandQueue&, float, uint64_t) {
+        trace.push_back(2);
+    };
+
+    SystemDescriptor preDesc;
+    preDesc.name                  = "Pre";
+    preDesc.phase                 = SchedulePhase::FixedStep;
+    preDesc.affinity              = ThreadAffinity::MainThread;
+    preDesc.order                 = ScheduleOrder::PrePhysicsSync;
+    preDesc.access.reads          = MaskOf<TransformComponent, RigidBodyComponent>();
+    preDesc.access.writes         = MaskOf<PreviousTransformComponent, RigidBodyComponent>();
+    preDesc.access.resourceWrites = ResourceBit::PhysicsWorld;
+    preDesc.execute               = [&](EcsRegistry&, EcsCommandQueue&, float, uint64_t) {
+        trace.push_back(-100);
+    };
+
+    std::vector<SystemDescriptor> descs = { postDesc, customA, customB, preDesc };
+    const PhaseSchedule schedule = BuildPhaseSchedule(descs);
+    const auto& fixedLayers = schedule.LayersFor(SchedulePhase::FixedStep);
+    REQUIRE(fixedLayers.size() == 4);
+
+    EcsRegistry reg;
+    EcsCommandQueue q;
+    DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), 1.0f / 60.0f);
+
+    REQUIRE(trace.size() == 4);
+    CHECK(trace[0] == -100);
+    CHECK(trace[1] == 1);
+    CHECK(trace[2] == 2);
+    CHECK(trace[3] == 100);
+}
+
+TEST_CASE("Physics: PhysicsWorld simulatable body counts and broadphase dirty tracking")
+{
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    REQUIRE(world.Init(PhysicsWorldConfig::Default()));
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(!world.IsBroadPhaseDirty());
+
+    const ShapeID boxShape = world.CreateBoxShape(Vec3{ 0.5f, 0.5f, 0.5f });
+
+    BodyDesc staticDesc;
+    staticDesc.motion = MotionType::Static;
+    staticDesc.shape  = boxShape;
+    staticDesc.layer  = PhysicsLayer::Static;
+    const BodyID staticId = world.CreateBody(staticDesc, true);
+    REQUIRE(staticId.IsValid());
+    CHECK(world.GetBodyCount() == 1);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(world.IsBroadPhaseDirty());
+    CHECK(world.GetBodyMotionType(staticId) == MotionType::Static);
+
+    world.OptimizeBroadPhase();
+    CHECK(!world.IsBroadPhaseDirty());
+
+    world.SetPositionAndRotation(staticId, RVec3{ Real(1.0), Real(0.0), Real(0.0) }, Quat::Identity(), false);
+    CHECK(world.IsBroadPhaseDirty());
+    world.OptimizeBroadPhase();
+    CHECK(!world.IsBroadPhaseDirty());
+
+    BodyDesc dynDesc;
+    dynDesc.motion = MotionType::Dynamic;
+    dynDesc.shape  = boxShape;
+    dynDesc.layer  = PhysicsLayer::Dynamic;
+    const BodyID unaddedDyn = world.CreateBody(dynDesc, false);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(world.GetBodyMotionType(unaddedDyn) == MotionType::Dynamic);
+
+    world.AddBody(unaddedDyn, true);
+    CHECK(world.GetSimulatableBodyCount() == 1);
+    CHECK(world.IsBroadPhaseDirty());
+
+    world.Step(1.0f / 60.0f, 1);
+    CHECK(!world.IsBroadPhaseDirty());
+
+    world.RemoveBody(unaddedDyn);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(world.IsBroadPhaseDirty()); // staticId is still in world
+
+    world.DestroyBody(unaddedDyn);
+    world.DestroyBody(staticId);
+    CHECK(world.GetBodyCount() == 0);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(!world.IsBroadPhaseDirty());
+
+    // Batch helpers
+    std::array<BodyDesc, 3> batchDescs{};
+    for (auto& d : batchDescs)
+    {
+        d.motion = MotionType::Kinematic;
+        d.shape  = boxShape;
+        d.layer  = PhysicsLayer::Kinematic;
+    }
+    std::array<BodyID, 3> batchIds{};
+    REQUIRE(world.CreateBodies(batchDescs, batchIds) == 3);
+    CHECK(world.GetSimulatableBodyCount() == 3);
+    world.RemoveBodies(std::span<const BodyID>(batchIds.data(), 2));
+    CHECK(world.GetSimulatableBodyCount() == 1);
+    world.AddBodies(std::span<const BodyID>(batchIds.data(), 2));
+    CHECK(world.GetSimulatableBodyCount() == 3);
+    world.DestroyBodies(batchIds);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(!world.IsBroadPhaseDirty());
+
+    world.DestroyShape(boxShape);
+}
+
+TEST_CASE("Physics: PhysicsSyncSystem PreStep/PostStep bypasses backend for PhysicsSolver::Custom")
+{
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    REQUIRE(world.Init(PhysicsWorldConfig::Default()));
+
+    // Static environment body still allowed in world for raycasts
+    const ShapeID floorShape = world.CreateBoxShape(Vec3{ 20.0f, 0.5f, 20.0f });
+    BodyDesc floorDesc;
+    floorDesc.motion = MotionType::Static;
+    floorDesc.shape  = floorShape;
+    floorDesc.layer  = PhysicsLayer::Static;
+    (void)world.CreateBody(floorDesc, true);
+
+    EcsRegistry reg;
+    EcsCommandQueue q;
+    PhysicsSyncSystem physSync(world);
+
+    bool customRan = false;
+    SystemDescriptor customSolver;
+    customSolver.name          = "TestCustomSolver";
+    customSolver.phase         = SchedulePhase::FixedStep;
+    customSolver.affinity      = ThreadAffinity::MainThread;
+    customSolver.order         = ScheduleOrder::CustomSolver;
+    customSolver.access.reads  = MaskOf<TransformComponent, RigidBodyComponent, ColliderComponent>();
+    customSolver.access.writes = MaskOf<TransformComponent, RigidBodyComponent>();
+    customSolver.execute       = [&](EcsRegistry& r, EcsCommandQueue&, float dt, uint64_t epoch) {
+        customRan = true;
+        auto tfWrite = r.Pool<TransformComponent>().WriteView(epoch, WriteSource::Physics);
+        auto rbWrite = r.Pool<RigidBodyComponent>().WriteView(epoch, WriteSource::Physics);
+        for (uint32_t i = 0; i < tfWrite.Count(); ++i)
+        {
+            tfWrite.data[i].position.x += static_cast<Real>(rbWrite.data[i].linearVelocity.x * dt);
+            tfWrite.MarkDirty(i);
+        }
+    };
+
+    std::vector<SystemDescriptor> descs = {
+        physSync.PreStepDescriptor(),
+        customSolver,
+        physSync.PostStepDescriptor()
+    };
+    const PhaseSchedule schedule = BuildPhaseSchedule(descs);
+
+    Entity e = reg.CreateEntity();
+    const TransformComponent initTf{ RVec3{ Real(0.0), Real(2.0), Real(0.0) }, Quat::Identity(), Vec3{ 1.0f } };
+    reg.AddComponent(e, initTf, q);
+    reg.AddComponent(e, PreviousTransformComponent::FromTransform(initTf), q);
+    reg.AddComponent(e, RigidBodyComponent{ Vec3{ 6.0f, 0.0f, 0.0f }, 1.0f, Vec3{}, kInvalidBodyID }, q);
+    reg.AddComponent(e, ColliderComponent::Box(Vec3{ 0.5f }, MotionType::Dynamic, PhysicsLayer::Dynamic, PhysicsSolver::Custom), q);
+    reg.FlushCommands(q);
+
+    constexpr float kDt = 1.0f / 60.0f;
+    DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), kDt);
+    reg.FlushCommands(q);
+
+    CHECK(customRan);
+    CHECK(world.GetBodyCount() == 1);
+    CHECK(world.GetSimulatableBodyCount() == 0);
+    CHECK(!world.IsBroadPhaseDirty()); // PostStep called OptimizeBroadPhase() once
+
+    const auto* rb   = reg.Pool<RigidBodyComponent>().Get(Index(e));
+    const auto* tf   = reg.Pool<TransformComponent>().Get(Index(e));
+    const auto* prev = reg.Pool<PreviousTransformComponent>().Get(Index(e));
+    REQUIRE(rb != nullptr);
+    REQUIRE(tf != nullptr);
+    REQUIRE(prev != nullptr);
+    CHECK(rb->bodyId.IsInvalid());
+    CHECK(ApproxEq(prev->position.x, 0.0, 1e-5));
+    CHECK(ApproxEq(tf->position.x, 0.1, 1e-4));
+    CHECK(reg.Pool<TransformComponent>().ModifiedSourceOf(Index(e)) == WriteSource::Physics);
+
+    world.DestroyShape(floorShape);
+}
+
+TEST_CASE("Physics: CustomWithProxy pushes Default dynamic body and triggers in same substep + runtime solver switch")
+{
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    auto cfg = PhysicsWorldConfig::Default();
+    cfg.gravity = Vec3{ 0.0f, 0.0f, 0.0f };
+    REQUIRE(world.Init(cfg));
+
+    EcsRegistry reg;
+    EcsCommandQueue q;
+    PhysicsSyncSystem physSync(world);
+
+    bool moveCustomProxy = true;
+    SystemDescriptor customSolver;
+    customSolver.name          = "TestProxyCustomSolver";
+    customSolver.phase         = SchedulePhase::FixedStep;
+    customSolver.affinity      = ThreadAffinity::MainThread;
+    customSolver.order         = ScheduleOrder::CustomSolver;
+    customSolver.access.reads  = MaskOf<TransformComponent, ColliderComponent>();
+    customSolver.access.writes = MaskOf<TransformComponent>();
+    customSolver.execute       = [&](EcsRegistry& r, EcsCommandQueue&, float dt, uint64_t epoch) {
+        if (!moveCustomProxy)
+            return;
+        auto tfWrite      = r.Pool<TransformComponent>().WriteView(epoch, WriteSource::Physics);
+        const auto* cols  = r.TryPool<ColliderComponent>();
+        for (uint32_t i = 0; i < tfWrite.Count(); ++i)
+        {
+            const ColliderComponent* col = cols ? cols->Get(tfWrite.entities[i]) : nullptr;
+            if (col && col->solver == PhysicsSolver::CustomWithProxy)
+            {
+                tfWrite.data[i].position.x += static_cast<Real>(12.0f * dt);
+                tfWrite.MarkDirty(i);
+            }
+        }
+    };
+
+    std::vector<SystemDescriptor> descs = {
+        physSync.TeardownDescriptor(SchedulePhase::PrePhysics),
+        physSync.PreStepDescriptor(),
+        customSolver,
+        physSync.PostStepDescriptor(),
+        physSync.TeardownDescriptor(SchedulePhase::RenderSync)
+    };
+    const PhaseSchedule schedule = BuildPhaseSchedule(descs);
+
+    // CustomWithProxy pusher starting at x = -1.2 (touches crate at x = 0.0 within a few steps)
+    Entity proxyEnt = reg.CreateEntity();
+    reg.AddComponent(proxyEnt, TransformComponent{
+        RVec3{ Real(-1.2), Real(0.5), Real(0.0) }, Quat::Identity(), Vec3{ 1.0f }
+    }, q);
+    reg.AddComponent(proxyEnt, RigidBodyComponent{ Vec3{}, 1.0f, Vec3{}, kInvalidBodyID }, q);
+    reg.AddComponent(proxyEnt, ColliderComponent::Box(
+        Vec3{ 0.5f }, MotionType::Dynamic, PhysicsLayer::Kinematic, PhysicsSolver::CustomWithProxy), q);
+
+    // Default dynamic crate at x = 0.0
+    Entity crateEnt = reg.CreateEntity();
+    reg.AddComponent(crateEnt, TransformComponent{
+        RVec3{ Real(0.0), Real(0.5), Real(0.0) }, Quat::Identity(), Vec3{ 1.0f }
+    }, q);
+    reg.AddComponent(crateEnt, RigidBodyComponent{ Vec3{}, 1.0f, Vec3{}, kInvalidBodyID }, q);
+    auto crateCol = ColliderComponent::Box(Vec3{ 0.5f }, MotionType::Dynamic, PhysicsLayer::Dynamic, PhysicsSolver::Default);
+    crateCol.allowSleeping = false;
+    reg.AddComponent(crateEnt, crateCol, q);
+
+    // Static sensor trigger overlapping path at x = 0.5
+    Entity sensorEnt = reg.CreateEntity();
+    reg.AddComponent(sensorEnt, TransformComponent{
+        RVec3{ Real(-0.3), Real(0.5), Real(0.0) }, Quat::Identity(), Vec3{ 1.0f }
+    }, q);
+    reg.AddComponent(sensorEnt, RigidBodyComponent{ Vec3{}, 0.0f, Vec3{}, kInvalidBodyID }, q);
+    auto sensorCol = ColliderComponent::Box(Vec3{ 0.2f, 0.5f, 0.5f }, MotionType::Static, PhysicsLayer::Trigger, PhysicsSolver::Default);
+    sensorCol.isSensor = true;
+    reg.AddComponent(sensorEnt, sensorCol, q);
+
+    reg.FlushCommands(q);
+
+    constexpr float kDt = 1.0f / 60.0f;
+    bool sawTriggerEnter = false;
+    for (int step = 0; step < 15; ++step)
+    {
+        world.ClearContactEvents();
+        DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), kDt);
+        reg.FlushCommands(q);
+        for (const auto& ev : world.GetContactEvents())
+        {
+            if (ev.type == ContactType::TriggerEnter &&
+                ((ev.entityA == proxyEnt && ev.entityB == sensorEnt) ||
+                 (ev.entityA == sensorEnt && ev.entityB == proxyEnt)))
+            {
+                sawTriggerEnter = true;
+            }
+        }
+    }
+
+    const BodyID proxyBodyId = reg.Pool<RigidBodyComponent>().Get(Index(proxyEnt))->bodyId;
+    REQUIRE(proxyBodyId.IsValid());
+    CHECK(world.GetBodyMotionType(proxyBodyId) == MotionType::Kinematic);
+    CHECK(sawTriggerEnter);
+    CHECK(reg.Pool<TransformComponent>().Get(Index(crateEnt))->position.x > Real(0.1));
+
+    // Verify stationary CustomWithProxy does NOT drift due to stale kinematic velocity
+    moveCustomProxy = false;
+    const Real stoppedProxyX = reg.Pool<TransformComponent>().Get(Index(proxyEnt))->position.x;
+    for (int step = 0; step < 5; ++step)
+    {
+        world.ClearContactEvents();
+        DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), kDt);
+        reg.FlushCommands(q);
+    }
+    CHECK(ApproxEq(world.GetPosition(proxyBodyId).x, stoppedProxyX, 1e-4));
+
+    // Runtime solver switches: CustomWithProxy -> Custom -> Default (Dynamic)
+    {
+        const uint64_t gpEpoch = reg.AdvanceEpoch();
+        auto colRef = reg.Pool<ColliderComponent>().GetMutable(Index(proxyEnt), gpEpoch, WriteSource::Gameplay);
+        colRef->solver = PhysicsSolver::Custom;
+    }
+    DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), kDt);
+    reg.FlushCommands(q);
+    CHECK(reg.Pool<RigidBodyComponent>().Get(Index(proxyEnt))->bodyId.IsInvalid());
+
+    {
+        const uint64_t gpEpoch = reg.AdvanceEpoch();
+        auto colRef = reg.Pool<ColliderComponent>().GetMutable(Index(proxyEnt), gpEpoch, WriteSource::Gameplay);
+        colRef->solver = PhysicsSolver::Default;
+        colRef->motion = MotionType::Dynamic;
+        colRef->layer  = PhysicsLayer::Dynamic;
+    }
+    DispatchPhase(schedule, SchedulePhase::FixedStep, reg, q, BlockingThreadPool::Get(), kDt);
+    reg.FlushCommands(q);
+    const BodyID switchedDynId = reg.Pool<RigidBodyComponent>().Get(Index(proxyEnt))->bodyId;
+    REQUIRE(switchedDynId.IsValid());
+    CHECK(world.GetBodyMotionType(switchedDynId) == MotionType::Dynamic);
+}
+
+TEST_CASE("Physics: ICustomSpatialProvider + RaycastCombined picks closest hit across backend and custom entities")
+{
+    class MockSpatialProvider final : public ICustomSpatialProvider
+    {
+    public:
+        Entity targetEntity = Entity{ 999 };
+        float  hitDist      = 3.0f;
+
+        [[nodiscard]] bool Raycast(const RVec3& origin,
+                                   const Vec3& dir,
+                                   float maxDist,
+                                   LayerMask layerMask,
+                                   CustomSpatialHit& outHit) const noexcept override
+        {
+            if ((layerMask & MakeMask(PhysicsLayer::Dynamic)) == 0 || maxDist < hitDist)
+                return false;
+            outHit.entity     = targetEntity;
+            outHit.fraction   = hitDist / maxDist;
+            outHit.distance   = hitDist;
+            outHit.position   = origin + RVec3{
+                static_cast<Real>(dir.x * hitDist),
+                static_cast<Real>(dir.y * hitDist),
+                static_cast<Real>(dir.z * hitDist)
+            };
+            outHit.normal     = Vec3{ 0.0f, 1.0f, 0.0f };
+            outHit.subShapeId = 42u;
+            return true;
+        }
+
+        [[nodiscard]] uint32_t OverlapSphere(const RVec3&, float, LayerMask, std::span<Entity>) const noexcept override
+        {
+            return 0;
+        }
+
+        [[nodiscard]] uint32_t OverlapBox(const RVec3&, const Vec3&, const Quat&, LayerMask, std::span<Entity>) const noexcept override
+        {
+            return 0;
+        }
+    };
+
+    ScopedPoolInit poolGuard(2);
+
+    PhysicsWorld world;
+    REQUIRE(world.Init(PhysicsWorldConfig::Default()));
+
+    const ShapeID boxShape = world.CreateBoxShape(Vec3{ 0.5f, 0.5f, 0.5f });
+    BodyDesc boxDesc;
+    boxDesc.motion   = MotionType::Static;
+    boxDesc.shape    = boxShape;
+    boxDesc.position = RVec3{ Real(0.0), Real(0.0), Real(10.0) };
+    boxDesc.layer    = PhysicsLayer::Static;
+    boxDesc.userData = Entity{ 111 };
+    const BodyID boxId = world.CreateBody(boxDesc, true);
+
+    MockSpatialProvider provider;
+    world.SetCustomSpatialProvider(&provider);
+    CHECK(world.GetCustomSpatialProvider() == &provider);
+
+    // Custom hit at z=3.0 beats backend box at z=10.0 (9.5m away)
+    HitResult hit{};
+    REQUIRE(world.RaycastCombined(
+        RVec3{ Real(0.0), Real(0.0), Real(0.0) },
+        Vec3{ 0.0f, 0.0f, 1.0f },
+        20.0f,
+        kAllLayersMask,
+        hit));
+    CHECK(hit.bodyId == InvalidBodyID);
+    CHECK(hit.entity == Entity{ 999 });
+    CHECK(ApproxEq(hit.distance, 3.0, 1e-4));
+
+    // When custom hit is farther (15m > 9.5m), backend body wins
+    provider.hitDist = 15.0f;
+    REQUIRE(world.RaycastCombined(
+        RVec3{ Real(0.0), Real(0.0), Real(0.0) },
+        Vec3{ 0.0f, 0.0f, 1.0f },
+        20.0f,
+        kAllLayersMask,
+        hit));
+    CHECK(hit.bodyId == boxId);
+    CHECK(hit.entity == Entity{ 111 });
+
+    world.SetCustomSpatialProvider(nullptr);
+    world.DestroyBody(boxId);
+    world.DestroyShape(boxShape);
 }

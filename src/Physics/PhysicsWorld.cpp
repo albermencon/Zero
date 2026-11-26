@@ -33,9 +33,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -293,46 +295,22 @@ namespace Zero
                 if (!m_provider || !inShapeFilter.ShouldCollide(this, inSubShapeIDCreator.GetID()))
                     return;
 
-                struct PointCtx
+                const int32_t vx = static_cast<int32_t>(std::floor(inPoint.GetX()));
+                const int32_t vy = static_cast<int32_t>(std::floor(inPoint.GetY()));
+                const int32_t vz = static_cast<int32_t>(std::floor(inPoint.GetZ()));
+
+                uint64_t col = 0;
+                if (!m_provider->QueryOccupancy(vx, vy, vz, 1u, 1u, 1u, &col) || (col & 1ULL) == 0)
+                    return;
+
+                const JPH::SubShapeID subId = PushSubID(inSubShapeIDCreator, EncodeCellSubId(vx, vy, vz)).GetID();
+                if (inShapeFilter.ShouldCollide(this, subId))
                 {
-                    const CustomVolumeShape*      self;
-                    JPH::Vec3                     point;
-                    const JPH::SubShapeIDCreator* creator;
-                    JPH::CollidePointCollector*   collector;
-                    const JPH::ShapeFilter*       filter;
-                } ctx{ this, inPoint, &inSubShapeIDCreator, &ioCollector, &inShapeFilter };
-
-                const Vec3 p = ToZero(inPoint);
-                const AABB queryBox{
-                    Vec3{ p.x - 1e-4f, p.y - 1e-4f, p.z - 1e-4f },
-                    Vec3{ p.x + 1e-4f, p.y + 1e-4f, p.z + 1e-4f }
-                };
-
-                VolumeBoxSink sink;
-                sink.context = &ctx;
-                sink.emit = [](void* raw, const VolumeBox& box) noexcept
-                {
-                    auto* c = static_cast<PointCtx*>(raw);
-                    if (c->collector->ShouldEarlyOut())
-                        return;
-
-                    const JPH::Vec3 diff = (c->point - ToJolt(box.center)).Abs();
-                    if (diff.GetX() <= box.halfExtents.x &&
-                        diff.GetY() <= box.halfExtents.y &&
-                        diff.GetZ() <= box.halfExtents.z)
-                    {
-                        const JPH::SubShapeID subId = PushSubID(*c->creator, box.subId).GetID();
-                        if (c->filter->ShouldCollide(c->self, subId))
-                        {
-                            c->collector->AddHit({
-                                JPH::TransformedShape::sGetBodyID(c->collector->GetContext()),
-                                subId
-                            });
-                        }
-                    }
-                };
-
-                m_provider->QuerySolidBoxes(queryBox, sink);
+                    ioCollector.AddHit({
+                        JPH::TransformedShape::sGetBodyID(ioCollector.GetContext()),
+                        subId
+                    });
+                }
             }
 
             void CollideSoftBodyVertices(JPH::Mat44Arg,
@@ -440,6 +418,463 @@ namespace Zero
                 return AABB{ ToZero(lo), ToZero(hi) };
             }
 
+            static constexpr uint32_t kTileX = 16;
+            static constexpr uint32_t kTileZ = 16;
+            static constexpr uint32_t kTileY = 64;
+
+            [[nodiscard]] static inline uint32_t EncodeCellSubId(int32_t x, int32_t y, int32_t z) noexcept
+            {
+                return 6u
+                     | ((static_cast<uint32_t>(x) & 0x7Fu) << 3)
+                     | ((static_cast<uint32_t>(z) & 0x7Fu) << 10)
+                     | ((static_cast<uint32_t>(y) & 0x7Fu) << 17);
+            }
+
+            [[nodiscard]] static inline bool HasOccupancyBit(const uint64_t* cols,
+                                                             uint32_t sizeX,
+                                                             uint32_t sizeY,
+                                                             uint32_t sizeZ,
+                                                             int32_t dx,
+                                                             int32_t dy,
+                                                             int32_t dz) noexcept
+            {
+                if (dx < 0 || dy < 0 || dz < 0)
+                    return false;
+                const uint32_t ux = static_cast<uint32_t>(dx);
+                const uint32_t uy = static_cast<uint32_t>(dy);
+                const uint32_t uz = static_cast<uint32_t>(dz);
+                if (ux >= sizeX || uy >= sizeY || uz >= sizeZ)
+                    return false;
+                return (cols[uz * sizeX + ux] & (1ULL << uy)) != 0;
+            }
+
+            static void PopulateVoxelSupportingFace(int32_t vx,
+                                                    int32_t vy,
+                                                    int32_t vz,
+                                                    const JPH::Vec3& localNormal,
+                                                    JPH::Mat44Arg t2,
+                                                    JPH::CollideShapeResult::Face& outFace) noexcept
+            {
+                const float x0 = static_cast<float>(vx);
+                const float x1 = static_cast<float>(vx + 1);
+                const float y0 = static_cast<float>(vy);
+                const float y1 = static_cast<float>(vy + 1);
+                const float z0 = static_cast<float>(vz);
+                const float z1 = static_cast<float>(vz + 1);
+
+                const float ax = std::fabs(localNormal.GetX());
+                const float ay = std::fabs(localNormal.GetY());
+                const float az = std::fabs(localNormal.GetZ());
+
+                outFace.resize(4);
+                if (ay >= ax && ay >= az)
+                {
+                    const float fy = (localNormal.GetY() >= 0.0f) ? y1 : y0;
+                    outFace[0] = t2 * JPH::Vec3(x0, fy, z0);
+                    outFace[1] = t2 * JPH::Vec3(x0, fy, z1);
+                    outFace[2] = t2 * JPH::Vec3(x1, fy, z1);
+                    outFace[3] = t2 * JPH::Vec3(x1, fy, z0);
+                }
+                else if (ax >= az)
+                {
+                    const float fx = (localNormal.GetX() >= 0.0f) ? x1 : x0;
+                    outFace[0] = t2 * JPH::Vec3(fx, y0, z0);
+                    outFace[1] = t2 * JPH::Vec3(fx, y1, z0);
+                    outFace[2] = t2 * JPH::Vec3(fx, y1, z1);
+                    outFace[3] = t2 * JPH::Vec3(fx, y0, z1);
+                }
+                else
+                {
+                    const float fz = (localNormal.GetZ() >= 0.0f) ? z1 : z0;
+                    outFace[0] = t2 * JPH::Vec3(x0, y0, fz);
+                    outFace[1] = t2 * JPH::Vec3(x1, y0, fz);
+                    outFace[2] = t2 * JPH::Vec3(x1, y1, fz);
+                    outFace[3] = t2 * JPH::Vec3(x0, y1, fz);
+                }
+            }
+
+            static void EmitSphereOrCapsuleVoxelHit(const CustomVolumeShape* volShape,
+                                                    const JPH::Shape* shape1,
+                                                    JPH::Vec3Arg scale1,
+                                                    JPH::Mat44Arg t1,
+                                                    JPH::Mat44Arg t2,
+                                                    const JPH::SubShapeIDCreator& creator1,
+                                                    const JPH::SubShapeIDCreator& creator2,
+                                                    const JPH::CollideShapeSettings& settings,
+                                                    JPH::CollideShapeCollector& collector,
+                                                    const JPH::ShapeFilter& filter,
+                                                    const uint64_t* cols,
+                                                    uint32_t sizeX,
+                                                    uint32_t sizeY,
+                                                    uint32_t sizeZ,
+                                                    int32_t tileMinX,
+                                                    int32_t tileMinY,
+                                                    int32_t tileMinZ,
+                                                    int32_t dx,
+                                                    int32_t dy,
+                                                    int32_t dz,
+                                                    float refX,
+                                                    float refY,
+                                                    float refZ,
+                                                    float boxX,
+                                                    float boxY,
+                                                    float boxZ,
+                                                    float radius,
+                                                    float maxDistSq) noexcept
+            {
+                float ddx = refX - boxX;
+                float ddy = refY - boxY;
+                float ddz = refZ - boxZ;
+
+                const int32_t vx = tileMinX + dx;
+                const int32_t vy = tileMinY + dy;
+                const int32_t vz = tileMinZ + dz;
+
+                const float rawDistSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                JPH::Vec3 localNormal;
+                JPH::Vec3 pOn2(boxX, boxY, boxZ);
+                float dist = 0.0f;
+
+                if (rawDistSq > 1e-12f)
+                {
+                    // Active-edge suppression against solid neighbors sharing an internal face
+                    if ((ddx > 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx + 1, dy, dz)) ||
+                        (ddx < 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx - 1, dy, dz)))
+                    {
+                        ddx = 0.0f;
+                    }
+                    if ((ddy > 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy + 1, dz)) ||
+                        (ddy < 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy - 1, dz)))
+                    {
+                        ddy = 0.0f;
+                    }
+                    if ((ddz > 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy, dz + 1)) ||
+                        (ddz < 0.0f && HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy, dz - 1)))
+                    {
+                        ddz = 0.0f;
+                    }
+
+                    const float distSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                    if (distSq <= 1e-12f || distSq > maxDistSq)
+                        return;
+
+                    dist = std::sqrt(distSq);
+                    const float invD = 1.0f / dist;
+                    localNormal = JPH::Vec3(ddx * invD, ddy * invD, ddz * invD);
+                }
+                else
+                {
+                    // Reference center lies inside voxel: resolve out through nearest exposed face
+                    const float x0 = static_cast<float>(vx);
+                    const float y0 = static_cast<float>(vy);
+                    const float z0 = static_cast<float>(vz);
+                    const float cand[6] = {
+                        (x0 + 1.0f) - refX,
+                        refX - x0,
+                        (y0 + 1.0f) - refY,
+                        refY - y0,
+                        (z0 + 1.0f) - refZ,
+                        refZ - z0
+                    };
+                    const bool blocked[6] = {
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx + 1, dy, dz),
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx - 1, dy, dz),
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy + 1, dz),
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy - 1, dz),
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy, dz + 1),
+                        HasOccupancyBit(cols, sizeX, sizeY, sizeZ, dx, dy, dz - 1)
+                    };
+
+                    int bestAxis = -1;
+                    float bestPen = 1e9f;
+                    for (int a = 0; a < 6; ++a)
+                    {
+                        if (!blocked[a] && cand[a] < bestPen)
+                        {
+                            bestPen = cand[a];
+                            bestAxis = a;
+                        }
+                    }
+                    if (bestAxis < 0)
+                    {
+                        for (int a = 0; a < 6; ++a)
+                        {
+                            if (cand[a] < bestPen)
+                            {
+                                bestPen = cand[a];
+                                bestAxis = a;
+                            }
+                        }
+                    }
+
+                    dist = -bestPen;
+                    static constexpr float kAxisNormals[6][3] = {
+                        {  1.0f,  0.0f,  0.0f },
+                        { -1.0f,  0.0f,  0.0f },
+                        {  0.0f,  1.0f,  0.0f },
+                        {  0.0f, -1.0f,  0.0f },
+                        {  0.0f,  0.0f,  1.0f },
+                        {  0.0f,  0.0f, -1.0f }
+                    };
+                    localNormal = JPH::Vec3(kAxisNormals[bestAxis][0], kAxisNormals[bestAxis][1], kAxisNormals[bestAxis][2]);
+                    pOn2 = JPH::Vec3(refX, refY, refZ) + localNormal * bestPen;
+                }
+
+                const float penDepth = radius - dist;
+                if (penDepth < -settings.mMaxSeparationDistance)
+                    return;
+
+                const JPH::SubShapeID subId2 = PushSubID(creator2, EncodeCellSubId(vx, vy, vz)).GetID();
+                if (!filter.ShouldCollide(volShape, subId2))
+                    return;
+
+                const JPH::Vec3 pOn1Local(refX - localNormal.GetX() * radius,
+                                          refY - localNormal.GetY() * radius,
+                                          refZ - localNormal.GetZ() * radius);
+                const JPH::Vec3 penAxisLocal = -localNormal;
+
+                const JPH::Vec3 wP1 = t2 * pOn1Local;
+                const JPH::Vec3 wP2 = t2 * pOn2;
+                const JPH::Vec3 wPenAxis = t2.Multiply3x3(penAxisLocal);
+
+                JPH::CollideShapeResult result(
+                    wP1,
+                    wP2,
+                    wPenAxis,
+                    penDepth,
+                    creator1.GetID(),
+                    subId2,
+                    JPH::TransformedShape::sGetBodyID(collector.GetContext()));
+
+                if (settings.mCollectFacesMode == JPH::ECollectFacesMode::CollectFaces)
+                {
+                    if (shape1->GetSubType() != JPH::EShapeSubType::Sphere)
+                    {
+                        const JPH::Vec3 dirInShape1 = t1.Multiply3x3Transposed(-wPenAxis) / scale1;
+                        shape1->GetSupportingFace(JPH::SubShapeID(), dirInShape1, scale1, t1, result.mShape1Face);
+                    }
+                    PopulateVoxelSupportingFace(vx, vy, vz, localNormal, t2, result.mShape2Face);
+                }
+
+                collector.AddHit(result);
+            }
+
+            static void CollideAxisAlignedBoxVsOccupancy(const CustomVolumeShape* volShape,
+                                                         const JPH::BoxShape* boxShape,
+                                                         JPH::Vec3Arg scale1,
+                                                         JPH::Mat44Arg t1,
+                                                         JPH::Mat44Arg t2,
+                                                         const JPH::SubShapeIDCreator& creator1,
+                                                         const JPH::SubShapeIDCreator& creator2,
+                                                         const JPH::CollideShapeSettings& settings,
+                                                         JPH::CollideShapeCollector& collector,
+                                                         const JPH::ShapeFilter& filter,
+                                                         const uint64_t* cols,
+                                                         uint32_t sizeX,
+                                                         uint32_t sizeY,
+                                                         uint32_t sizeZ,
+                                                         int32_t tileMinX,
+                                                         int32_t tileMinY,
+                                                         int32_t tileMinZ,
+                                                         const JPH::Vec3& bMin,
+                                                         const JPH::Vec3& bMax) noexcept
+            {
+                const float sep = settings.mMaxSeparationDistance;
+                const bool collectFaces = (settings.mCollectFacesMode == JPH::ECollectFacesMode::CollectFaces);
+
+                for (uint32_t dz = 0; dz < sizeZ && !collector.ShouldEarlyOut(); ++dz)
+                {
+                    const int32_t vz = tileMinZ + static_cast<int32_t>(dz);
+                    const float z0 = static_cast<float>(vz);
+                    const float z1 = z0 + 1.0f;
+                    const float penPosZ = z1 - bMin.GetZ();
+                    const float penNegZ = bMax.GetZ() - z0;
+                    if (penPosZ < -sep || penNegZ < -sep)
+                        continue;
+
+                    for (uint32_t dx = 0; dx < sizeX && !collector.ShouldEarlyOut(); ++dx)
+                    {
+                        uint64_t c = cols[dz * sizeX + dx];
+                        if (c == 0)
+                            continue;
+
+                        const int32_t vx = tileMinX + static_cast<int32_t>(dx);
+                        const float x0 = static_cast<float>(vx);
+                        const float x1 = x0 + 1.0f;
+                        const float penPosX = x1 - bMin.GetX();
+                        const float penNegX = bMax.GetX() - x0;
+                        if (penPosX < -sep || penNegX < -sep)
+                            continue;
+
+                        while (c != 0 && !collector.ShouldEarlyOut())
+                        {
+                            const uint32_t dy = static_cast<uint32_t>(std::countr_zero(c));
+                            c &= c - 1ULL;
+
+                            const int32_t vy = tileMinY + static_cast<int32_t>(dy);
+                            const float y0 = static_cast<float>(vy);
+                            const float y1 = y0 + 1.0f;
+                            const float penPosY = y1 - bMin.GetY();
+                            const float penNegY = bMax.GetY() - y0;
+                            if (penPosY < -sep || penNegY < -sep)
+                                continue;
+
+                            const float pens[6] = { penPosX, penNegX, penPosY, penNegY, penPosZ, penNegZ };
+                            const bool blocked[6] = {
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx) + 1, static_cast<int32_t>(dy), static_cast<int32_t>(dz)),
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx) - 1, static_cast<int32_t>(dy), static_cast<int32_t>(dz)),
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx), static_cast<int32_t>(dy) + 1, static_cast<int32_t>(dz)),
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx), static_cast<int32_t>(dy) - 1, static_cast<int32_t>(dz)),
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx), static_cast<int32_t>(dy), static_cast<int32_t>(dz) + 1),
+                                HasOccupancyBit(cols, sizeX, sizeY, sizeZ, static_cast<int32_t>(dx), static_cast<int32_t>(dy), static_cast<int32_t>(dz) - 1)
+                            };
+
+                            int bestAxis = -1;
+                            float bestPen = 1e9f;
+                            for (int a = 0; a < 6; ++a)
+                            {
+                                if (!blocked[a] && pens[a] < bestPen)
+                                {
+                                    bestPen = pens[a];
+                                    bestAxis = a;
+                                }
+                            }
+                            if (bestAxis < 0 || bestPen < -sep)
+                                continue;
+
+                            const JPH::SubShapeID subId2 = PushSubID(creator2, EncodeCellSubId(vx, vy, vz)).GetID();
+                            if (!filter.ShouldCollide(volShape, subId2))
+                                continue;
+
+                            static constexpr float kAxisNormals[6][3] = {
+                                {  1.0f,  0.0f,  0.0f },
+                                { -1.0f,  0.0f,  0.0f },
+                                {  0.0f,  1.0f,  0.0f },
+                                {  0.0f, -1.0f,  0.0f },
+                                {  0.0f,  0.0f,  1.0f },
+                                {  0.0f,  0.0f, -1.0f }
+                            };
+                            const JPH::Vec3 localNormal(kAxisNormals[bestAxis][0], kAxisNormals[bestAxis][1], kAxisNormals[bestAxis][2]);
+
+                            const float cx = 0.5f * (std::max(bMin.GetX(), x0) + std::min(bMax.GetX(), x1));
+                            const float cy = 0.5f * (std::max(bMin.GetY(), y0) + std::min(bMax.GetY(), y1));
+                            const float cz = 0.5f * (std::max(bMin.GetZ(), z0) + std::min(bMax.GetZ(), z1));
+
+                            JPH::Vec3 p1(cx, cy, cz);
+                            JPH::Vec3 p2(cx, cy, cz);
+                            switch (bestAxis)
+                            {
+                                case 0: p1.SetX(bMin.GetX()); p2.SetX(x1); break;
+                                case 1: p1.SetX(bMax.GetX()); p2.SetX(x0); break;
+                                case 2: p1.SetY(bMin.GetY()); p2.SetY(y1); break;
+                                case 3: p1.SetY(bMax.GetY()); p2.SetY(y0); break;
+                                case 4: p1.SetZ(bMin.GetZ()); p2.SetZ(z1); break;
+                                case 5: p1.SetZ(bMax.GetZ()); p2.SetZ(z0); break;
+                            }
+
+                            const JPH::Vec3 wP1 = t2 * p1;
+                            const JPH::Vec3 wP2 = t2 * p2;
+                            const JPH::Vec3 wPenAxis = t2.Multiply3x3(-localNormal);
+
+                            JPH::CollideShapeResult result(
+                                wP1,
+                                wP2,
+                                wPenAxis,
+                                bestPen,
+                                creator1.GetID(),
+                                subId2,
+                                JPH::TransformedShape::sGetBodyID(collector.GetContext()));
+
+                            if (collectFaces)
+                            {
+                                const JPH::Vec3 dirInShape1 = t1.Multiply3x3Transposed(-wPenAxis) / scale1;
+                                boxShape->GetSupportingFace(JPH::SubShapeID(), dirInShape1, scale1, t1, result.mShape1Face);
+                                PopulateVoxelSupportingFace(vx, vy, vz, localNormal, t2, result.mShape2Face);
+                            }
+
+                            collector.AddHit(result);
+                        }
+                    }
+                }
+            }
+
+            static void CollideOccupancyMergedBoxes(uint64_t* cols,
+                                                    uint32_t sizeX,
+                                                    uint32_t sizeY,
+                                                    uint32_t sizeZ,
+                                                    int32_t tileMinX,
+                                                    int32_t tileMinY,
+                                                    int32_t tileMinZ,
+                                                    const JPH::Shape* shape1,
+                                                    JPH::Vec3Arg scale1,
+                                                    JPH::Vec3Arg scale2,
+                                                    JPH::Vec3Arg absScale2,
+                                                    JPH::Mat44Arg t1,
+                                                    JPH::Mat44Arg t2,
+                                                    const JPH::SubShapeIDCreator& creator1,
+                                                    const JPH::SubShapeIDCreator& creator2,
+                                                    const JPH::CollideShapeSettings& settings,
+                                                    JPH::CollideShapeCollector& collector,
+                                                    const JPH::ShapeFilter& filter) noexcept
+            {
+                (void)sizeY;
+                for (uint32_t dz = 0; dz < sizeZ && !collector.ShouldEarlyOut(); ++dz)
+                {
+                    for (uint32_t dx = 0; dx < sizeX && !collector.ShouldEarlyOut(); ++dx)
+                    {
+                        uint64_t c = cols[dz * sizeX + dx];
+                        while (c != 0)
+                        {
+                            const uint32_t y0 = static_cast<uint32_t>(std::countr_zero(c));
+                            const uint32_t h  = static_cast<uint32_t>(std::countr_one(c >> y0));
+                            const uint64_t yMask = (h == 64u) ? ~0ULL : (((1ULL << h) - 1ULL) << y0);
+
+                            uint32_t dx1 = dx + 1u;
+                            while (dx1 < sizeX && (cols[dz * sizeX + dx1] & yMask) == yMask)
+                            {
+                                cols[dz * sizeX + dx1] &= ~yMask;
+                                ++dx1;
+                            }
+
+                            c &= ~yMask;
+
+                            const float hx = std::max(0.5f * static_cast<float>(dx1 - dx) * absScale2.GetX(), 1e-4f);
+                            const float hy = std::max(0.5f * static_cast<float>(h) * absScale2.GetY(), 1e-4f);
+                            const float hz = std::max(0.5f * absScale2.GetZ(), 1e-4f);
+                            const float minExt = std::min({ hx, hy, hz });
+                            const float convexRadius = std::min(JPH::cDefaultConvexRadius, minExt * 0.25f);
+
+                            JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
+                            voxelBox.SetEmbedded();
+
+                            const JPH::Vec3 localCenter(
+                                static_cast<float>(tileMinX) + 0.5f * static_cast<float>(dx + dx1),
+                                static_cast<float>(tileMinY) + static_cast<float>(y0) + 0.5f * static_cast<float>(h),
+                                static_cast<float>(tileMinZ) + static_cast<float>(dz) + 0.5f);
+                            const JPH::Vec3 localPos = localCenter * scale2;
+                            const JPH::Mat44 boxTransform = t2 * JPH::Mat44::sTranslation(localPos);
+                            const JPH::SubShapeIDCreator subCreator2 = PushSubID(
+                                creator2, EncodeCellSubId(tileMinX + static_cast<int32_t>(dx),
+                                                          tileMinY + static_cast<int32_t>(y0),
+                                                          tileMinZ + static_cast<int32_t>(dz)));
+
+                            JPH::CollisionDispatch::sCollideShapeVsShape(
+                                shape1,
+                                &voxelBox,
+                                scale1,
+                                JPH::Vec3::sReplicate(1.0f),
+                                t1,
+                                boxTransform,
+                                creator1,
+                                subCreator2,
+                                settings,
+                                collector,
+                                filter);
+                        }
+                    }
+                }
+            }
+
             static void sCollideShapeVsVolume(const JPH::Shape* inShape1,
                                               const JPH::Shape* inShape2,
                                               JPH::Vec3Arg inScale1,
@@ -463,64 +898,222 @@ namespace Zero
                 bounds1In2.ExpandBy(JPH::Vec3::sReplicate(inCollideShapeSettings.mMaxSeparationDistance + 1e-3f));
 
                 const AABB queryBox = UnscaleBox(bounds1In2, inScale2);
+                const int32_t minX = static_cast<int32_t>(std::floor(queryBox.min.x));
+                const int32_t minY = static_cast<int32_t>(std::floor(queryBox.min.y));
+                const int32_t minZ = static_cast<int32_t>(std::floor(queryBox.min.z));
+                const int32_t maxX = static_cast<int32_t>(std::floor(queryBox.max.x));
+                const int32_t maxY = static_cast<int32_t>(std::floor(queryBox.max.y));
+                const int32_t maxZ = static_cast<int32_t>(std::floor(queryBox.max.z));
+                if (maxX < minX || maxY < minY || maxZ < minZ)
+                    return;
+
                 const JPH::Vec3 absScale2 = inScale2.Abs();
+                const bool unitVolumeScale = (std::fabs(inScale2.GetX() - 1.0f) < 1e-5f) &&
+                                             (std::fabs(inScale2.GetY() - 1.0f) < 1e-5f) &&
+                                             (std::fabs(inScale2.GetZ() - 1.0f) < 1e-5f);
 
-                struct CollideCtx
+                const JPH::EShapeSubType sub1 = inShape1->GetSubType();
+                const bool isSphere = unitVolumeScale && (sub1 == JPH::EShapeSubType::Sphere);
+                bool isUprightCapsule = false;
+                bool isAlignedBox = false;
+                float capRadius = 0.0f;
+                float segMinY = 0.0f;
+                float segMaxY = 0.0f;
+                JPH::Vec3 aabbMin = JPH::Vec3::sZero();
+                JPH::Vec3 aabbMax = JPH::Vec3::sZero();
+                JPH::Vec3 center1In2 = t1In2.GetTranslation();
+
+                if (unitVolumeScale && sub1 == JPH::EShapeSubType::Capsule)
                 {
-                    const JPH::Shape*               shape1;
-                    JPH::Vec3                       scale1;
-                    JPH::Vec3                       scale2;
-                    JPH::Vec3                       absScale2;
-                    JPH::Mat44                      t1;
-                    JPH::Mat44                      t2;
-                    const JPH::SubShapeIDCreator*   creator1;
-                    const JPH::SubShapeIDCreator*   creator2;
-                    const JPH::CollideShapeSettings* settings;
-                    JPH::CollideShapeCollector*     collector;
-                    const JPH::ShapeFilter*         filter;
-                } ctx{
-                    inShape1, inScale1, inScale2, absScale2,
-                    inCenterOfMassTransform1, inCenterOfMassTransform2,
-                    &inSubShapeIDCreator1, &inSubShapeIDCreator2,
-                    &inCollideShapeSettings, &ioCollector, &inShapeFilter
-                };
-
-                VolumeBoxSink sink;
-                sink.context = &ctx;
-                sink.emit = [](void* raw, const VolumeBox& box) noexcept
+                    const auto* cap = static_cast<const JPH::CapsuleShape*>(inShape1);
+                    const float uScale = std::fabs(inScale1.GetX());
+                    const JPH::Vec3 halfCyl = t1In2.GetAxisY() * (cap->GetHalfHeightOfCylinder() * uScale);
+                    if (std::fabs(halfCyl.GetX()) + std::fabs(halfCyl.GetZ()) < 1e-4f)
+                    {
+                        isUprightCapsule = true;
+                        capRadius = cap->GetRadius() * uScale;
+                        segMinY = center1In2.GetY() - std::fabs(halfCyl.GetY());
+                        segMaxY = center1In2.GetY() + std::fabs(halfCyl.GetY());
+                    }
+                }
+                else if (unitVolumeScale && sub1 == JPH::EShapeSubType::Box)
                 {
-                    auto* c = static_cast<CollideCtx*>(raw);
-                    if (c->collector->ShouldEarlyOut())
-                        return;
+                    const float rotDelta = std::fabs(t1In2(0, 0) - 1.0f)
+                                         + std::fabs(t1In2(1, 1) - 1.0f)
+                                         + std::fabs(t1In2(2, 2) - 1.0f);
+                    if (rotDelta < 1e-4f)
+                    {
+                        const auto* boxShape = static_cast<const JPH::BoxShape*>(inShape1);
+                        const JPH::Vec3 halfExt = boxShape->GetHalfExtent() * inScale1.Abs();
+                        isAlignedBox = true;
+                        aabbMin = center1In2 - halfExt;
+                        aabbMax = center1In2 + halfExt;
+                    }
+                }
 
-                    const float hx = std::max(std::fabs(box.halfExtents.x) * c->absScale2.GetX(), 1e-4f);
-                    const float hy = std::max(std::fabs(box.halfExtents.y) * c->absScale2.GetY(), 1e-4f);
-                    const float hz = std::max(std::fabs(box.halfExtents.z) * c->absScale2.GetZ(), 1e-4f);
-                    const float minExt = std::min({ hx, hy, hz });
-                    const float convexRadius = std::min(JPH::cDefaultConvexRadius, minExt * 0.25f);
+                uint64_t cols[kTileX * kTileZ];
+                for (int32_t ty = minY; ty <= maxY && !ioCollector.ShouldEarlyOut(); ty += static_cast<int32_t>(kTileY))
+                {
+                    const uint32_t sizeY = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileY), maxY - ty + 1));
+                    for (int32_t tz = minZ; tz <= maxZ && !ioCollector.ShouldEarlyOut(); tz += static_cast<int32_t>(kTileZ))
+                    {
+                        const uint32_t sizeZ = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileZ), maxZ - tz + 1));
+                        for (int32_t tx = minX; tx <= maxX && !ioCollector.ShouldEarlyOut(); tx += static_cast<int32_t>(kTileX))
+                        {
+                            const uint32_t sizeX = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileX), maxX - tx + 1));
+                            std::memset(cols, 0, static_cast<size_t>(sizeX) * sizeZ * sizeof(uint64_t));
+                            if (!volShape->m_provider->QueryOccupancy(tx, ty, tz, sizeX, sizeY, sizeZ, cols))
+                                continue;
 
-                    JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
-                    voxelBox.SetEmbedded();
+                            if (isSphere)
+                            {
+                                const auto* sphere = static_cast<const JPH::SphereShape*>(inShape1);
+                                const float r = sphere->GetRadius() * std::fabs(inScale1.GetX());
+                                const float maxDist = r + inCollideShapeSettings.mMaxSeparationDistance;
+                                const float maxDistSq = maxDist * maxDist;
+                                const float cx = center1In2.GetX();
+                                const float cy = center1In2.GetY();
+                                const float cz = center1In2.GetZ();
 
-                    const JPH::Vec3 localPos = ToJolt(box.center) * c->scale2;
-                    const JPH::Mat44 boxTransform = c->t2 * JPH::Mat44::sTranslation(localPos);
-                    const JPH::SubShapeIDCreator subCreator2 = PushSubID(*c->creator2, box.subId);
+                                for (uint32_t dz = 0; dz < sizeZ && !ioCollector.ShouldEarlyOut(); ++dz)
+                                {
+                                    const int32_t vz = tz + static_cast<int32_t>(dz);
+                                    const float bz = std::clamp(cz, static_cast<float>(vz), static_cast<float>(vz + 1));
+                                    const float ddz = cz - bz;
+                                    const float ddz2 = ddz * ddz;
+                                    if (ddz2 > maxDistSq)
+                                        continue;
 
-                    JPH::CollisionDispatch::sCollideShapeVsShape(
-                        c->shape1,
-                        &voxelBox,
-                        c->scale1,
-                        JPH::Vec3::sReplicate(1.0f),
-                        c->t1,
-                        boxTransform,
-                        *c->creator1,
-                        subCreator2,
-                        *c->settings,
-                        *c->collector,
-                        *c->filter);
-                };
+                                    for (uint32_t dx = 0; dx < sizeX && !ioCollector.ShouldEarlyOut(); ++dx)
+                                    {
+                                        uint64_t c = cols[dz * sizeX + dx];
+                                        if (c == 0)
+                                            continue;
 
-                volShape->m_provider->QuerySolidBoxes(queryBox, sink);
+                                        const int32_t vx = tx + static_cast<int32_t>(dx);
+                                        const float bx = std::clamp(cx, static_cast<float>(vx), static_cast<float>(vx + 1));
+                                        const float ddx = cx - bx;
+                                        if (ddx * ddx + ddz2 > maxDistSq)
+                                            continue;
+
+                                        while (c != 0 && !ioCollector.ShouldEarlyOut())
+                                        {
+                                            const uint32_t dy = static_cast<uint32_t>(std::countr_zero(c));
+                                            c &= c - 1ULL;
+                                            const int32_t vy = ty + static_cast<int32_t>(dy);
+                                            const float by = std::clamp(cy, static_cast<float>(vy), static_cast<float>(vy + 1));
+
+                                            EmitSphereOrCapsuleVoxelHit(
+                                                volShape, inShape1, inScale1,
+                                                inCenterOfMassTransform1, inCenterOfMassTransform2,
+                                                inSubShapeIDCreator1, inSubShapeIDCreator2,
+                                                inCollideShapeSettings, ioCollector, inShapeFilter,
+                                                cols, sizeX, sizeY, sizeZ,
+                                                tx, ty, tz,
+                                                static_cast<int32_t>(dx), static_cast<int32_t>(dy), static_cast<int32_t>(dz),
+                                                cx, cy, cz,
+                                                bx, by, bz,
+                                                r, maxDistSq);
+                                        }
+                                    }
+                                }
+                            }
+                            else if (isUprightCapsule)
+                            {
+                                const float maxDist = capRadius + inCollideShapeSettings.mMaxSeparationDistance;
+                                const float maxDistSq = maxDist * maxDist;
+                                const float cx = center1In2.GetX();
+                                const float cz = center1In2.GetZ();
+
+                                for (uint32_t dz = 0; dz < sizeZ && !ioCollector.ShouldEarlyOut(); ++dz)
+                                {
+                                    const int32_t vz = tz + static_cast<int32_t>(dz);
+                                    const float bz = std::clamp(cz, static_cast<float>(vz), static_cast<float>(vz + 1));
+                                    const float ddz = cz - bz;
+                                    const float ddz2 = ddz * ddz;
+                                    if (ddz2 > maxDistSq)
+                                        continue;
+
+                                    for (uint32_t dx = 0; dx < sizeX && !ioCollector.ShouldEarlyOut(); ++dx)
+                                    {
+                                        uint64_t c = cols[dz * sizeX + dx];
+                                        if (c == 0)
+                                            continue;
+
+                                        const int32_t vx = tx + static_cast<int32_t>(dx);
+                                        const float bx = std::clamp(cx, static_cast<float>(vx), static_cast<float>(vx + 1));
+                                        const float ddx = cx - bx;
+                                        if (ddx * ddx + ddz2 > maxDistSq)
+                                            continue;
+
+                                        while (c != 0 && !ioCollector.ShouldEarlyOut())
+                                        {
+                                            const uint32_t dy = static_cast<uint32_t>(std::countr_zero(c));
+                                            c &= c - 1ULL;
+                                            const int32_t vy = ty + static_cast<int32_t>(dy);
+                                            const float vy0 = static_cast<float>(vy);
+                                            const float vy1 = static_cast<float>(vy + 1);
+                                            float sy, by;
+                                            if (segMaxY < vy0)
+                                            {
+                                                sy = segMaxY;
+                                                by = vy0;
+                                            }
+                                            else if (segMinY > vy1)
+                                            {
+                                                sy = segMinY;
+                                                by = vy1;
+                                            }
+                                            else
+                                            {
+                                                sy = by = 0.5f * (std::max(segMinY, vy0) + std::min(segMaxY, vy1));
+                                            }
+
+                                            EmitSphereOrCapsuleVoxelHit(
+                                                volShape, inShape1, inScale1,
+                                                inCenterOfMassTransform1, inCenterOfMassTransform2,
+                                                inSubShapeIDCreator1, inSubShapeIDCreator2,
+                                                inCollideShapeSettings, ioCollector, inShapeFilter,
+                                                cols, sizeX, sizeY, sizeZ,
+                                                tx, ty, tz,
+                                                static_cast<int32_t>(dx), static_cast<int32_t>(dy), static_cast<int32_t>(dz),
+                                                cx, sy, cz,
+                                                bx, by, bz,
+                                                capRadius, maxDistSq);
+                                        }
+                                    }
+                                }
+                            }
+                            else if (isAlignedBox)
+                            {
+                                CollideAxisAlignedBoxVsOccupancy(
+                                    volShape,
+                                    static_cast<const JPH::BoxShape*>(inShape1),
+                                    inScale1,
+                                    inCenterOfMassTransform1,
+                                    inCenterOfMassTransform2,
+                                    inSubShapeIDCreator1,
+                                    inSubShapeIDCreator2,
+                                    inCollideShapeSettings,
+                                    ioCollector,
+                                    inShapeFilter,
+                                    cols, sizeX, sizeY, sizeZ,
+                                    tx, ty, tz,
+                                    aabbMin, aabbMax);
+                            }
+                            else
+                            {
+                                CollideOccupancyMergedBoxes(
+                                    cols, sizeX, sizeY, sizeZ,
+                                    tx, ty, tz,
+                                    inShape1, inScale1, inScale2, absScale2,
+                                    inCenterOfMassTransform1, inCenterOfMassTransform2,
+                                    inSubShapeIDCreator1, inSubShapeIDCreator2,
+                                    inCollideShapeSettings, ioCollector, inShapeFilter);
+                            }
+                        }
+                    }
+                }
             }
 
             static void sCastShapeVsVolume(const JPH::ShapeCast& inShapeCast,
@@ -545,60 +1138,96 @@ namespace Zero
                 sweptBounds.ExpandBy(JPH::Vec3::sReplicate(1e-3f));
 
                 const AABB queryBox = UnscaleBox(sweptBounds, inScale);
+                const int32_t minX = static_cast<int32_t>(std::floor(queryBox.min.x));
+                const int32_t minY = static_cast<int32_t>(std::floor(queryBox.min.y));
+                const int32_t minZ = static_cast<int32_t>(std::floor(queryBox.min.z));
+                const int32_t maxX = static_cast<int32_t>(std::floor(queryBox.max.x));
+                const int32_t maxY = static_cast<int32_t>(std::floor(queryBox.max.y));
+                const int32_t maxZ = static_cast<int32_t>(std::floor(queryBox.max.z));
+                if (maxX < minX || maxY < minY || maxZ < minZ)
+                    return;
+
                 const JPH::Vec3 absScale2 = inScale.Abs();
-
-                struct CastCtx
+                uint64_t cols[kTileX * kTileZ];
+                for (int32_t ty = minY; ty <= maxY && !ioCollector.ShouldEarlyOut(); ty += static_cast<int32_t>(kTileY))
                 {
-                    const JPH::ShapeCast*         cast;
-                    const JPH::ShapeCastSettings* settings;
-                    JPH::Vec3                     scale2;
-                    JPH::Vec3                     absScale2;
-                    const JPH::ShapeFilter*       filter;
-                    JPH::Mat44                    t2;
-                    const JPH::SubShapeIDCreator* creator1;
-                    const JPH::SubShapeIDCreator* creator2;
-                    JPH::CastShapeCollector*      collector;
-                } ctx{
-                    &inShapeCast, &inShapeCastSettings, inScale, absScale2,
-                    &inShapeFilter, inCenterOfMassTransform2,
-                    &inSubShapeIDCreator1, &inSubShapeIDCreator2, &ioCollector
-                };
+                    const uint32_t sizeY = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileY), maxY - ty + 1));
+                    for (int32_t tz = minZ; tz <= maxZ && !ioCollector.ShouldEarlyOut(); tz += static_cast<int32_t>(kTileZ))
+                    {
+                        const uint32_t sizeZ = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileZ), maxZ - tz + 1));
+                        for (int32_t tx = minX; tx <= maxX && !ioCollector.ShouldEarlyOut(); tx += static_cast<int32_t>(kTileX))
+                        {
+                            const uint32_t sizeX = static_cast<uint32_t>(std::min<int32_t>(static_cast<int32_t>(kTileX), maxX - tx + 1));
+                            std::memset(cols, 0, static_cast<size_t>(sizeX) * sizeZ * sizeof(uint64_t));
+                            if (!volShape->m_provider->QueryOccupancy(tx, ty, tz, sizeX, sizeY, sizeZ, cols))
+                                continue;
 
-                VolumeBoxSink sink;
-                sink.context = &ctx;
-                sink.emit = [](void* raw, const VolumeBox& box) noexcept
-                {
-                    auto* c = static_cast<CastCtx*>(raw);
-                    if (c->collector->ShouldEarlyOut())
-                        return;
+                            for (uint32_t dz = 0; dz < sizeZ && !ioCollector.ShouldEarlyOut(); ++dz)
+                            {
+                                for (uint32_t dx = 0; dx < sizeX && !ioCollector.ShouldEarlyOut(); ++dx)
+                                {
+                                    uint64_t c = cols[dz * sizeX + dx];
+                                    while (c != 0 && !ioCollector.ShouldEarlyOut())
+                                    {
+                                        const uint32_t y0 = static_cast<uint32_t>(std::countr_zero(c));
+                                        const uint32_t h  = static_cast<uint32_t>(std::countr_one(c >> y0));
+                                        const uint64_t yMask = (h == 64u) ? ~0ULL : (((1ULL << h) - 1ULL) << y0);
+                                        uint32_t dx1 = dx + 1u;
+                                        while (dx1 < sizeX && (cols[dz * sizeX + dx1] & yMask) == yMask)
+                                            ++dx1;
+                                        uint32_t dz1 = dz + 1u;
+                                        while (dz1 < sizeZ)
+                                        {
+                                            bool fullRow = true;
+                                            for (uint32_t x = dx; x < dx1; ++x)
+                                            {
+                                                if ((cols[dz1 * sizeX + x] & yMask) != yMask) { fullRow = false; break; }
+                                            }
+                                            if (!fullRow) break;
+                                            ++dz1;
+                                        }
+                                        for (uint32_t z = dz; z < dz1; ++z)
+                                            for (uint32_t x = dx; x < dx1; ++x)
+                                                cols[z * sizeX + x] &= ~yMask;
+                                        c &= ~yMask;
 
-                    const float hx = std::max(std::fabs(box.halfExtents.x) * c->absScale2.GetX(), 1e-4f);
-                    const float hy = std::max(std::fabs(box.halfExtents.y) * c->absScale2.GetY(), 1e-4f);
-                    const float hz = std::max(std::fabs(box.halfExtents.z) * c->absScale2.GetZ(), 1e-4f);
-                    const float minExt = std::min({ hx, hy, hz });
-                    const float convexRadius = std::min(JPH::cDefaultConvexRadius, minExt * 0.25f);
+                                        const float hx = std::max(0.5f * static_cast<float>(dx1 - dx) * absScale2.GetX(), 1e-4f);
+                                        const float hy = std::max(0.5f * static_cast<float>(h) * absScale2.GetY(), 1e-4f);
+                                        const float hz = std::max(0.5f * static_cast<float>(dz1 - dz) * absScale2.GetZ(), 1e-4f);
+                                        const float convexRadius = std::min(JPH::cDefaultConvexRadius, std::min({ hx, hy, hz }) * 0.25f);
 
-                    JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
-                    voxelBox.SetEmbedded();
+                                        JPH::BoxShape voxelBox(JPH::Vec3(hx, hy, hz), convexRadius);
+                                        voxelBox.SetEmbedded();
 
-                    const JPH::Vec3 localPos = ToJolt(box.center) * c->scale2;
-                    const JPH::ShapeCast localCast = c->cast->PostTranslated(-localPos);
-                    const JPH::Mat44 boxTransform = c->t2 * JPH::Mat44::sTranslation(localPos);
-                    const JPH::SubShapeIDCreator subCreator2 = PushSubID(*c->creator2, box.subId);
+                                        const JPH::Vec3 localCenter(
+                                            static_cast<float>(tx) + 0.5f * static_cast<float>(dx + dx1),
+                                            static_cast<float>(ty) + static_cast<float>(y0) + 0.5f * static_cast<float>(h),
+                                            static_cast<float>(tz) + 0.5f * static_cast<float>(dz + dz1));
+                                        const JPH::Vec3 localPos = localCenter * inScale;
+                                        const JPH::ShapeCast localCast = inShapeCast.PostTranslated(-localPos);
+                                        const JPH::Mat44 boxTransform = inCenterOfMassTransform2 * JPH::Mat44::sTranslation(localPos);
+                                        const JPH::SubShapeIDCreator subCreator2 = PushSubID(
+                                            inSubShapeIDCreator2,
+                                            EncodeCellSubId(tx + static_cast<int32_t>(dx),
+                                                            ty + static_cast<int32_t>(y0),
+                                                            tz + static_cast<int32_t>(dz)));
 
-                    JPH::CollisionDispatch::sCastShapeVsShapeLocalSpace(
-                        localCast,
-                        *c->settings,
-                        &voxelBox,
-                        JPH::Vec3::sReplicate(1.0f),
-                        *c->filter,
-                        boxTransform,
-                        *c->creator1,
-                        subCreator2,
-                        *c->collector);
-                };
-
-                volShape->m_provider->QuerySolidBoxes(queryBox, sink);
+                                        JPH::CollisionDispatch::sCastShapeVsShapeLocalSpace(
+                                            localCast,
+                                            inShapeCastSettings,
+                                            &voxelBox,
+                                            JPH::Vec3::sReplicate(1.0f),
+                                            inShapeFilter,
+                                            boxTransform,
+                                            inSubShapeIDCreator1,
+                                            subCreator2,
+                                            ioCollector);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             const ICustomVolumeCollider* m_provider = nullptr;
@@ -824,10 +1453,13 @@ namespace Zero
         // without touching body locks during callbacks.
         struct BodyEntityEntry
         {
-            uint32_t bodyIdRaw = UINT32_MAX;
-            Entity   entity    = Invalid;
-            bool     isSensor  = false;
+            uint32_t   bodyIdRaw = UINT32_MAX;
+            Entity     entity    = Invalid;
+            bool       isSensor  = false;
+            MotionType motion    = MotionType::Static;
+            bool       isAdded   = false;
         };
+        static_assert(sizeof(BodyEntityEntry) == 24);
 
         // Lock-free atomic-indexed ContactListener
 
@@ -1102,6 +1734,11 @@ namespace Zero
         // Pre-allocated body index -> Entity/Sensor cache
         std::vector<BodyEntityEntry>            bodyEntityCache;
 
+        uint32_t                                addedStaticCount             = 0;
+        uint32_t                                addedDynamicOrKinematicCount = 0;
+        bool                                    broadPhaseDirty              = false;
+        const ICustomSpatialProvider*           customSpatialProvider        = nullptr;
+
         ~Impl()
         {
             Shutdown();
@@ -1121,8 +1758,8 @@ namespace Zero
             if (config.maxContactConstraints == 0) config.maxContactConstraints = 1024;
             if (config.tempAllocatorBytes == 0) config.tempAllocatorBytes = 4u * 1024u * 1024u;
             if (config.maxContactEvents == 0) config.maxContactEvents = 1024;
-            if (config.maxJoltJobs == 0) config.maxJoltJobs = 2048;
-            if (config.maxJoltBarriers == 0) config.maxJoltBarriers = 16;
+            if (config.maxJobs == 0) config.maxJobs = 2048;
+            if (config.maxJobBarriers == 0) config.maxJobBarriers = 16;
 
             objPairFilter.Configure(config.layers);
             objVsBpFilter.Configure(config.layers);
@@ -1130,8 +1767,8 @@ namespace Zero
             tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(config.tempAllocatorBytes);
             jobSystem     = std::make_unique<JoltJobSystemAdapter>(
                 BlockingThreadPool::Get(),
-                config.maxJoltJobs,
-                config.maxJoltBarriers);
+                config.maxJobs,
+                config.maxJobBarriers);
 
             physicsSystem.Init(
                 config.maxBodies,
@@ -1145,6 +1782,9 @@ namespace Zero
             physicsSystem.SetGravity(ToJolt(config.gravity));
 
             bodyEntityCache.assign(config.maxBodies, BodyEntityEntry{});
+            addedStaticCount             = 0;
+            addedDynamicOrKinematicCount = 0;
+            broadPhaseDirty              = false;
             contactListener.Reserve(config.maxContactEvents, config.assertOnContactOverflow);
             contactListener.SetBodyEntityCache(&bodyEntityCache);
             physicsSystem.SetContactListener(&contactListener);
@@ -1207,6 +1847,10 @@ namespace Zero
                 shapes.clear();
                 freeShapeHead = UINT32_MAX;
                 bodyEntityCache.clear();
+                addedStaticCount             = 0;
+                addedDynamicOrKinematicCount = 0;
+                broadPhaseDirty              = false;
+                customSpatialProvider        = nullptr;
                 contactListener.SetBodyEntityCache(nullptr);
                 contactListener.Clear();
 
@@ -1310,6 +1954,11 @@ namespace Zero
             outSettings.mLinearVelocity = ToJolt(desc.linearVelocity);
             outSettings.mAngularVelocity = ToJolt(desc.angularVelocity);
 
+            const uint8_t dofBits = static_cast<uint8_t>(desc.allowedDOFs) & 0x3Fu;
+            outSettings.mAllowedDOFs = (dofBits != 0)
+                ? static_cast<JPH::EAllowedDOFs>(dofBits)
+                : JPH::EAllowedDOFs::All;
+
             if (desc.motion == MotionType::Dynamic && desc.mass > 0.0f)
             {
                 outSettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
@@ -1319,7 +1968,11 @@ namespace Zero
             return true;
         }
 
-        void RecordBodyCache(const JPH::BodyID& jphId, Entity userData, bool isSensor) noexcept
+        void RecordBodyCache(const JPH::BodyID& jphId,
+                             Entity userData,
+                             bool isSensor,
+                             MotionType motion,
+                             bool isAdded) noexcept
         {
             const uint32_t idx = jphId.GetIndex();
             if (idx < bodyEntityCache.size())
@@ -1327,6 +1980,48 @@ namespace Zero
                 bodyEntityCache[idx].bodyIdRaw = jphId.GetIndexAndSequenceNumber();
                 bodyEntityCache[idx].entity    = userData;
                 bodyEntityCache[idx].isSensor  = isSensor;
+                bodyEntityCache[idx].motion    = motion;
+                bodyEntityCache[idx].isAdded   = isAdded;
+            }
+        }
+
+        void OnBodyAddedToWorld(const JPH::BodyID& jphId) noexcept
+        {
+            const uint32_t idx = jphId.GetIndex();
+            if (idx < bodyEntityCache.size() &&
+                bodyEntityCache[idx].bodyIdRaw == jphId.GetIndexAndSequenceNumber() &&
+                !bodyEntityCache[idx].isAdded)
+            {
+                bodyEntityCache[idx].isAdded = true;
+                if (bodyEntityCache[idx].motion == MotionType::Static)
+                    ++addedStaticCount;
+                else
+                    ++addedDynamicOrKinematicCount;
+                broadPhaseDirty = true;
+            }
+        }
+
+        void OnBodyRemovedFromWorld(const JPH::BodyID& jphId) noexcept
+        {
+            const uint32_t idx = jphId.GetIndex();
+            if (idx < bodyEntityCache.size() &&
+                bodyEntityCache[idx].bodyIdRaw == jphId.GetIndexAndSequenceNumber() &&
+                bodyEntityCache[idx].isAdded)
+            {
+                bodyEntityCache[idx].isAdded = false;
+                if (bodyEntityCache[idx].motion == MotionType::Static)
+                {
+                    ZERO_CORE_ASSERT(addedStaticCount > 0, "addedStaticCount underflow");
+                    if (addedStaticCount > 0)
+                        --addedStaticCount;
+                }
+                else
+                {
+                    ZERO_CORE_ASSERT(addedDynamicOrKinematicCount > 0, "addedDynamicOrKinematicCount underflow");
+                    if (addedDynamicOrKinematicCount > 0)
+                        --addedDynamicOrKinematicCount;
+                }
+                broadPhaseDirty = (addedStaticCount + addedDynamicOrKinematicCount) > 0;
             }
         }
 
@@ -1382,6 +2077,7 @@ namespace Zero
             m_impl->tempAllocator.get(),
             m_impl->jobSystem.get());
         m_impl->contactListener.EndStep();
+        m_impl->broadPhaseDirty = false;
     }
 
     void PhysicsWorld::OptimizeBroadPhase()
@@ -1389,6 +2085,7 @@ namespace Zero
         if (!IsInitialized())
             return;
         m_impl->physicsSystem.OptimizeBroadPhase();
+        m_impl->broadPhaseDirty = false;
     }
 
     void PhysicsWorld::SetGravity(const Vec3& gravity) noexcept
@@ -1595,7 +2292,7 @@ namespace Zero
             return InvalidBodyID;
 
         const JPH::BodyID jphId = body->GetID();
-        m_impl->RecordBodyCache(jphId, desc.userData, desc.isSensor);
+        m_impl->RecordBodyCache(jphId, desc.userData, desc.isSensor, desc.motion, false);
 
         if (addToWorld)
         {
@@ -1604,6 +2301,7 @@ namespace Zero
                     ? JPH::EActivation::Activate
                     : JPH::EActivation::DontActivate;
             bi.AddBody(jphId, act);
+            m_impl->OnBodyAddedToWorld(jphId);
         }
 
         return ToZero(jphId);
@@ -1620,7 +2318,10 @@ namespace Zero
 
         JPH::BodyInterface& bi = m_impl->physicsSystem.GetBodyInterface();
         if (bi.IsAdded(jphId))
+        {
             bi.RemoveBody(jphId);
+            m_impl->OnBodyRemovedFromWorld(jphId);
+        }
 
         m_impl->ClearBodyCache(jphId);
         bi.DestroyBody(jphId);
@@ -1628,7 +2329,7 @@ namespace Zero
 
     void PhysicsWorld::AddBody(BodyID id, bool activate)
     {
-        if (!IsInitialized() || id.IsInvalid())
+        if (!IsInitialized() || id.IsInvalid() || !IsBodyValid(id))
             return;
 
         const JPH::BodyID jphId = ToJolt(id);
@@ -1636,18 +2337,22 @@ namespace Zero
         if (!bi.IsAdded(jphId))
         {
             bi.AddBody(jphId, activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+            m_impl->OnBodyAddedToWorld(jphId);
         }
     }
 
     void PhysicsWorld::RemoveBody(BodyID id)
     {
-        if (!IsInitialized() || id.IsInvalid())
+        if (!IsInitialized() || id.IsInvalid() || !IsBodyValid(id))
             return;
 
         const JPH::BodyID jphId = ToJolt(id);
         JPH::BodyInterface& bi  = m_impl->physicsSystem.GetBodyInterface();
         if (bi.IsAdded(jphId))
+        {
             bi.RemoveBody(jphId);
+            m_impl->OnBodyRemovedFromWorld(jphId);
+        }
     }
 
     uint32_t PhysicsWorld::CreateBodies(std::span<const BodyDesc> descs,
@@ -1682,7 +2387,7 @@ namespace Zero
                     continue;
 
                 const JPH::BodyID jphId = body->GetID();
-                m_impl->RecordBodyCache(jphId, descs[i].userData, descs[i].isSensor);
+                m_impl->RecordBodyCache(jphId, descs[i].userData, descs[i].isSensor, descs[i].motion, false);
 
                 outIds[i]              = ToZero(jphId);
                 jphBatch[validCount++] = jphId;
@@ -1696,6 +2401,8 @@ namespace Zero
                     validCount,
                     addState,
                     activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+                for (int k = 0; k < validCount; ++k)
+                    m_impl->OnBodyAddedToWorld(jphBatch[k]);
                 totalCreated += static_cast<uint32_t>(validCount);
             }
 
@@ -1735,6 +2442,8 @@ namespace Zero
                     validCount,
                     addState,
                     activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+                for (int k = 0; k < validCount; ++k)
+                    m_impl->OnBodyAddedToWorld(jphBatch[k]);
             }
             offset = chunkEnd;
         }
@@ -1762,7 +2471,11 @@ namespace Zero
                     jphBatch[validCount++] = jphId;
             }
             if (validCount > 0)
+            {
                 bi.RemoveBodies(jphBatch, validCount);
+                for (int k = 0; k < validCount; ++k)
+                    m_impl->OnBodyRemovedFromWorld(jphBatch[k]);
+            }
 
             offset = chunkEnd;
         }
@@ -1792,7 +2505,10 @@ namespace Zero
 
                 const JPH::BodyID jphId = ToJolt(ids[i]);
                 if (bi.IsAdded(jphId))
+                {
                     toRemove[removeCount++] = jphId;
+                    m_impl->OnBodyRemovedFromWorld(jphId);
+                }
 
                 m_impl->ClearBodyCache(jphId);
                 toDestroy[destroyCount++] = jphId;
@@ -1817,11 +2533,20 @@ namespace Zero
         if (!IsInitialized() || id.IsInvalid())
             return;
 
+        const JPH::BodyID jphId = ToJolt(id);
         m_impl->physicsSystem.GetBodyInterface().SetPositionAndRotation(
-            ToJolt(id),
+            jphId,
             ToJoltR(position),
             ToJolt(rotation),
             activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+
+        const uint32_t idx = jphId.GetIndex();
+        if (idx < m_impl->bodyEntityCache.size() &&
+            m_impl->bodyEntityCache[idx].bodyIdRaw == id.value &&
+            m_impl->bodyEntityCache[idx].isAdded)
+        {
+            m_impl->broadPhaseDirty = true;
+        }
     }
 
     void PhysicsWorld::MoveKinematic(BodyID id,
@@ -1871,6 +2596,13 @@ namespace Zero
         if (!IsInitialized() || id.IsInvalid())
             return;
         m_impl->physicsSystem.GetBodyInterface().AddImpulse(ToJolt(id), ToJolt(impulse));
+    }
+
+    void PhysicsWorld::SetGravityFactor(BodyID id, float factor)
+    {
+        if (!IsInitialized() || id.IsInvalid())
+            return;
+        m_impl->physicsSystem.GetBodyInterface().SetGravityFactor(ToJolt(id), factor);
     }
 
     void PhysicsWorld::ActivateBody(BodyID id)
@@ -1976,6 +2708,45 @@ namespace Zero
         return m_impl->physicsSystem.GetNumActiveBodies(JPH::EBodyType::RigidBody);
     }
 
+    uint32_t PhysicsWorld::GetSimulatableBodyCount() const noexcept
+    {
+        if (!IsInitialized())
+            return 0;
+        return m_impl->addedDynamicOrKinematicCount;
+    }
+
+    bool PhysicsWorld::IsBroadPhaseDirty() const noexcept
+    {
+        if (!IsInitialized())
+            return false;
+        return m_impl->broadPhaseDirty;
+    }
+
+    MotionType PhysicsWorld::GetBodyMotionType(BodyID id) const noexcept
+    {
+        if (!IsInitialized() || id.IsInvalid())
+            return MotionType::Static;
+
+        const uint32_t idx = ToJolt(id).GetIndex();
+        if (idx < m_impl->bodyEntityCache.size() &&
+            m_impl->bodyEntityCache[idx].bodyIdRaw == id.value)
+        {
+            return m_impl->bodyEntityCache[idx].motion;
+        }
+        return MotionType::Static;
+    }
+
+    void PhysicsWorld::SetCustomSpatialProvider(const ICustomSpatialProvider* provider) noexcept
+    {
+        if (m_impl)
+            m_impl->customSpatialProvider = provider;
+    }
+
+    const ICustomSpatialProvider* PhysicsWorld::GetCustomSpatialProvider() const noexcept
+    {
+        return m_impl ? m_impl->customSpatialProvider : nullptr;
+    }
+
     uint32_t PhysicsWorld::ReadActiveDynamicBodies(uint32_t& inOutCursor,
                                                    std::span<ActiveBodyState> outStates) const noexcept
     {
@@ -2066,6 +2837,44 @@ namespace Zero
         }
 
         return true;
+    }
+
+    bool PhysicsWorld::RaycastCombined(const RVec3& origin,
+                                       const Vec3& dir,
+                                       float maxDist,
+                                       LayerMask layerMask,
+                                       HitResult& outHit) const noexcept
+    {
+        if (!IsInitialized() || maxDist <= 0.0f)
+            return false;
+
+        const float lenSq = dir.LengthSquared();
+        if (lenSq < 1e-12f)
+            return false;
+
+        bool hasHit = Raycast(origin, dir, maxDist, layerMask, outHit);
+        if (m_impl->customSpatialProvider)
+        {
+            const Vec3 normDir = dir / std::sqrt(lenSq);
+            CustomSpatialHit customHit{};
+            if (m_impl->customSpatialProvider->Raycast(origin, normDir, maxDist, layerMask, customHit))
+            {
+                if (!hasHit || customHit.fraction < outHit.fraction)
+                {
+                    outHit.bodyId     = InvalidBodyID;
+                    outHit.entity     = customHit.entity;
+                    outHit.position   = customHit.position;
+                    outHit.normal     = customHit.normal;
+                    outHit.fraction   = customHit.fraction;
+                    outHit.distance   = (customHit.distance > 0.0f)
+                        ? customHit.distance
+                        : (customHit.fraction * maxDist);
+                    outHit.subShapeId = customHit.subShapeId;
+                    hasHit = true;
+                }
+            }
+        }
+        return hasHit;
     }
 
     uint32_t PhysicsWorld::RaycastAll(const RVec3& origin,
