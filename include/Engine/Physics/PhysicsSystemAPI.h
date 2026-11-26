@@ -14,7 +14,7 @@
 
 namespace Zero 
 {
-    // Opaque 32-bit physics handles (no Jolt types exposed in public headers)
+    // Opaque 32-bit physics handles
 
     struct BodyID {
         uint32_t value = std::numeric_limits<uint32_t>::max();
@@ -47,22 +47,6 @@ namespace Zero
         Quat    rotation = Quat::Identity();
     };
 
-    struct VolumeBox {
-        Vec3     center      = { 0.0f, 0.0f, 0.0f };
-        Vec3     halfExtents = { 0.5f, 0.5f, 0.5f };
-        uint32_t subId       = 0;
-    };
-
-    struct VolumeBoxSink {
-        void* context = nullptr;
-        void (*emit)(void* context, const VolumeBox& box) noexcept = nullptr;
-
-        void Emit(const VolumeBox& box) const noexcept {
-            if (emit)
-                emit(context, box);
-        }
-    };
-
     struct VolumeRayHit {
         Vec3     normal   = { 0.0f, 1.0f, 0.0f };
         float    fraction = 1.0f;
@@ -70,13 +54,27 @@ namespace Zero
     };
 
     // Thread-safe generic volume collider provider (game-agnostic).
-    // Coordinates are in shape-local space relative to the owning body's position.
+    // Coordinates are in shape-local integer cell space relative to the owning body's position.
     class ICustomVolumeCollider {
     public:
         virtual ~ICustomVolumeCollider() = default;
 
         [[nodiscard]] virtual AABB GetLocalBounds() const noexcept = 0;
-        virtual void QuerySolidBoxes(const AABB& localBox, const VolumeBoxSink& sink) const noexcept = 0;
+
+        // Fills packed 64-bit vertical Y-column masks over integer cells
+        // [minX .. minX + sizeX), [minY .. minY + sizeY), [minZ .. minZ + sizeZ).
+        // Caller guarantees sizeY <= 64 and pre-zeroes outColumns[0 .. sizeX * sizeZ).
+        // Column (dx, dz) sits at outColumns[dz * sizeX + dx], where bit dy
+        // represents cell (minX + dx, minY + dy, minZ + dz).
+        // Returns true if any cell in the queried region is solid.
+        [[nodiscard]] virtual bool QueryOccupancy(int32_t minX,
+                                                  int32_t minY,
+                                                  int32_t minZ,
+                                                  uint32_t sizeX,
+                                                  uint32_t sizeY,
+                                                  uint32_t sizeZ,
+                                                  uint64_t* outColumns) const noexcept = 0;
+
         [[nodiscard]] virtual bool CastRay(const Vec3& origin,
                                            const Vec3& dir,
                                            VolumeRayHit& ioHit) const noexcept = 0;
@@ -100,6 +98,7 @@ namespace Zero
         float        angularDamping      = 0.05f;
         float        gravityFactor       = 1.0f;
         PhysicsLayer layer               = PhysicsLayer::Dynamic;
+        AllowedDOFs  allowedDOFs         = AllowedDOFs::All;
         Entity       userData            = Invalid;
         bool         isSensor            = false;
         bool         startActivated      = true;
@@ -128,8 +127,8 @@ namespace Zero
         uint32_t maxContactEvents      = 4096;
         bool     assertOnContactOverflow = true;
         uint32_t maxShapes             = 16'384;
-        uint32_t maxJoltJobs           = 2048;
-        uint32_t maxJoltBarriers       = 16;
+        uint32_t maxJobs               = 2048;
+        uint32_t maxJobBarriers        = 16;
         Vec3     gravity               = { 0.0f, -9.81f, 0.0f };
         std::array<LayerConfig, kMaxObjectLayers> layers{};
 
@@ -176,6 +175,37 @@ namespace Zero
         Vec3       linearVelocity  = { 0.0f, 0.0f, 0.0f };
         Vec3       angularVelocity = { 0.0f, 0.0f, 0.0f };
         MotionType motion          = MotionType::Dynamic;
+    };
+
+    struct CustomSpatialHit {
+        Entity   entity     = Invalid;
+        RVec3    position   = {};
+        Vec3     normal     = { 0.0f, 1.0f, 0.0f };
+        float    fraction   = 1.0f;
+        float    distance   = 0.0f;
+        uint32_t subShapeId = 0;
+    };
+
+    class ICustomSpatialProvider {
+    public:
+        virtual ~ICustomSpatialProvider() = default;
+
+        [[nodiscard]] virtual bool Raycast(const RVec3& origin,
+                                           const Vec3& dir,
+                                           float maxDist,
+                                           LayerMask layerMask,
+                                           CustomSpatialHit& outHit) const noexcept = 0;
+
+        [[nodiscard]] virtual uint32_t OverlapSphere(const RVec3& center,
+                                                     float radius,
+                                                     LayerMask layerMask,
+                                                     std::span<Entity> outEntities) const noexcept = 0;
+
+        [[nodiscard]] virtual uint32_t OverlapBox(const RVec3& center,
+                                                  const Vec3& halfExtents,
+                                                  const Quat& rotation,
+                                                  LayerMask layerMask,
+                                                  std::span<Entity> outEntities) const noexcept = 0;
     };
 
     // Pimpl-encapsulated PhysicsWorld
@@ -236,11 +266,13 @@ namespace Zero
         void SetAngularVelocity(BodyID id, const Vec3& angularVelocity);
         void AddForce(BodyID id, const Vec3& force);
         void AddImpulse(BodyID id, const Vec3& impulse);
+        void SetGravityFactor(BodyID id, float factor);
         void ActivateBody(BodyID id);
 
         [[nodiscard]] bool       IsBodyValid(BodyID id) const noexcept;
         [[nodiscard]] bool       IsBodyActive(BodyID id) const noexcept;
         [[nodiscard]] MotionType GetMotionType(BodyID id) const noexcept;
+        [[nodiscard]] MotionType GetBodyMotionType(BodyID id) const noexcept;
         [[nodiscard]] RVec3      GetPosition(BodyID id) const noexcept;
         [[nodiscard]] Quat       GetRotation(BodyID id) const noexcept;
         [[nodiscard]] Vec3       GetLinearVelocity(BodyID id) const noexcept;
@@ -250,6 +282,11 @@ namespace Zero
 
         [[nodiscard]] uint32_t GetBodyCount() const noexcept;
         [[nodiscard]] uint32_t GetActiveBodyCount() const noexcept;
+        [[nodiscard]] uint32_t GetSimulatableBodyCount() const noexcept;
+        [[nodiscard]] bool     IsBroadPhaseDirty() const noexcept;
+
+        void SetCustomSpatialProvider(const ICustomSpatialProvider* provider) noexcept;
+        [[nodiscard]] const ICustomSpatialProvider* GetCustomSpatialProvider() const noexcept;
 
         // Zero-allocation active dynamic body reader.
         // Iterates active bodies starting at `inOutCursor`, writing dynamic body
@@ -264,6 +301,12 @@ namespace Zero
                                    float maxDist,
                                    LayerMask layerMask,
                                    HitResult& outHit) const noexcept;
+
+        [[nodiscard]] bool RaycastCombined(const RVec3& origin,
+                                           const Vec3& dir,
+                                           float maxDist,
+                                           LayerMask layerMask,
+                                           HitResult& outHit) const noexcept;
 
         [[nodiscard]] uint32_t RaycastAll(const RVec3& origin,
                                           const Vec3& dir,

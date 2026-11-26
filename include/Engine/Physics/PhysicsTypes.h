@@ -68,6 +68,41 @@ namespace Zero {
     // Backward-compatible alias
     using BodyMotion = MotionType;
 
+    enum class PhysicsSolver : uint8_t {
+        Default         = 0,
+        Custom          = 1,
+        CustomWithProxy = 2
+    };
+
+    enum class AllowedDOFs : uint8_t {
+        None            = 0b000000,
+        TranslationX    = 0b000001,
+        TranslationY    = 0b000010,
+        TranslationZ    = 0b000100,
+        RotationX       = 0b001000,
+        RotationY       = 0b010000,
+        RotationZ       = 0b100000,
+        TranslationOnly = TranslationX | TranslationY | TranslationZ,
+        Plane2D         = TranslationX | TranslationY | RotationZ,
+        All             = 0b111111
+    };
+
+    [[nodiscard]] constexpr AllowedDOFs operator|(AllowedDOFs a, AllowedDOFs b) noexcept {
+        return static_cast<AllowedDOFs>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+    }
+
+    [[nodiscard]] constexpr AllowedDOFs operator&(AllowedDOFs a, AllowedDOFs b) noexcept {
+        return static_cast<AllowedDOFs>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+    }
+
+    [[nodiscard]] constexpr AllowedDOFs operator^(AllowedDOFs a, AllowedDOFs b) noexcept {
+        return static_cast<AllowedDOFs>(static_cast<uint8_t>(a) ^ static_cast<uint8_t>(b));
+    }
+
+    [[nodiscard]] constexpr AllowedDOFs operator~(AllowedDOFs a) noexcept {
+        return static_cast<AllowedDOFs>(~static_cast<uint8_t>(a) & 0x3Fu);
+    }
+
     enum class ContactType : uint8_t {
         Added        = 0,
         Persisted    = 1,

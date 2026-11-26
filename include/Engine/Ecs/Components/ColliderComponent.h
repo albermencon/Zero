@@ -15,7 +15,7 @@ namespace Zero
     };
 
     // Cold-to-warm collider description used when PhysicsSyncSystem instantiates a
-    // Jolt body for an entity carrying RigidBodyComponent.
+    // backend physics body for an entity carrying RigidBodyComponent.
     struct ColliderComponent
     {
         ShapeID           shape          = InvalidShapeID;
@@ -31,33 +31,39 @@ namespace Zero
         ColliderShapeType shapeType      = ColliderShapeType::Box;
         MotionType        motion         = MotionType::Dynamic;
         PhysicsLayer      layer          = PhysicsLayer::Dynamic;
+        AllowedDOFs       allowedDOFs    = AllowedDOFs::All;
         bool              isSensor       = false;
         bool              startActivated = true;
         bool              allowSleeping  = true;
+        PhysicsSolver     solver         = PhysicsSolver::Default;
 
         [[nodiscard]] static constexpr ColliderComponent Box(
             const Vec3& halfExtents,
             MotionType motion = MotionType::Dynamic,
-            PhysicsLayer layer = PhysicsLayer::Dynamic) noexcept
+            PhysicsLayer layer = PhysicsLayer::Dynamic,
+            PhysicsSolver solver = PhysicsSolver::Default) noexcept
         {
             ColliderComponent c;
             c.shapeType   = ColliderShapeType::Box;
             c.halfExtents = halfExtents;
             c.motion      = motion;
             c.layer       = layer;
+            c.solver      = solver;
             return c;
         }
 
         [[nodiscard]] static constexpr ColliderComponent Sphere(
             float radius,
             MotionType motion = MotionType::Dynamic,
-            PhysicsLayer layer = PhysicsLayer::Dynamic) noexcept
+            PhysicsLayer layer = PhysicsLayer::Dynamic,
+            PhysicsSolver solver = PhysicsSolver::Default) noexcept
         {
             ColliderComponent c;
             c.shapeType = ColliderShapeType::Sphere;
             c.radius    = radius;
             c.motion    = motion;
             c.layer     = layer;
+            c.solver    = solver;
             return c;
         }
 
@@ -65,7 +71,8 @@ namespace Zero
             float halfHeight,
             float radius,
             MotionType motion = MotionType::Dynamic,
-            PhysicsLayer layer = PhysicsLayer::Dynamic) noexcept
+            PhysicsLayer layer = PhysicsLayer::Dynamic,
+            PhysicsSolver solver = PhysicsSolver::Default) noexcept
         {
             ColliderComponent c;
             c.shapeType  = ColliderShapeType::Capsule;
@@ -73,24 +80,29 @@ namespace Zero
             c.radius     = radius;
             c.motion     = motion;
             c.layer      = layer;
+            c.solver     = solver;
             return c;
         }
 
         [[nodiscard]] static constexpr ColliderComponent FromShape(
             ShapeID shape,
             MotionType motion = MotionType::Dynamic,
-            PhysicsLayer layer = PhysicsLayer::Dynamic) noexcept
+            PhysicsLayer layer = PhysicsLayer::Dynamic,
+            PhysicsSolver solver = PhysicsSolver::Default) noexcept
         {
             ColliderComponent c;
             c.shapeType = ColliderShapeType::Custom;
             c.shape     = shape;
             c.motion    = motion;
             c.layer     = layer;
+            c.solver    = solver;
             return c;
         }
     };
 
     static_assert(std::is_trivially_copyable_v<ColliderComponent>);
+    static_assert(sizeof(ColliderComponent) == 56);
+    static_assert(alignof(ColliderComponent) == 4);
 }
 
 REGISTER_COMPONENT(Zero::ColliderComponent, 10)

@@ -53,6 +53,13 @@ namespace Zero
         ResourceMask  resourceWrites = ResourceBit::None;
     };
 
+    namespace ScheduleOrder
+    {
+        inline constexpr int16_t PrePhysicsSync  = -100;
+        inline constexpr int16_t CustomSolver    =    0;
+        inline constexpr int16_t PostPhysicsSync =  100;
+    }
+
     struct SystemDescriptor
     {
         const char*    name     = nullptr;
@@ -63,6 +70,7 @@ namespace Zero
         std::function<void(EcsRegistry&, EcsCommandQueue&, float dt, uint64_t epoch)> execute;
         SchedulePhase  phase    = SchedulePhase::PrePhysics;
         ThreadAffinity affinity = ThreadAffinity::AnyThread;
+        int16_t        order    = 0;
     };
 
     struct ExecutionLayer

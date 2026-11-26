@@ -93,6 +93,11 @@ namespace Zero
         for (const auto& d : descs)
             ptrs.push_back(&d);
 
+        std::stable_sort(ptrs.begin(), ptrs.end(),
+            [](const SystemDescriptor* a, const SystemDescriptor* b) noexcept {
+                return a->order < b->order;
+            });
+
         return BuildLayersFromPointers(ptrs);
     }
 
@@ -115,6 +120,10 @@ namespace Zero
 
         for (size_t p = 0; p < kPhaseCount; ++p)
         {
+            std::stable_sort(buckets[p].begin(), buckets[p].end(),
+                [](const SystemDescriptor* a, const SystemDescriptor* b) noexcept {
+                    return a->order < b->order;
+                });
             schedule.phases[p] = BuildLayersFromPointers(buckets[p]);
         }
 
