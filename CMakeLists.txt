@@ -51,6 +51,21 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND UNIX)
     target_compile_options(Zero PUBLIC -Wno-builtin-macro-redefined)
 endif()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(Zero PUBLIC /fp:precise)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(MSVC)
+        target_compile_options(Zero PUBLIC /fp:precise /clang:-ffp-contract=off)
+    else()
+        target_compile_options(Zero PUBLIC -ffp-model=precise -ffp-contract=off)
+    endif()
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+        target_compile_options(Zero PUBLIC -Wno-overriding-option)
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(Zero PUBLIC -fno-fast-math -ffp-contract=off)
+endif()
+
 target_compile_definitions(Zero PUBLIC
     $<$<CONFIG:Debug>:ZERO_DEBUG>
 )

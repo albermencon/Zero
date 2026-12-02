@@ -196,6 +196,7 @@ set(JPH_BUILD_UNIT_TESTS OFF CACHE BOOL "" FORCE)
 set(JPH_ENABLE_ASSERTS OFF CACHE BOOL "" FORCE) # optional
 set(JPH_ENABLE_DEBUG_RENDERER OFF CACHE BOOL "" FORCE)
 set(JPH_OBJECT_STREAM OFF CACHE BOOL "" FORCE) # optional
+set(CROSS_PLATFORM_DETERMINISTIC ON CACHE BOOL "" FORCE)
 set(USE_SSE4_1 ON CACHE BOOL "" FORCE)
 set(USE_SSE4_2 ON CACHE BOOL "" FORCE)
 set(USE_AVX ON CACHE BOOL "" FORCE)
@@ -203,6 +204,13 @@ set(USE_AVX2 ON CACHE BOOL "" FORCE)
 set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(joltphysics/Build)
+
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(Jolt PRIVATE /fp:precise /clang:-ffp-contract=off)
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+        target_compile_options(Jolt PRIVATE -Wno-overriding-option)
+    endif()
+endif()
 
 #end joltphysics
 
