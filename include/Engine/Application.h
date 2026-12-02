@@ -77,6 +77,7 @@ namespace Zero
         void                   SetMaxFixedSubsteps(uint32_t maxSubsteps) noexcept;
         [[nodiscard]] uint32_t GetMaxFixedSubsteps() const noexcept { return m_maxFixedSubsteps; }
         [[nodiscard]] float    GetInterpolationAlpha() const noexcept { return m_interpolationAlpha; }
+        [[nodiscard]] uint64_t GetSimTick() const noexcept { return m_simTick; }
 
         static Application& Get();
         ZERO_FORCE_INLINE Window& GetWindow() { return *m_Window; }
@@ -104,6 +105,7 @@ namespace Zero
         float    m_fixedTimestep      = 1.0f / 60.0f;
         uint32_t m_maxFixedSubsteps   = 4;
         float    m_interpolationAlpha = 1.0f;
+        uint64_t m_simTick{ 0 };
 
         // pimpl for ecs (owns EcsCommandQueue, EcsRegistry, systems, and PhaseSchedule)
         std::unique_ptr<EcsState> m_ecsState;

@@ -293,6 +293,7 @@ namespace Zero
                               ecsReg, ecsQ, BlockingThreadPool::Get(), m_fixedTimestep);
                 ecsReg.FlushCommands(ecsQ);
                 fixedAccumulator -= m_fixedTimestep;
+                ++m_simTick;
                 ++substeps;
             }
             if (substeps == m_maxFixedSubsteps && fixedAccumulator >= m_fixedTimestep)

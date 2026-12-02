@@ -43,6 +43,10 @@
 
 namespace Zero
 {
+#ifndef JPH_CROSS_PLATFORM_DETERMINISTIC
+    #error "Jolt must be compiled with CROSS_PLATFORM_DETERMINISTIC ON"
+#endif
+
     static_assert(sizeof(Zero::Real) == sizeof(JPH::Real),
         "Zero::Real precision must match JPH::Real precision");
 
