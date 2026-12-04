@@ -78,6 +78,7 @@ namespace Zero
         [[nodiscard]] uint32_t GetMaxFixedSubsteps() const noexcept { return m_maxFixedSubsteps; }
         [[nodiscard]] float    GetInterpolationAlpha() const noexcept { return m_interpolationAlpha; }
         [[nodiscard]] uint64_t GetSimTick() const noexcept { return m_simTick; }
+        void                   SetSimTick(uint64_t simTick) noexcept { m_simTick = simTick; }
 
         static Application& Get();
         ZERO_FORCE_INLINE Window& GetWindow() { return *m_Window; }
