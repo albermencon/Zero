@@ -100,6 +100,9 @@ namespace Zero
         void SetVisible(bool visible);
         bool IsVisible() const;
 
+        void SetCursorCaptured(bool captured);
+        bool IsCursorCaptured() const;
+
         void* GetNativeWindow() const;
 
         // Platform info

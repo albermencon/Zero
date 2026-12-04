@@ -113,6 +113,16 @@ namespace Zero
         return m_Impl->IsVisible();
     }
 
+    void Window::SetCursorCaptured(bool captured)
+    {
+        m_Impl->SetCursorCaptured(captured);
+    }
+
+    bool Window::IsCursorCaptured() const
+    {
+        return m_Impl->IsCursorCaptured();
+    }
+
     void* Window::GetNativeWindow() const
     {
         return m_Impl->GetNativeWindow();

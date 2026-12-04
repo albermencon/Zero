@@ -405,6 +405,26 @@ namespace Zero
     {
         return m_Data.Visible;
     }
+
+    void GLFWWindowImpl::SetCursorCaptured(bool captured)
+    {
+        if (m_Data.CursorCaptured == captured)
+            return;
+
+        m_Data.CursorCaptured = captured;
+        if (m_Window)
+        {
+            glfwSetInputMode(m_Window, GLFW_CURSOR, captured ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            if (captured && glfwRawMouseMotionSupported())
+                glfwSetInputMode(m_Window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+        }
+    }
+
+    bool GLFWWindowImpl::IsCursorCaptured() const
+    {
+        return m_Data.CursorCaptured;
+    }
+
     void* GLFWWindowImpl::GetNativeWindow() const
     {
         return m_Window;
