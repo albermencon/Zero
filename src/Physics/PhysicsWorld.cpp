@@ -10,6 +10,7 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorderImpl.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -3031,5 +3032,197 @@ namespace Zero
         if (!IsInitialized())
             return;
         m_impl->contactListener.Clear();
+    }
+
+    // Deterministic Rollback State / Restore (JPH::EStateRecorderState::All:
+    // global state, bodies, contact cache / warm-starting impulses, constraints)
+    
+    namespace
+    {
+        class FixedBufferStateRecorder final : public JPH::StateRecorder
+        {
+        public:
+            explicit FixedBufferStateRecorder(std::span<uint8_t> writeBuf) noexcept
+                : m_writeBuf(writeBuf.data())
+                , m_capacity(writeBuf.size())
+            {
+            }
+
+            explicit FixedBufferStateRecorder(std::span<const uint8_t> readBuf) noexcept
+                : m_readBuf(readBuf.data())
+                , m_size(readBuf.size())
+            {
+            }
+
+            void WriteBytes(const void* inData, size_t inNumBytes) override
+            {
+                if (inNumBytes == 0)
+                    return;
+                if (m_failed || !m_writeBuf || inNumBytes > (m_capacity - m_writePos))
+                {
+                    m_failed = true;
+                    return;
+                }
+                std::memcpy(m_writeBuf + m_writePos, inData, inNumBytes);
+                m_writePos += inNumBytes;
+            }
+
+            void ReadBytes(void* outData, size_t inNumBytes) override
+            {
+                if (inNumBytes == 0)
+                    return;
+                if (m_failed || !m_readBuf || inNumBytes > (m_size - m_readPos))
+                {
+                    m_eof    = true;
+                    m_failed = true;
+                    return;
+                }
+                if (IsValidating())
+                {
+                    if (std::memcmp(outData, m_readBuf + m_readPos, inNumBytes) != 0)
+                    {
+                        m_failed = true;
+                    }
+                }
+                std::memcpy(outData, m_readBuf + m_readPos, inNumBytes);
+                m_readPos += inNumBytes;
+            }
+
+            bool IsEOF() const override { return m_eof; }
+            bool IsFailed() const override { return m_failed; }
+
+            [[nodiscard]] size_t GetBytesWritten() const noexcept { return m_writePos; }
+
+        private:
+            uint8_t*       m_writeBuf{ nullptr };
+            const uint8_t* m_readBuf{ nullptr };
+            size_t         m_capacity{ 0 };
+            size_t         m_size{ 0 };
+            size_t         m_writePos{ 0 };
+            size_t         m_readPos{ 0 };
+            bool           m_eof{ false };
+            bool           m_failed{ false };
+        };
+    }
+
+    struct PhysicsStateRecorder::Impl
+    {
+        JPH::StateRecorderImpl recorder;
+    };
+
+    PhysicsStateRecorder::PhysicsStateRecorder()
+        : m_impl(std::make_unique<Impl>())
+    {
+    }
+
+    PhysicsStateRecorder::~PhysicsStateRecorder() = default;
+    PhysicsStateRecorder::PhysicsStateRecorder(PhysicsStateRecorder&&) noexcept = default;
+    PhysicsStateRecorder& PhysicsStateRecorder::operator=(PhysicsStateRecorder&&) noexcept = default;
+
+    void PhysicsStateRecorder::Clear()
+    {
+        if (m_impl)
+            m_impl->recorder.Clear();
+    }
+
+    void PhysicsStateRecorder::Rewind()
+    {
+        if (m_impl)
+            m_impl->recorder.Rewind();
+    }
+
+    void PhysicsStateRecorder::SetValidating(bool validating) noexcept
+    {
+        if (m_impl)
+            m_impl->recorder.SetValidating(validating);
+    }
+
+    bool PhysicsStateRecorder::IsValidating() const noexcept
+    {
+        return m_impl ? m_impl->recorder.IsValidating() : false;
+    }
+
+    bool PhysicsStateRecorder::IsFailed() const noexcept
+    {
+        return m_impl ? m_impl->recorder.IsFailed() : true;
+    }
+
+    size_t PhysicsStateRecorder::GetDataSize() const
+    {
+        return m_impl ? m_impl->recorder.GetDataSize() : 0;
+    }
+
+    uint64_t PhysicsStateRecorder::ComputeHash() const
+    {
+        if (!m_impl)
+            return 0ULL;
+        const std::string data = m_impl->recorder.GetData();
+        return HashSnapshotBytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+    }
+
+    bool PhysicsStateRecorder::IsEqual(PhysicsStateRecorder& reference) const
+    {
+        if (!m_impl || !reference.m_impl)
+            return false;
+        return m_impl->recorder.IsEqual(reference.m_impl->recorder);
+    }
+
+    bool PhysicsWorld::SaveState(std::span<uint8_t> outBuffer, uint32_t& outBytesWritten) const noexcept
+    {
+        outBytesWritten = 0u;
+        if (!IsInitialized() || outBuffer.empty())
+            return false;
+
+        FixedBufferStateRecorder recorder(outBuffer);
+        m_impl->physicsSystem.SaveState(recorder, JPH::EStateRecorderState::All);
+        if (recorder.IsFailed())
+            return false;
+
+        outBytesWritten = static_cast<uint32_t>(recorder.GetBytesWritten());
+        return true;
+    }
+
+    bool PhysicsWorld::RestoreState(std::span<const uint8_t> inBuffer, bool validating) noexcept
+    {
+        if (!IsInitialized() || inBuffer.empty())
+            return false;
+
+        FixedBufferStateRecorder recorder(inBuffer);
+        recorder.SetValidating(validating);
+        const bool ok = m_impl->physicsSystem.RestoreState(recorder);
+        if (!ok || recorder.IsFailed())
+            return false;
+
+        m_impl->config.gravity = ToZero(m_impl->physicsSystem.GetGravity());
+        m_impl->contactListener.Clear();
+        m_impl->broadPhaseDirty = false;
+        return true;
+    }
+
+    bool PhysicsWorld::SaveState(PhysicsStateRecorder& recorder) const
+    {
+        if (!IsInitialized() || !recorder.GetImpl())
+            return false;
+
+        recorder.Clear();
+        m_impl->physicsSystem.SaveState(recorder.GetImpl()->recorder, JPH::EStateRecorderState::All);
+        return !recorder.IsFailed();
+    }
+
+    bool PhysicsWorld::RestoreState(PhysicsStateRecorder& recorder)
+    {
+        if (!IsInitialized() || !recorder.GetImpl())
+            return false;
+
+        recorder.Rewind();
+        const bool ok = m_impl->physicsSystem.RestoreState(recorder.GetImpl()->recorder);
+        if (!ok || recorder.IsFailed())
+            return false;
+
+        m_impl->config.gravity = ToZero(m_impl->physicsSystem.GetGravity());
+        m_impl->contactListener.Clear();
+        m_impl->broadPhaseDirty = false;
+        return true;
     }
 }

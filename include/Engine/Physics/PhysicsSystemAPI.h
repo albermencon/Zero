@@ -1,4 +1,6 @@
 #pragma once
+
+#include <Engine/Physics/PhysicsStateSnapshot.h>
 #include <Engine/Export.h>
 #include <Engine/Physics/PhysicsTypes.h>
 #include <Engine/Math/AABB.h>
@@ -332,6 +334,14 @@ namespace Zero
         [[nodiscard]] std::span<const ContactEvent> GetContactEvents() const noexcept;
         [[nodiscard]] uint32_t GetDroppedContactEventCount() const noexcept;
         void ClearContactEvents() noexcept;
+
+        // Deterministic rollback state save/restore.
+        [[nodiscard]] bool SaveState(std::span<uint8_t> outBuffer, uint32_t& outBytesWritten) const noexcept;
+        [[nodiscard]] bool RestoreState(std::span<const uint8_t> inBuffer, bool validating = false) noexcept;
+
+        // Overloads (for tests, validation mode, and diagnostics).
+        [[nodiscard]] bool SaveState(PhysicsStateRecorder& recorder) const;
+        [[nodiscard]] bool RestoreState(PhysicsStateRecorder& recorder);
 
     private:
         struct Impl;
