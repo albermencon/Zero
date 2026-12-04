@@ -39,6 +39,9 @@ namespace Zero
         virtual void SetVisible(bool visible) override;
         virtual bool IsVisible() const override;
 
+        virtual void SetCursorCaptured(bool captured) override;
+        virtual bool IsCursorCaptured() const override;
+
         virtual void* GetNativeWindow() const override;
         virtual BackendType GetBackend() const override;
 
@@ -65,6 +68,7 @@ namespace Zero
             bool VSync = false;
             bool Fullscreen = false;
             bool Visible = false;
+            bool CursorCaptured = false;
             Window::EventCallbackFn EventCallback;
         };
 

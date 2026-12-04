@@ -33,6 +33,9 @@ namespace Zero
         virtual void SetVisible(bool visible) = 0;
         virtual bool IsVisible() const = 0;
 
+        virtual void SetCursorCaptured(bool captured) = 0;
+        virtual bool IsCursorCaptured() const = 0;
+
         virtual void* GetNativeWindow() const = 0;
         virtual BackendType GetBackend() const = 0;
 
