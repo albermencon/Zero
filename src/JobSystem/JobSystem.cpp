@@ -35,6 +35,11 @@ namespace Zero
         BlockingThreadPool::Get().Init(threadCount);
     }
 
+    bool IsJobSystemAcceptingJobs()
+    {
+        return BlockingThreadPool::Get().IsRunning() && BlockingThreadPool::Get().IsAcceptingJobs();
+    }
+
     void StopAcceptingJobs()
     {
         BlockingThreadPool::Get().StopAcceptingJobs();
