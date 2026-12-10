@@ -256,8 +256,26 @@ namespace Zero
             {
                 WindowState& data = *(WindowState*)glfwGetWindowUserPointer(window);
 
+                Input::SetMousePosition(static_cast<float>(xPos), static_cast<float>(yPos));
                 MouseMovedEvent event((float)xPos, (float)yPos);
                 data.EventCallback(event);
+            });
+
+        // Window focus callback
+        glfwSetWindowFocusCallback(m_Window, [](GLFWwindow* window, int focused)
+            {
+                WindowState& data = *(WindowState*)glfwGetWindowUserPointer(window);
+                if (focused)
+                {
+                    WindowFocusEvent event;
+                    data.EventCallback(event);
+                }
+                else
+                {
+                    Input::ResetOnFocusLost();
+                    WindowLostFocusEvent event;
+                    data.EventCallback(event);
+                }
             });
     }
 
@@ -347,6 +365,17 @@ namespace Zero
             }
         }
         return m_Data.FramebufferHeight;
+    }
+
+    float GLFWWindowImpl::GetContentScale() const
+    {
+        if (m_Window)
+        {
+            float xscale = 1.0f, yscale = 1.0f;
+            glfwGetWindowContentScale(m_Window, &xscale, &yscale);
+            return xscale > 0.0f ? xscale : 1.0f;
+        }
+        return 1.0f;
     }
 
     void GLFWWindowImpl::SetWindowWidth(uint32_t width)

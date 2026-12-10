@@ -10,6 +10,10 @@ namespace Zero
     {
         void SetKeyState(KeyCode key, bool pressed);
         void SetMouseButtonState(MouseButton button, bool pressed);
+        void SetMousePosition(float x, float y);
+        void ResetOnFocusLost();
+        void SetGameplayCapture(bool wantsMouse, bool wantsKeyboard,
+                                uint8_t swallowedMouseMask, const uint8_t blockedKeysMask[64]);
 
         void UpdateInput();
 
