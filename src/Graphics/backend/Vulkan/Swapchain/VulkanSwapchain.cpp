@@ -78,6 +78,10 @@ namespace Zero
 
         m_PresentMode = chooseSwapChainPresentMode(m_PhysicalDevice->Get().getSurfacePresentModesKHR(*m_Surface->Get()), policy);
 
+        vk::ImageUsageFlags imageUsage = vk::ImageUsageFlagBits::eColorAttachment;
+        if (surfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)
+            imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+
         vk::SwapchainCreateInfoKHR swapChainCreateInfo{};
         swapChainCreateInfo
             .setFlags(vk::SwapchainCreateFlagsKHR())
@@ -87,7 +91,7 @@ namespace Zero
             .setImageColorSpace(m_ColorSpace)
             .setImageExtent(m_Extent)
             .setImageArrayLayers(1) // unless developing a stereoscopic 3D application
-            .setImageUsage(vk::ImageUsageFlagBits::eColorAttachment)
+            .setImageUsage(imageUsage)
             .setImageSharingMode(vk::SharingMode::eExclusive)
             .setPreTransform(surfaceCapabilities.currentTransform)
             .setCompositeAlpha(vk::CompositeAlphaFlagBitsKHR::eOpaque)
