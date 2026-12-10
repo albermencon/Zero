@@ -15,6 +15,8 @@ namespace Zero
     {
         const char* path = nullptr;   // asset path, e.g. "Shaders/PBR.hlsl"
         const char* entryPoint = "main";
+        const void* spvData = nullptr; // optional embedded SPIR-V bytes
+        size_t      spvSize = 0;
     };
 
     // Describes all active shader stages for the pipeline.
@@ -29,11 +31,11 @@ namespace Zero
         ShaderDesc domain;               // tessellation eval     (DX12: DS, Vulkan: TES)
         ShaderDesc geometry;             // geometry shader
 
-        [[nodiscard]] constexpr bool hasVertex()   const { return vertex.path != nullptr; }
-        [[nodiscard]] constexpr bool hasFragment() const { return fragment.path != nullptr; }
-        [[nodiscard]] constexpr bool hasHull()      const { return hull.path != nullptr; }
-        [[nodiscard]] constexpr bool hasDomain()    const { return domain.path != nullptr; }
-        [[nodiscard]] constexpr bool hasGeometry()  const { return geometry.path != nullptr; }
+        [[nodiscard]] constexpr bool hasVertex()   const { return vertex.path != nullptr || (vertex.spvData != nullptr && vertex.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasFragment() const { return fragment.path != nullptr || (fragment.spvData != nullptr && fragment.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasHull()     const { return hull.path != nullptr || (hull.spvData != nullptr && hull.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasDomain()   const { return domain.path != nullptr || (domain.spvData != nullptr && domain.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasGeometry() const { return geometry.path != nullptr || (geometry.spvData != nullptr && geometry.spvSize > 0); }
     };
 
     struct PushConstantDesc

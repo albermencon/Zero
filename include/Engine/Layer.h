@@ -6,6 +6,7 @@
 namespace Zero
 {
     class FrameData;
+    class UIBuilder;
 
     class ZERO_API Layer
     {
@@ -22,6 +23,7 @@ namespace Zero
         virtual void OnUpdate(float dt) {}
         virtual void OnEvent(Event& event) {}
         virtual void OnImGuiRender() {}
+        virtual void OnUIBuild(UIBuilder& ui) {}
         virtual void OnRender(FrameData* frame) {}
 
         const std::string& GetName() const noexcept

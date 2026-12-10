@@ -1,4 +1,5 @@
 #pragma once
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include "Engine/Layer.h"
 
 namespace Zero
@@ -17,5 +18,9 @@ namespace Zero
         
         void Begin();
         void End(FrameData* currentFrame);
+
+        [[nodiscard]] bool WantsCaptureMouse() const noexcept;
+        [[nodiscard]] bool WantsCaptureKeyboard() const noexcept;
     };
 }
+#endif

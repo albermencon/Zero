@@ -29,7 +29,9 @@ namespace Zero
 
         if (desc.shaders.hasVertex())
         {
-            auto vertSource = SpirVSource::fromFile(desc.shaders.vertex.path);
+            auto vertSource = (desc.shaders.vertex.spvData && desc.shaders.vertex.spvSize > 0)
+                ? SpirVSource::fromEmbedded({ static_cast<const char*>(desc.shaders.vertex.spvData), desc.shaders.vertex.spvSize })
+                : SpirVSource::fromFile(desc.shaders.vertex.path);
             ownedModules.emplace_back(m_device->Get(), std::move(vertSource));
             const char* ep = desc.shaders.vertex.entryPoint ? desc.shaders.vertex.entryPoint : "main";
             shaderProgram.addStage(ShaderStage::vertex(ownedModules.back(), ep));
@@ -37,7 +39,9 @@ namespace Zero
 
         if (desc.shaders.hasFragment())
         {
-            auto fragSource = SpirVSource::fromFile(desc.shaders.fragment.path);
+            auto fragSource = (desc.shaders.fragment.spvData && desc.shaders.fragment.spvSize > 0)
+                ? SpirVSource::fromEmbedded({ static_cast<const char*>(desc.shaders.fragment.spvData), desc.shaders.fragment.spvSize })
+                : SpirVSource::fromFile(desc.shaders.fragment.path);
             ownedModules.emplace_back(m_device->Get(), std::move(fragSource));
             const char* ep = desc.shaders.fragment.entryPoint ? desc.shaders.fragment.entryPoint : "main";
             shaderProgram.addStage(ShaderStage::fragment(ownedModules.back(), ep));

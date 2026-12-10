@@ -13,7 +13,8 @@ namespace Zero
     class BufferDesc;
     struct GraphicsPipelineDesc;
     struct ComputePipelineDesc;
-    class TextureDesc;
+    struct ImageDesc;
+    struct TextureUpdate;
 
     class GraphicsDevice
     {
@@ -26,8 +27,16 @@ namespace Zero
         virtual ComputePipeline* CreateComputePipeline(const ComputePipelineDesc& desc) = 0;
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) = 0;
 
-        //virtual Texture* CreateTexture(const TextureDesc& desc) = 0;
-        //virtual void DeleteTexture(Texture* texture) = 0; // ?
+        virtual Texture* CreateTexture(const ImageDesc& desc) = 0;
+        virtual void DestroyTexture(Texture* texture) = 0;
+        virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) = 0;
+        virtual bool ReadbackTexture(Texture* src, std::vector<uint8_t>& outBytes) = 0;
+
+        [[nodiscard]] virtual uint64_t GetLastSubmittedEpoch() const noexcept { return 0; }
+        [[nodiscard]] virtual uint64_t GetCompletedGpuEpoch() const noexcept { return 0; }
+
+        virtual void ArmFrameCapture() {}
+        virtual bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) { return false; }
 
         // Frame lifecycle
         virtual bool BeginFrame() = 0;
@@ -41,9 +50,11 @@ namespace Zero
 
         virtual void RenderFrame(class FrameData* frame) = 0;
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         virtual void InitImGui() = 0;
         virtual void ShutdownImGui() = 0;
         virtual void UpdateImGuiTextures() = 0;
+#endif
 
         virtual void init() = 0;
         virtual void SwapBuffers() = 0;
