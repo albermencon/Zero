@@ -5,6 +5,7 @@
 #include <Engine/Graphics/ImageDesc.h>
 #include <Engine/Graphics/PipelineDesc.h>
 #include <Engine/Graphics/RHITypes.h>
+#include <vector>
 
 namespace Zero
 {
@@ -68,6 +69,16 @@ namespace Zero
         void UpdateTexture(TextureHandle handle, const TextureUpdate& update);
 
         void DestroyTexture(TextureHandle handle);
+
+        // Synchronous readback of a CopySrc-capable 2D texture (for diagnostics/tests).
+        bool ReadbackTexture(TextureHandle handle, std::vector<uint8_t>& outBytes);
+
+        // Diagnostic frame capture helpers for verifying rendered swapchain output.
+        void ArmFrameCapture();
+        bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
+
+        // Texture resource instrumentation snapshot.
+        [[nodiscard]] TextureResourceStats GetTextureResourceStats() const noexcept;
 
         // Pipelines
 

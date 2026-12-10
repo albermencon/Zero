@@ -4,6 +4,8 @@
 #include "Graphics/core/ResourceRegistry.h"
 #include <Engine/Thread/Mutex.h>
 #include <Engine/Thread/ScopedLock.h>
+#include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -22,13 +24,32 @@ namespace Zero
         uint64_t dstOffset = 0;
         std::vector<uint8_t> data;
     };
-    
-    struct TextureCreateRequest
+
+    struct TextureOpRequest
     {
-        TextureHandle handle;
-        ImageDesc desc;
+        enum class Type : uint8_t { Create, Update, Destroy };
+        Type type = Type::Create;
+        TextureHandle handle{};
+        ImageDesc desc{};
+        std::string ownedDebugName;
+        uint32_t mipLevel = 0;
+        uint32_t arrayLayer = 0;
+        uint32_t dstX = 0;
+        uint32_t dstY = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint8_t> data;
     };
-    
+
+    struct TextureMetadata
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        PixelFormat format = PixelFormat::Undefined;
+        uint16_t generation = 0;
+        bool alive = false;
+    };
+
     struct PipelineCreateRequest
     {
         PipelineHandle handle;
@@ -73,20 +94,36 @@ namespace Zero
         Zero::Mutex queueMutex;
         std::vector<BufferCreateRequest> pendingBuffers;
         std::vector<BufferUpdateRequest> pendingBufferUpdates;
-        std::vector<TextureCreateRequest> pendingTextures;
+        std::vector<TextureOpRequest> pendingTextureOps;
+        std::array<TextureMetadata, 16384> textureMeta{};
         std::vector<PipelineCreateRequest> pendingPipelines;
         std::vector<ComputePipelineCreateRequest> pendingComputePipelines;
         std::vector<ResourceDestroyRequest> pendingDestroys;
 
+        std::atomic<uint64_t> totalTextureUploadedBytes{ 0 };
+        std::atomic<uint32_t> liveNativeTextures{ 0 };
+        std::atomic<uint32_t> pendingTextureCreates{ 0 };
+        std::atomic<uint32_t> retiredTexturesPendingFence{ 0 };
+        std::atomic<uint32_t> failedTextureRequests{ 0 };
+
         void Clear()
         {
-            Zero::ScopedLock lock(queueMutex);
-            pendingBuffers.clear();
-            pendingBufferUpdates.clear();
-            pendingTextures.clear();
-            pendingPipelines.clear();
-            pendingComputePipelines.clear();
-            pendingDestroys.clear();
+            {
+                Zero::ScopedLock lock(queueMutex);
+                pendingBuffers.clear();
+                pendingBufferUpdates.clear();
+                pendingTextureOps.clear();
+                textureMeta.fill(TextureMetadata{});
+                pendingPipelines.clear();
+                pendingComputePipelines.clear();
+                pendingDestroys.clear();
+            }
+            bufferRegistry.ResetAll();
+            textureRegistry.ResetAll();
+            pipelineRegistry.ResetAll();
+            pendingTextureCreates.store(0, std::memory_order_relaxed);
+            retiredTexturesPendingFence.store(0, std::memory_order_relaxed);
+            liveNativeTextures.store(0, std::memory_order_relaxed);
         }
     };
 }

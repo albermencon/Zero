@@ -3,13 +3,32 @@
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
 #include "Graphics/Renderer/Renderer.h"
 #include "Graphics/core/Buffer.h"
+#include <Engine/Log.h>
 #include <Engine/Thread/ScopedLock.h>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 namespace Zero
 {
     namespace
     {
+        [[nodiscard]] uint32_t GetSupportedColorBpp(PixelFormat fmt) noexcept
+        {
+            switch (fmt)
+            {
+            case PixelFormat::R8_UNorm:
+                return 1;
+            case PixelFormat::RGBA8_UNorm:
+            case PixelFormat::RGBA8_UNorm_sRGB:
+            case PixelFormat::BGRA8_UNorm:
+            case PixelFormat::BGRA8_UNorm_sRGB:
+                return 4;
+            default:
+                return 0;
+            }
+        }
+
         template <typename RequestT, typename DescT, typename QueueT>
         PipelineHandle EnqueuePipelineRequest(RenderInterfaceImpl& impl, QueueT& queue, const DescT& desc)
         {
@@ -117,32 +136,225 @@ namespace Zero
     TextureHandle RenderInterface::CreateTexture(const ImageDesc& desc)
     {
         auto& impl = RenderInterfaceImpl::Get();
-        TextureHandle handle = impl.textureRegistry.Allocate();
-        
-        if (handle.IsValid())
+        constexpr uint32_t kMaxDimension = 16384;
+
+        const uint32_t bpp = GetSupportedColorBpp(desc.format);
+        if (desc.type != ImageType::Image2D ||
+            desc.width == 0 || desc.height == 0 ||
+            desc.width > kMaxDimension || desc.height > kMaxDimension ||
+            desc.depth != 1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
+            desc.samples != SampleCount::Count1 ||
+            desc.isDepthFormat() ||
+            !hasUsage(desc.usage, ImageUsage::Sampled) ||
+            bpp == 0)
         {
+            ZERO_CORE_ERROR("RenderInterface::CreateTexture rejected unsupported ImageDesc ({}x{}, format={})",
+                            desc.width, desc.height, static_cast<uint32_t>(desc.format));
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return TextureHandle{ 0 };
+        }
+
+        const uint64_t pixelCount = static_cast<uint64_t>(desc.width) * static_cast<uint64_t>(desc.height);
+        if (pixelCount > (std::numeric_limits<uint64_t>::max() / bpp))
+        {
+            ZERO_CORE_ERROR("RenderInterface::CreateTexture size overflow");
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return TextureHandle{ 0 };
+        }
+
+        TextureHandle handle = impl.textureRegistry.Allocate();
+        if (!handle.IsValid())
+        {
+            ZERO_CORE_ERROR("RenderInterface::CreateTexture registry exhausted");
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return TextureHandle{ 0 };
+        }
+
+        const uint32_t idx = handle.GetIndex();
 #ifdef ZERO_DEBUG
-            if (desc.debugName)
-                impl.textureRegistry.SetDebugName(handle.GetIndex(), desc.debugName);
+        if (desc.debugName)
+            impl.textureRegistry.SetDebugName(idx, desc.debugName);
 #endif
 
-            Zero::ScopedLock lock(impl.queueMutex);
-            impl.pendingTextures.push_back({ handle, desc });
-        }
+        TextureOpRequest req{};
+        req.type = TextureOpRequest::Type::Create;
+        req.handle = handle;
+        req.desc = desc;
+        if (desc.debugName)
+            req.ownedDebugName = desc.debugName;
+        req.desc.debugName = nullptr;
+
+        Zero::ScopedLock lock(impl.queueMutex);
+        impl.textureMeta[idx] = TextureMetadata{
+            desc.width,
+            desc.height,
+            desc.format,
+            handle.GetGeneration(),
+            true
+        };
+        impl.pendingTextureOps.push_back(std::move(req));
+        impl.pendingTextureCreates.fetch_add(1, std::memory_order_relaxed);
         return handle;
     }
 
     void RenderInterface::UpdateTexture(TextureHandle handle, const TextureUpdate& update)
     {
+        auto& impl = RenderInterfaceImpl::Get();
+        if (!handle.IsValid() || !update.data || update.dataSize == 0 ||
+            update.width == 0 || update.height == 0 ||
+            update.mipLevel != 0 || update.arrayLayer != 0)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture invalid parameters");
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const ResourceState state = impl.textureRegistry.GetState(handle);
+        if (state != ResourceState::Pending && state != ResourceState::Ready)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture called on non-live handle {}", handle.GetId());
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint32_t idx = handle.GetIndex();
+        if (idx == 0 || idx >= impl.textureMeta.size())
+        {
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        Zero::ScopedLock lock(impl.queueMutex);
+        const TextureMetadata& meta = impl.textureMeta[idx];
+        if (!meta.alive || meta.generation != handle.GetGeneration())
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture stale or destroyed handle {}", handle.GetId());
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        if (update.dstX > meta.width || update.dstY > meta.height ||
+            update.width > meta.width - update.dstX ||
+            update.height > meta.height - update.dstY)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture rect out of bounds ({},{} {}x{} in {}x{})",
+                            update.dstX, update.dstY, update.width, update.height, meta.width, meta.height);
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint32_t bpp = GetSupportedColorBpp(meta.format);
+        if (bpp == 0)
+        {
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint64_t rowBytes = static_cast<uint64_t>(update.width) * bpp;
+        const uint64_t stride = update.srcRowPitch == 0 ? rowBytes : static_cast<uint64_t>(update.srcRowPitch);
+        if (stride < rowBytes)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture srcRowPitch {} smaller than row bytes {}", stride, rowBytes);
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        if (update.height > 1 && static_cast<uint64_t>(update.height - 1) > (std::numeric_limits<uint64_t>::max() - rowBytes) / stride)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture byte size overflow");
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint64_t requiredInputBytes = update.height > 1
+            ? (static_cast<uint64_t>(update.height - 1) * stride + rowBytes)
+            : rowBytes;
+        if (update.dataSize < requiredInputBytes)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture insufficient dataSize {} < required {}", update.dataSize, requiredInputBytes);
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint64_t packedBytes = rowBytes * update.height;
+        TextureOpRequest req{};
+        req.type = TextureOpRequest::Type::Update;
+        req.handle = handle;
+        req.mipLevel = update.mipLevel;
+        req.arrayLayer = update.arrayLayer;
+        req.dstX = update.dstX;
+        req.dstY = update.dstY;
+        req.width = update.width;
+        req.height = update.height;
+        req.data.resize(static_cast<size_t>(packedBytes));
+
+        const uint8_t* srcPtr = static_cast<const uint8_t*>(update.data);
+        if (stride == rowBytes)
+        {
+            std::memcpy(req.data.data(), srcPtr, static_cast<size_t>(packedBytes));
+        }
+        else
+        {
+            for (uint32_t row = 0; row < update.height; ++row)
+            {
+                std::memcpy(req.data.data() + static_cast<size_t>(row) * rowBytes,
+                            srcPtr + static_cast<size_t>(row) * stride,
+                            static_cast<size_t>(rowBytes));
+            }
+        }
+
+        impl.pendingTextureOps.push_back(std::move(req));
     }
 
     void RenderInterface::DestroyTexture(TextureHandle handle)
     {
+        if (!handle.IsValid())
+            return;
+
         auto& impl = RenderInterfaceImpl::Get();
+        const uint32_t idx = handle.GetIndex();
+        if (idx == 0 || idx >= impl.textureMeta.size())
+            return;
+
         impl.textureRegistry.Deallocate(handle);
-        
+
         Zero::ScopedLock lock(impl.queueMutex);
-        impl.pendingDestroys.push_back({ handle.value, ResourceDestroyRequest::Type::Texture });
+        TextureMetadata& meta = impl.textureMeta[idx];
+        if (meta.alive && meta.generation == handle.GetGeneration())
+        {
+            meta.alive = false;
+            TextureOpRequest req{};
+            req.type = TextureOpRequest::Type::Destroy;
+            req.handle = handle;
+            impl.pendingTextureOps.push_back(std::move(req));
+        }
+    }
+
+    bool RenderInterface::ReadbackTexture(TextureHandle handle, std::vector<uint8_t>& outBytes)
+    {
+        return Renderer::Get().ReadbackTexture(handle, outBytes);
+    }
+
+    void RenderInterface::ArmFrameCapture()
+    {
+        Renderer::Get().ArmFrameCapture();
+    }
+
+    bool RenderInterface::ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight)
+    {
+        return Renderer::Get().ReadCapturedFrame(outRgba, outWidth, outHeight);
+    }
+
+    TextureResourceStats RenderInterface::GetTextureResourceStats() const noexcept
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        TextureResourceStats stats{};
+        stats.totalUploadedBytes = impl.totalTextureUploadedBytes.load(std::memory_order_relaxed);
+        stats.liveNativeTextures = impl.liveNativeTextures.load(std::memory_order_relaxed);
+        stats.pendingTextures = impl.pendingTextureCreates.load(std::memory_order_relaxed);
+        stats.retiredPendingFence = impl.retiredTexturesPendingFence.load(std::memory_order_relaxed);
+        stats.failedRequests = impl.failedTextureRequests.load(std::memory_order_relaxed);
+        return stats;
     }
 
     PipelineHandle RenderInterface::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc)

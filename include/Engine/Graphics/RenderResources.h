@@ -82,6 +82,18 @@ namespace Zero
         uint32_t    arrayLayer = 0;
         uint32_t    width = 0;
         uint32_t    height = 0;
+        uint32_t    dstX = 0;
+        uint32_t    dstY = 0;
+        uint32_t    srcRowPitch = 0;  // 0 = tightly packed (width * bytesPerPixel)
+    };
+
+    struct ZERO_API TextureResourceStats
+    {
+        uint64_t totalUploadedBytes = 0;
+        uint32_t liveNativeTextures = 0;
+        uint32_t pendingTextures = 0;
+        uint32_t retiredPendingFence = 0;
+        uint32_t failedRequests = 0;
     };
 
     // BufferUpdate

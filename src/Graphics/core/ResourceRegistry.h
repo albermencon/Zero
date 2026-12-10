@@ -74,10 +74,12 @@ namespace Zero
             uint32_t index = handle.GetIndex();
             if (index == 0 || index >= Capacity) return;
 
+            Zero::ScopedLock lock(m_mutex);
             Detail::ResourceSlot<BackendType>& slot = m_slots[index];
-            
-            // Only deallocate if generation matches
-            if (slot.generation.load(std::memory_order_acquire) == handle.GetGeneration())
+
+            // Only deallocate if generation matches and slot is not already Invalid
+            if (slot.generation.load(std::memory_order_acquire) == handle.GetGeneration() &&
+                slot.state.load(std::memory_order_acquire) != ResourceState::Invalid)
             {
                 slot.state.store(ResourceState::DestroyPending, std::memory_order_release);
             }
@@ -98,6 +100,7 @@ namespace Zero
             if (slot.state.load(std::memory_order_relaxed) != ResourceState::DestroyPending)
                 return;
 
+            slot.resource = BackendType{};
             slot.state.store(ResourceState::Invalid, std::memory_order_release);
             slot.generation.store(slot.generation.load(std::memory_order_relaxed) + 1, std::memory_order_release); // Increment generation to invalidate old handles
 
@@ -134,19 +137,27 @@ namespace Zero
         }
 
         // Called by RenderThread when resource is created.
-        void MarkReady(HandleType handle, const BackendType& backendResource)
+        // Transitions Pending -> Ready only for matching generation.
+        bool MarkReady(HandleType handle, const BackendType& backendResource)
         {
             uint32_t index = handle.GetIndex();
-            if (index == 0 || index >= Capacity) return;
-            
+            if (index == 0 || index >= Capacity) return false;
+
+            Zero::ScopedLock lock(m_mutex);
             Detail::ResourceSlot<BackendType>& slot = m_slots[index];
             if (slot.generation.load(std::memory_order_acquire) != handle.GetGeneration())
             {
-                return; // stale handle request abort
+                return false; // stale handle request abort
+            }
+
+            if (slot.state.load(std::memory_order_acquire) != ResourceState::Pending)
+            {
+                return false; // canceled (e.g. DestroyPending) — never resurrect
             }
 
             slot.resource = backendResource;
             slot.state.store(ResourceState::Ready, std::memory_order_release);
+            return true;
         }
         
 #ifdef ZERO_DEBUG
@@ -221,6 +232,24 @@ namespace Zero
                     h.value = (static_cast<uint32_t>(m_slots[i].generation.load(std::memory_order_relaxed)) << 16) | i;
                     func(h, m_slots[i].resource);
                 }
+            }
+        }
+
+        void ResetAll()
+        {
+            Zero::ScopedLock lock(m_mutex);
+            m_freeIndices.clear();
+            m_freeIndices.reserve(Capacity);
+            for (uint16_t i = Capacity - 1; i > 0; --i)
+            {
+                m_slots[i].resource = BackendType{};
+                m_slots[i].state.store(ResourceState::Invalid, std::memory_order_relaxed);
+                const uint16_t nextGen = static_cast<uint16_t>(m_slots[i].generation.load(std::memory_order_relaxed) + 1);
+                m_slots[i].generation.store(nextGen == 0 ? 1 : nextGen, std::memory_order_relaxed);
+#ifdef ZERO_DEBUG
+                m_slots[i].debugName.clear();
+#endif
+                m_freeIndices.push_back(i);
             }
         }
 
