@@ -9,8 +9,11 @@
 #include <Engine/Scene/SceneManager.h>
 #include <Engine/ConfigSystem.h>
 #include <Engine/File/FileWatcher.h>
+#include <Engine/UI/UIContext.h>
 #include "Layers/LayerStack.h"
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include "Engine/Layers/ImGuiLayer.h"
+#endif
 #include "Platform/InputInternal.h"
 #include "Graphics/Renderer/Renderer.h"
 #include "JobSystem/BlockingThreadPool.h"
@@ -100,12 +103,21 @@ namespace Zero
         BlockingThreadPool::Get().Init(NumWorkers);
         FileWatcher::Get().Init();
 
+        m_UIContext = std::make_unique<UIContext>();
+        {
+            auto [winW, winH] = m_Window->GetWindowSize();
+            auto [fbW, fbH] = m_Window->GetFrameBufferSize();
+            m_UIContext->SetViewport(winW, winH, fbW, fbH, m_Window->GetContentScale(), m_uiScale, m_surfaceRevision);
+        }
+
         m_ecsState->physicsWorld.Init(PhysicsWorldConfig::Default());
         EcsIntegration<PhysicsSyncSystem>::PushSystem(*this, m_ecsState->physicsWorld);
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         auto imGuiLayer = std::make_unique<ImGuiLayer>();
         m_ImGuiLayer = imGuiLayer.get();
         PushOverlay(std::move(imGuiLayer));
+#endif
     }
 
     Application::~Application()
@@ -127,7 +139,20 @@ namespace Zero
 
         m_ecsState.reset();
         Renderer::Get().Shutdown();
+        m_UIContext.reset();
         SceneManager::Get().Shutdown();
+    }
+
+    UIContext& Application::GetUIContext()
+    {
+        ZERO_CORE_ASSERT(m_UIContext, "UIContext is null!");
+        return *m_UIContext;
+    }
+
+    const UIContext& Application::GetUIContext() const
+    {
+        ZERO_CORE_ASSERT(m_UIContext, "UIContext is null!");
+        return *m_UIContext;
     }
 
     void Application::PushLayer(std::unique_ptr<Layer> layer)
@@ -243,8 +268,19 @@ namespace Zero
 
         while (m_Running)
         {
-            m_Window->PollEvents(); // Poll OS events
             Input::UpdateInput();
+            m_Window->PollEvents(); // Poll OS events
+            if (m_UIContext)
+            {
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+                const bool toolMouse = m_ImGuiLayer ? m_ImGuiLayer->WantsCaptureMouse() : false;
+                const bool toolKey = m_ImGuiLayer ? m_ImGuiLayer->WantsCaptureKeyboard() : false;
+#else
+                const bool toolMouse = false;
+                const bool toolKey = false;
+#endif
+                m_UIContext->SyncGameplayInputState(toolMouse, toolKey);
+            }
             FileWatcher::Get().Poll();
             Time::Update();
 
@@ -318,12 +354,14 @@ namespace Zero
             // End-of-frame tombstone clear — preserves pool capacity (zero allocations).
             ecsReg.ClearTombstones();
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
             m_ImGuiLayer->Begin();
 
             for (auto& layer : *m_LayerStack)
             {
                 layer->OnImGuiRender();
             }
+#endif
 
             SceneManager::Get().FlushCommands();
 
@@ -332,12 +370,28 @@ namespace Zero
 
             FrameData* frame = SceneManager::Get().BuildFrame(frameIndex, dt);
 
+            if (frame && m_UIContext)
+            {
+                auto [winW, winH] = m_Window->GetWindowSize();
+                auto [fbW, fbH] = m_Window->GetFrameBufferSize();
+                m_UIContext->SetViewport(winW, winH, fbW, fbH, m_Window->GetContentScale(), m_uiScale, m_surfaceRevision);
+
+                UIBuilder& ui = m_UIContext->BeginLayout();
+                for (auto& layer : *m_LayerStack)
+                {
+                    layer->OnUIBuild(ui);
+                }
+                m_UIContext->EndLayout(frame->ui);
+            }
+
             for (auto& layer : *m_LayerStack)
             {
                 layer->OnRender(frame);
             }
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
             m_ImGuiLayer->End(frame);
+#endif
 
             Renderer::Get().SubmitFrame(frame);
             frameIndex++;
@@ -351,12 +405,35 @@ namespace Zero
         dispatcher.Dispatch<WindowCloseEvent>(BIND_EVENT_FN(Application::OnWindowClose));
         dispatcher.Dispatch<RenderSurfaceResize>(BIND_EVENT_FN(Application::OnRenderSurfaceResize));
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+        if (m_ImGuiLayer && !e.Handled)
+        {
+            m_ImGuiLayer->OnEvent(e);
+        }
+#endif
+
+        if (m_UIContext && !e.Handled)
+        {
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+            const bool toolMouse = m_ImGuiLayer ? m_ImGuiLayer->WantsCaptureMouse() : false;
+            const bool toolKey = m_ImGuiLayer ? m_ImGuiLayer->WantsCaptureKeyboard() : false;
+#else
+            const bool toolMouse = false;
+            const bool toolKey = false;
+#endif
+            m_UIContext->HandleEvent(e, toolMouse, toolKey);
+        }
+
         ZERO_CORE_ASSERT(m_LayerStack, "LayerStack is null!");
 
         for (auto it = m_LayerStack->rbegin(); it != m_LayerStack->rend(); ++it)
         {
             if (e.Handled)
                 break;
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+            if ((*it).get() == m_ImGuiLayer)
+                continue;
+#endif
             (*it)->OnEvent(e);
         }
     }
@@ -376,6 +453,13 @@ namespace Zero
         }
 
         m_Minimized = false;
+        ++m_surfaceRevision;
+        if (m_UIContext && m_Window)
+        {
+            auto [winW, winH] = m_Window->GetWindowSize();
+            auto [fbW, fbH] = m_Window->GetFrameBufferSize();
+            m_UIContext->SetViewport(winW, winH, fbW, fbH, m_Window->GetContentScale(), m_uiScale, m_surfaceRevision);
+        }
         Renderer::Get().OnRenderSurfaceResize();
         return true; // the layers don't need to see this event
     }

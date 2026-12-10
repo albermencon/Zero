@@ -1,4 +1,5 @@
 #pragma once
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <vector>
 #include <imgui.h>
 
@@ -29,3 +30,4 @@ namespace Zero
         size_t m_ActiveDrawLists = 0;
     };
 }
+#endif

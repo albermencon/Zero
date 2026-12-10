@@ -19,6 +19,7 @@ import vulkan_hpp;
 #include "Graphics/backend/Vulkan/Command/VulkanCommandContext.h"
 #include "Graphics/backend/Vulkan/Sync/VulkanSyncObjects.h"
 #include "Graphics/backend/Vulkan/VMA/VulkanMemoryAllocator.h"
+#include "Graphics/backend/Vulkan/UI/VulkanUIRenderer.h"
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -42,9 +43,11 @@ namespace Zero
         virtual bool BeginFrame() override;
         virtual void RenderFrame(class FrameData* frame) override;
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         virtual void InitImGui() override;
         virtual void ShutdownImGui() override;
         virtual void UpdateImGuiTextures() override;
+#endif
 
         virtual void OnFinished() override;
 
@@ -60,6 +63,17 @@ namespace Zero
 
         virtual ComputePipeline* CreateComputePipeline(const ComputePipelineDesc& desc) override;
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) override;
+
+        virtual Texture* CreateTexture(const ImageDesc& desc) override;
+        virtual void DestroyTexture(Texture* texture) override;
+        virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) override;
+        virtual bool ReadbackTexture(Texture* src, std::vector<uint8_t>& outBytes) override;
+
+        [[nodiscard]] virtual uint64_t GetLastSubmittedEpoch() const noexcept override { return m_submittedEpoch; }
+        [[nodiscard]] virtual uint64_t GetCompletedGpuEpoch() const noexcept override { return m_completedEpoch; }
+
+        virtual void ArmFrameCapture() override;
+        virtual bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
 
         virtual void FlushTransfers() override;
 
@@ -118,6 +132,18 @@ namespace Zero
             VkDeviceSize size = 0;
         };
 
+        struct PendingImageUpload
+        {
+            class VulkanTexture* texture = nullptr;
+            VkDeviceSize srcOffset = 0;
+            uint32_t dstX = 0;
+            uint32_t dstY = 0;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t mipLevel = 0;
+            uint32_t arrayLayer = 0;
+        };
+
         static constexpr size_t STAGING_SLAB_SIZE = 32 * 1024 * 1024;
         static constexpr size_t STAGING_BUFFER_SIZE = STAGING_SLAB_SIZE * MAX_FRAMES_IN_FLIGHT;
 
@@ -128,6 +154,8 @@ namespace Zero
 
         std::vector<PendingStagingCopy> m_pendingStagingCopies;
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
+        std::vector<PendingImageUpload> m_pendingImageUploads;
+        std::vector<class VulkanTexture*> m_uploadedTexturesToTransition;
     private:
         VulkanInstance m_instance;
         VulkanSurface m_surface;
@@ -137,7 +165,9 @@ namespace Zero
         VulkanCommandContext m_commandcontext;
         VulkanSyncObjects m_syncobjects;
         VulkanMemory m_memoryAllocator;
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         vk::raii::DescriptorPool m_ImGuiDescriptorPool{nullptr};
+#endif
     private:
         VkFormat m_cachedSwapchainFormat = VK_FORMAT_UNDEFINED;
         uint32_t m_currentImageIndex = 0;
@@ -145,6 +175,25 @@ namespace Zero
 
     private:
         uint32_t currentFrame = 0;
+        uint64_t m_submittedEpoch = 0;
+        uint64_t m_completedEpoch = 0;
+        uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
+        uint64_t m_nextTextureVersion = 1;
+        vk::raii::Sampler m_linearClampSampler{ nullptr };
+        VulkanUIRenderer m_uiRenderer;
+
+        struct FrameCaptureBuffer
+        {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            void* mapped = nullptr;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            vk::Format format = vk::Format::eUndefined;
+            bool armed = false;
+            bool ready = false;
+        };
+        FrameCaptureBuffer m_captureBuffer{};
 #ifdef ZERO_ENABLE_PROFILING
         VulkanGpuProfiler m_gpuProfiler;
         TracyVkCtx m_tracyVkCtx = nullptr;

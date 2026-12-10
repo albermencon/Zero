@@ -8,11 +8,15 @@
 #include <Engine/Window.h>
 #include <Engine/Log.h>
 #include <Engine/Graphics/RenderResources.h>
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <Engine/Graphics/ImGuiFrame.h>
+#endif
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <imgui.h>
 #include <backends/imgui_impl_opengl3.h>
+#endif
 
 namespace Zero
 {
@@ -163,6 +167,7 @@ namespace Zero
         return true;
     }
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
     void OpenGLDevice::InitImGui()
     {
         if (!m_contextMadeCurrentOnRenderThread)
@@ -194,6 +199,7 @@ namespace Zero
                 ImGui_ImplOpenGL3_UpdateTexture(tex);
         }
     }
+#endif
 
     void OpenGLDevice::RenderFrame(FrameData* frame)
     {
@@ -208,11 +214,13 @@ namespace Zero
         glBindVertexArray(0);
         glUseProgram(0);
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         ImDrawData* drawData = frame->imguiFrame.GetNativeDrawData();
         if (drawData)
         {
             ImGui_ImplOpenGL3_RenderDrawData(drawData);
         }
+#endif
     }
 
     void OpenGLDevice::OnFinished()
@@ -235,6 +243,24 @@ namespace Zero
     {
         ZERO_CORE_ERROR("Compute pipeline creation not implemented");
         return nullptr;
+    }
+
+    Texture* OpenGLDevice::CreateTexture(const ImageDesc&)
+    {
+        ZERO_CORE_ERROR("OpenGL CreateTexture not implemented");
+        return nullptr;
+    }
+
+    void OpenGLDevice::DestroyTexture(Texture*) {}
+
+    bool OpenGLDevice::UpdateTexture(Texture*, const TextureUpdate&)
+    {
+        return false;
+    }
+
+    bool OpenGLDevice::ReadbackTexture(Texture*, std::vector<uint8_t>&)
+    {
+        return false;
     }
 
     Buffer* OpenGLDevice::CreateBuffer(const BufferDesc& desc)

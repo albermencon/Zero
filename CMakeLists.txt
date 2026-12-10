@@ -12,6 +12,7 @@ option(BUILD_SHARED "Build as shared library" OFF)
 option(ZERO_ENABLE_PROFILING "Enable Tracy profiling" ON) # profiling with tracy
 option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_PROFILING)" OFF)
 option(ZERO_DOUBLE_PRECISION "Use 64-bit double precision for world-space positions" ON)
+option(ZERO_ENABLE_IMGUI_TOOLS "Enable Dear ImGui developer tools" ON)
 
 # Forward precision mode to Jolt before third_party/joltphysics is added
 set(DOUBLE_PRECISION ${ZERO_DOUBLE_PRECISION} CACHE BOOL "" FORCE)
@@ -22,6 +23,10 @@ file(GLOB_RECURSE ZERO_SOURCES CONFIGURE_DEPENDS
 
 # Remove all platform-specific thread impls from the glob result
 list(FILTER ZERO_SOURCES EXCLUDE REGEX ".*/Thread/Platform/.*\\.cpp$")
+
+if(NOT ZERO_ENABLE_IMGUI_TOOLS)
+    list(FILTER ZERO_SOURCES EXCLUDE REGEX ".*/(ImGuiLayer|ImGuiFrame)\\.cpp$")
+endif()
 
 # Add only the correct one back
 if(WIN32)
@@ -83,12 +88,68 @@ target_include_directories(Zero
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
+
+set(ZERO_SLANGC_EXE "${CMAKE_BINARY_DIR}/slang-build/Release/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}")
+set(ZERO_UI_SLANG "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/ui.slang")
+set(ZERO_UI_VERT_SPV "${CMAKE_CURRENT_BINARY_DIR}/Shaders/ui.vert.spv")
+set(ZERO_UI_FRAG_SPV "${CMAKE_CURRENT_BINARY_DIR}/Shaders/ui.frag.spv")
+set(ZERO_UI_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ui_shaders_spv.h")
+
+add_custom_command(
+    OUTPUT "${ZERO_UI_VERT_SPV}" "${ZERO_UI_FRAG_SPV}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/Shaders"
+    COMMAND "${ZERO_SLANGC_EXE}" "${ZERO_UI_SLANG}" -target spirv -profile spirv_1_5 -entry vertMain -stage vertex -o "${ZERO_UI_VERT_SPV}"
+    COMMAND "${ZERO_SLANGC_EXE}" "${ZERO_UI_SLANG}" -target spirv -profile spirv_1_5 -entry fragMain -stage fragment -o "${ZERO_UI_FRAG_SPV}"
+    DEPENDS "${ZERO_UI_SLANG}" slang_build
+    COMMENT "Compiling Zero UI Slang shader to SPIR-V"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${ZERO_UI_SPV_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DVERT_SPV=${ZERO_UI_VERT_SPV}"
+        "-DFRAG_SPV=${ZERO_UI_FRAG_SPV}"
+        "-DOUT_HEADER=${ZERO_UI_SPV_HEADER}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+    DEPENDS "${ZERO_UI_VERT_SPV}" "${ZERO_UI_FRAG_SPV}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+    COMMENT "Embedding Zero UI SPIR-V shaders"
+    VERBATIM
+)
+
+set(ZERO_DEFAULT_FONT_TTF "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter.ttf")
+set(ZERO_DEFAULT_FONT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/default_font_ttf.h")
+
+add_custom_command(
+    OUTPUT "${ZERO_DEFAULT_FONT_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DIN_FILE=${ZERO_DEFAULT_FONT_TTF}"
+        "-DOUT_HEADER=${ZERO_DEFAULT_FONT_HEADER}"
+        "-DSYMBOL_NAME=kDefaultFontTtf"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    DEPENDS "${ZERO_DEFAULT_FONT_TTF}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    COMMENT "Embedding Zero default UI font"
+    VERBATIM
+)
+
+add_custom_target(ZeroUIShaders
+    DEPENDS "${ZERO_UI_VERT_SPV}" "${ZERO_UI_FRAG_SPV}" "${ZERO_UI_SPV_HEADER}" "${ZERO_DEFAULT_FONT_HEADER}"
+)
+add_dependencies(Zero ZeroUIShaders)
+set_source_files_properties("${ZERO_UI_SPV_HEADER}" "${ZERO_DEFAULT_FONT_HEADER}" PROPERTIES GENERATED TRUE)
+target_sources(Zero PRIVATE "${ZERO_UI_SPV_HEADER}" "${ZERO_DEFAULT_FONT_HEADER}")
 
 target_link_libraries(Zero PRIVATE spdlog::spdlog)
 target_link_libraries(Zero PRIVATE glfw)
 target_link_libraries(Zero PRIVATE glad::glad)
-target_link_libraries(Zero PUBLIC imgui)
+if(ZERO_ENABLE_IMGUI_TOOLS)
+    target_compile_definitions(Zero PUBLIC ZERO_ENABLE_IMGUI_TOOLS)
+    target_link_libraries(Zero PUBLIC imgui)
+endif()
+target_link_libraries(Zero PRIVATE clay_impl)
+target_link_libraries(Zero PRIVATE freetype)
 target_link_libraries(Zero PRIVATE hwy)
 target_link_libraries(Zero PRIVATE Jolt)
 target_link_libraries(Zero PRIVATE moodycamel)
@@ -183,5 +244,11 @@ endif()
 option(ZERO_BUILD_BENCHMARKS "Build and include the micro-benchmarking suite" ON)
 if(ZERO_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
+endif()
+
+# Standalone UI fixture
+option(ZERO_BUILD_UI_FIXTURE "Build the standalone Zero UI fixture executable" ON)
+if(ZERO_BUILD_UI_FIXTURE)
+    add_subdirectory(examples/UIFixture)
 endif()
 

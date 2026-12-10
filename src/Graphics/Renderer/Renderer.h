@@ -14,6 +14,8 @@ namespace Zero
 {
 	class GraphicsDevice;
 	class Buffer;
+	class Texture;
+	struct TextureOpRequest;
 
 	class Renderer
 	{
@@ -30,12 +32,14 @@ namespace Zero
 		void Shutdown();
 		void WaitIdle();
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 		void InitImGui();
 		void ShutdownImGui();
 
 		// Uploads pending Dear ImGui texture updates synchronously on the render
 		// thread (blocks until done). Safe to call from the main thread.
 		void UpdateImGuiTextures();
+#endif
 
 		void OnRenderSurfaceResize();
 
@@ -46,11 +50,18 @@ namespace Zero
 
 		void SubmitRenderCommand(std::move_only_function<void()> cmd);
 
+		bool ReadbackTexture(TextureHandle handle, std::vector<uint8_t>& outBytes);
+		void ArmFrameCapture();
+		bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
+
 		[[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
 
 	private:
 		void RenderLoop();
 		void ProcessResourceRequests();
+		void ProcessTextureRequests(bool canStageUploads);
+		void ReclaimRetiredTextures(bool forceDrainAll);
+		void AdvanceRetiredTextureSubmits(bool wasSubmitted);
 		void ExecuteRenderCommands();
 
 		void CreateStagingBuffer();
@@ -77,6 +88,15 @@ namespace Zero
 			uint32_t frameCountdown;
 		};
 		std::vector<DeferredDestroy> m_deferredDestroys;
+
+		struct RetiredTexture {
+			TextureHandle handle{};
+			Texture* resource = nullptr;
+			uint32_t pendingQueueSubmits = 0;
+			uint64_t retireFenceEpoch = 0;
+		};
+		std::vector<RetiredTexture> m_retiredTextures;
+		std::vector<TextureOpRequest> m_carriedTextureOps;
 
 #ifdef ZERO_ENABLE_PROFILING
 		mutable Zero::Mutex m_timingsMutex;

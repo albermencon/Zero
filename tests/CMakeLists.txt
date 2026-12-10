@@ -11,6 +11,12 @@ add_executable(ZeroTests
 
 # Link against the engine (Zero) and doctest
 target_link_libraries(ZeroTests PRIVATE Zero doctest)
+if (ZERO_IPO_SUPPORTED)
+    set_target_properties(ZeroTests PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
+        INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON
+    )
+endif()
 target_include_directories(ZeroTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/moodycamel
     ${CMAKE_CURRENT_SOURCE_DIR}/../src

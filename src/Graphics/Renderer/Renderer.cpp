@@ -7,6 +7,7 @@
 #include <semaphore>
 #include <algorithm>
 #include "Graphics/core/GraphicsCore.h"
+#include "Graphics/core/Texture.h"
 #include "Graphics/BackendFactory/GraphicsBackendFactory.h"
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
 #include "Graphics/Renderer/Renderer.h"
@@ -66,13 +67,20 @@ namespace Zero
 			impl.bufferRegistry.ForEach([this](BufferHandle h, Buffer* b) {
 				if (b) m_backend->DestroyBuffer(b);
 			});
-			impl.textureRegistry.ForEach([this](TextureHandle h, Texture* t) {
-				// if (t) m_backend->DestroyTexture(t);
+			ReclaimRetiredTextures(true);
+			impl.textureRegistry.ForEach([this, &impl](TextureHandle h, Texture* t) {
+				if (t)
+				{
+					m_backend->DestroyTexture(t);
+					impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
+				}
 			});
 			impl.pipelineRegistry.ForEach([this](PipelineHandle h, Pipeline* p) {
 				// if (p) m_backend->DestroyPipeline(p);
 			});
 
+			m_retiredTextures.clear();
+			m_carriedTextureOps.clear();
 			impl.Clear();
 			m_deferredDestroys.clear();
 		}
@@ -135,6 +143,7 @@ namespace Zero
 		}
 	}
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 	void Renderer::InitImGui()
 	{
 		std::binary_semaphore sem(0);
@@ -163,6 +172,58 @@ namespace Zero
 			sem.release();
 		});
 		sem.acquire();
+	}
+#endif
+
+	bool Renderer::ReadbackTexture(TextureHandle handle, std::vector<uint8_t>& outBytes)
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_running.load(std::memory_order_acquire) || !handle.IsValid())
+			return false;
+
+		bool ok = false;
+		std::binary_semaphore sem(0);
+		SubmitRenderCommand([this, handle, &outBytes, &ok, &sem]() {
+			if (m_backend)
+			{
+				auto& impl = RenderInterfaceImpl::Get();
+				Texture* tex = impl.textureRegistry.GetBackendResource(handle);
+				if (tex)
+					ok = m_backend->ReadbackTexture(tex, outBytes);
+			}
+			sem.release();
+		});
+		sem.acquire();
+		return ok;
+	}
+
+	void Renderer::ArmFrameCapture()
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_running.load(std::memory_order_acquire))
+			return;
+
+		std::binary_semaphore sem(0);
+		SubmitRenderCommand([this, &sem]() {
+			if (m_backend)
+				m_backend->ArmFrameCapture();
+			sem.release();
+		});
+		sem.acquire();
+	}
+
+	bool Renderer::ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight)
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_running.load(std::memory_order_acquire))
+			return false;
+
+		bool ok = false;
+		std::binary_semaphore sem(0);
+		SubmitRenderCommand([this, &outRgba, &outWidth, &outHeight, &ok, &sem]() {
+			if (m_backend)
+				ok = m_backend->ReadCapturedFrame(outRgba, outWidth, outHeight);
+			sem.release();
+		});
+		sem.acquire();
+		return ok;
 	}
 
 	void Renderer::RenderLoop()
@@ -206,6 +267,11 @@ namespace Zero
 			if (!m_backend->BeginFrame())
 #endif
 			{
+				if (frame)
+					frame->Clear();
+				ProcessTextureRequests(false);
+				AdvanceRetiredTextureSubmits(false);
+				ReclaimRetiredTextures(false);
 				m_queue.FrameConsumed();
 				Thread::Sleep(1); // Yield while the backend is unready
 				continue;
@@ -248,11 +314,7 @@ namespace Zero
 			m_backend->SwapBuffers();
 #endif
 
-			// 1. Wait for frame
-			// 2. Consume from FrameQueue
-			// 3. Submit to GPU
-			// 4. Call OnFrameCompleted()
-
+			AdvanceRetiredTextureSubmits(true);
 			Thread::Yield();
 			m_queue.FrameConsumed();
 			ZERO_PROFILE_FRAME_NAME("Render");
@@ -275,7 +337,6 @@ namespace Zero
 
 		static std::vector<BufferCreateRequest> localBuffers;
 		static std::vector<BufferUpdateRequest> localBufferUpdates;
-		static std::vector<TextureCreateRequest> localTextures;
 		static std::vector<PipelineCreateRequest> localPipelines;
 		static std::vector<ComputePipelineCreateRequest> localComputePipelines;
 		static std::vector<ResourceDestroyRequest> localDestroys;
@@ -284,7 +345,6 @@ namespace Zero
 			Zero::ScopedLock lock(impl.queueMutex);
 			localBuffers.swap(impl.pendingBuffers);
 			localBufferUpdates.swap(impl.pendingBufferUpdates);
-			localTextures.swap(impl.pendingTextures);
 			localPipelines.swap(impl.pendingPipelines);
 			localComputePipelines.swap(impl.pendingComputePipelines);
 			localDestroys.swap(impl.pendingDestroys);
@@ -320,11 +380,9 @@ namespace Zero
 			}
 		}
 
-		// Process Texture Creations
-		for (const auto& req : localTextures)
-		{
-			impl.textureRegistry.MarkReady(req.handle, nullptr);
-		}
+		// Process Texture Creations, Updates, and Retirements
+		ProcessTextureRequests(true);
+		ReclaimRetiredTextures(false);
 
 		// Process Graphics Pipeline Creations
 		for (auto& req : localPipelines)
@@ -409,9 +467,180 @@ namespace Zero
 
 		localBuffers.clear();
 		localBufferUpdates.clear();
-		localTextures.clear();
 		localPipelines.clear();
 		localComputePipelines.clear();
 		localDestroys.clear();
+	}
+
+	void Renderer::ProcessTextureRequests(bool canStageUploads)
+	{
+		auto& impl = RenderInterfaceImpl::Get();
+		std::vector<TextureOpRequest> localOps;
+		localOps.swap(m_carriedTextureOps);
+
+		{
+			Zero::ScopedLock lock(impl.queueMutex);
+			if (!impl.pendingTextureOps.empty())
+			{
+				localOps.insert(
+					localOps.end(),
+					std::make_move_iterator(impl.pendingTextureOps.begin()),
+					std::make_move_iterator(impl.pendingTextureOps.end())
+				);
+				impl.pendingTextureOps.clear();
+			}
+		}
+
+		for (auto& op : localOps)
+		{
+			switch (op.type)
+			{
+			case TextureOpRequest::Type::Create:
+			{
+				impl.pendingTextureCreates.fetch_sub(1, std::memory_order_relaxed);
+				if (impl.textureRegistry.GetState(op.handle) != ResourceState::Pending)
+				{
+					// Canceled before native allocation
+					break;
+				}
+
+				op.desc.debugName = op.ownedDebugName.empty() ? nullptr : op.ownedDebugName.c_str();
+				Texture* tex = m_backend->CreateTexture(op.desc);
+				if (!tex)
+				{
+					ZERO_CORE_ERROR("Failed to create texture for handle {}", op.handle.GetId());
+					impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+					impl.textureRegistry.MarkFailed(op.handle);
+					break;
+				}
+
+				if (!impl.textureRegistry.MarkReady(op.handle, tex))
+				{
+					// Handle was canceled or became stale during allocation — release immediately
+					m_backend->DestroyTexture(tex);
+					break;
+				}
+
+				impl.liveNativeTextures.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+
+			case TextureOpRequest::Type::Update:
+			{
+				const ResourceState state = impl.textureRegistry.GetState(op.handle);
+				if (!canStageUploads)
+				{
+					if (state == ResourceState::Pending || state == ResourceState::Ready)
+						m_carriedTextureOps.push_back(std::move(op));
+					break;
+				}
+
+				if (state != ResourceState::Ready)
+					break;
+
+				Texture* tex = impl.textureRegistry.GetBackendResource(op.handle);
+				if (!tex)
+					break;
+
+				TextureUpdate upd{};
+				upd.data = op.data.data();
+				upd.dataSize = op.data.size();
+				upd.mipLevel = op.mipLevel;
+				upd.arrayLayer = op.arrayLayer;
+				upd.width = op.width;
+				upd.height = op.height;
+				upd.dstX = op.dstX;
+				upd.dstY = op.dstY;
+				upd.srcRowPitch = 0;
+
+				if (m_backend->UpdateTexture(tex, upd))
+				{
+					impl.totalTextureUploadedBytes.fetch_add(op.data.size(), std::memory_order_relaxed);
+				}
+				else
+				{
+					impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+				}
+				break;
+			}
+
+			case TextureOpRequest::Type::Destroy:
+			{
+				// Drop any pending carried uploads targeting this handle
+				m_carriedTextureOps.erase(
+					std::remove_if(m_carriedTextureOps.begin(), m_carriedTextureOps.end(),
+						[&op](const TextureOpRequest& carried) {
+							return carried.handle == op.handle;
+						}),
+					m_carriedTextureOps.end()
+				);
+
+				Texture* tex = impl.textureRegistry.GetBackendResource(op.handle);
+				if (!tex)
+				{
+					impl.textureRegistry.ReclaimSlot(op.handle);
+				}
+				else
+				{
+					m_retiredTextures.push_back(RetiredTexture{
+						op.handle,
+						tex,
+						MAX_FRAMES_IN_FLIGHT,
+						0
+					});
+					impl.retiredTexturesPendingFence.fetch_add(1, std::memory_order_relaxed);
+				}
+				break;
+			}
+			}
+		}
+	}
+
+	void Renderer::AdvanceRetiredTextureSubmits(bool wasSubmitted)
+	{
+		if (m_retiredTextures.empty())
+			return;
+
+		const uint64_t epoch = m_backend->GetLastSubmittedEpoch();
+		for (auto& r : m_retiredTextures)
+		{
+			if (r.pendingQueueSubmits > 0)
+			{
+				--r.pendingQueueSubmits;
+				if (r.pendingQueueSubmits == 0)
+				{
+					r.retireFenceEpoch = wasSubmitted ? epoch : m_backend->GetLastSubmittedEpoch();
+				}
+			}
+		}
+	}
+
+	void Renderer::ReclaimRetiredTextures(bool forceDrainAll)
+	{
+		if (m_retiredTextures.empty())
+			return;
+
+		auto& impl = RenderInterfaceImpl::Get();
+		const uint64_t completedEpoch = m_backend->GetCompletedGpuEpoch();
+
+		for (auto it = m_retiredTextures.begin(); it != m_retiredTextures.end(); )
+		{
+			const bool fenceDone = forceDrainAll ||
+				(it->pendingQueueSubmits == 0 && completedEpoch >= it->retireFenceEpoch);
+			if (!fenceDone)
+			{
+				++it;
+				continue;
+			}
+
+			if (it->resource)
+			{
+				m_backend->DestroyTexture(it->resource);
+				impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
+			}
+			impl.textureRegistry.ReclaimSlot(it->handle);
+			impl.retiredTexturesPendingFence.fetch_sub(1, std::memory_order_relaxed);
+			it = m_retiredTextures.erase(it);
+		}
 	}
 }

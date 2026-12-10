@@ -13,7 +13,10 @@ namespace Zero
     class Window;
     class WindowCloseEvent;
     class RenderSurfaceResize;
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
     class ImGuiLayer;
+#endif
+    class UIContext;
     class EcsRegistry;
     class PhysicsWorld;
     struct EcsCommandQueue;
@@ -82,6 +85,10 @@ namespace Zero
 
         static Application& Get();
         ZERO_FORCE_INLINE Window& GetWindow() { return *m_Window; }
+        [[nodiscard]] UIContext& GetUIContext();
+        [[nodiscard]] const UIContext& GetUIContext() const;
+        void SetUIScale(float scale) noexcept { m_uiScale = scale > 0.25f ? scale : 0.25f; }
+        [[nodiscard]] float GetUIScale() const noexcept { return m_uiScale; }
 
         void Run();
 
@@ -98,10 +105,15 @@ namespace Zero
     private:
         std::unique_ptr<class Window> m_Window;
         std::unique_ptr<LayerStack> m_LayerStack;
+        std::unique_ptr<UIContext> m_UIContext;
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         ImGuiLayer* m_ImGuiLayer = nullptr;
+#endif
         static Application* s_Instance;
         bool m_Running = true;
         bool m_Minimized = false;
+        uint64_t m_surfaceRevision = 1;
+        float m_uiScale = 1.0f;
 
         float    m_fixedTimestep      = 1.0f / 60.0f;
         uint32_t m_maxFixedSubsteps   = 4;

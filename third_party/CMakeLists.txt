@@ -22,6 +22,41 @@ target_include_directories(moodycamel
         ${CMAKE_CURRENT_SOURCE_DIR}/moodycamel
 )
 
+# Clay UI layout engine (compiled once in a private static target)
+add_library(clay_impl STATIC
+    clay_impl.cpp
+)
+
+target_include_directories(clay_impl
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/clay
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(clay_impl PRIVATE -w)
+elseif(MSVC)
+    target_compile_options(clay_impl PRIVATE /w)
+endif()
+
+# FreeType (private static font rasterizer)
+set(BUILD_SHARED_LIBS_SAVED "${BUILD_SHARED_LIBS}")
+set(BUILD_SHARED_LIBS OFF)
+set(FT_DISABLE_ZLIB ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_PNG ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+set(FT_DISABLE_BROTLI ON CACHE BOOL "" FORCE)
+set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+add_subdirectory(freetype)
+set(BUILD_SHARED_LIBS "${BUILD_SHARED_LIBS_SAVED}")
+if(TARGET freetype)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(freetype PRIVATE -w)
+    elseif(MSVC)
+        target_compile_options(freetype PRIVATE /w)
+    endif()
+endif()
+
 # Doctest (header-only)
 add_library(doctest INTERFACE)
 
@@ -219,30 +254,32 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/highway)
 
 find_package(Vulkan REQUIRED)
 
-set(IMGUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_library(imgui STATIC
-    imgui/imgui.cpp
-    imgui/imgui_draw.cpp
-    imgui/imgui_tables.cpp
-    imgui/imgui_widgets.cpp
-    imgui/imgui_demo.cpp
-    imgui/backends/imgui_impl_opengl3.cpp
-    imgui/backends/imgui_impl_vulkan.cpp
-    imgui/backends/imgui_impl_glfw.cpp
-)
+if(ZERO_ENABLE_IMGUI_TOOLS)
+    set(IMGUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_library(imgui STATIC
+        imgui/imgui.cpp
+        imgui/imgui_draw.cpp
+        imgui/imgui_tables.cpp
+        imgui/imgui_widgets.cpp
+        imgui/imgui_demo.cpp
+        imgui/backends/imgui_impl_opengl3.cpp
+        imgui/backends/imgui_impl_vulkan.cpp
+        imgui/backends/imgui_impl_glfw.cpp
+    )
 
-target_include_directories(imgui
-    PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/imgui
-        ${CMAKE_CURRENT_SOURCE_DIR}/imgui/backends
-)
+    target_include_directories(imgui
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/imgui
+            ${CMAKE_CURRENT_SOURCE_DIR}/imgui/backends
+    )
 
-target_link_libraries(imgui
-    PUBLIC
-        Vulkan::Vulkan
-        glfw
-        glad::glad
-)
+    target_link_libraries(imgui
+        PUBLIC
+            Vulkan::Vulkan
+            glfw
+            glad::glad
+    )
+endif()
 
 if (ZERO_ENABLE_PROFILING)
 

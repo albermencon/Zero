@@ -1,9 +1,12 @@
 #include "pch.h"
 #include "Graphics/backend/Vulkan/VulkanDevice.h"
 #include "Graphics/backend/Vulkan/Buffer/VulkanBuffer.h"
+#include "Graphics/backend/Vulkan/Texture/VulkanTexture.h"
 #include "Engine/Graphics/MemoryDomain.h"
 #include "Graphics/backend/Vulkan/Translator/VulkanTranslator.h"
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include "Engine/Graphics/ImGuiFrame.h"
+#endif
 #include <Engine/Graphics/FrameData.h>
 #include <Engine/Math/Frustum.h>
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
@@ -13,8 +16,10 @@
 #include <Engine/Window.h>
 #include <Engine/Graphics/RenderResources.h>
 #include <GLFW/glfw3.h>
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
+#endif
 
 #ifdef ZERO_ENABLE_PROFILING
 #include <cstdio>
@@ -140,8 +145,17 @@ namespace Zero
         }
         m_gpuProfiler.Shutdown();
 #endif
+        m_uiRenderer.Shutdown();
         m_commandcontext.GetCommandPool().reset();
+        m_linearClampSampler.clear();
         destroyDepthResources();
+        if (m_captureBuffer.buffer != VK_NULL_HANDLE && m_memoryAllocator.GetAllocator() != VK_NULL_HANDLE)
+        {
+            vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_captureBuffer.buffer, m_captureBuffer.allocation);
+            m_captureBuffer.buffer = VK_NULL_HANDLE;
+            m_captureBuffer.allocation = VK_NULL_HANDLE;
+            m_captureBuffer.mapped = nullptr;
+        }
         if (m_stagingBuffer != VK_NULL_HANDLE && m_memoryAllocator.GetAllocator() != VK_NULL_HANDLE)
         {
             vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_stagingBuffer, m_stagingAllocation);
@@ -198,6 +212,22 @@ namespace Zero
         {
             ZERO_CORE_ERROR("Failed to allocate persistent staging buffer.");
         }
+
+        {
+            vk::SamplerCreateInfo samplerInfo{};
+            samplerInfo.magFilter = vk::Filter::eLinear;
+            samplerInfo.minFilter = vk::Filter::eLinear;
+            samplerInfo.mipmapMode = vk::SamplerMipmapMode::eLinear;
+            samplerInfo.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+            samplerInfo.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+            samplerInfo.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+            samplerInfo.maxAnisotropy = 1.0f;
+            samplerInfo.minLod = 0.0f;
+            samplerInfo.maxLod = 0.0f;
+            m_linearClampSampler = vk::raii::Sampler(m_device.Get(), samplerInfo);
+        }
+
+        m_uiRenderer.Init(&m_device, &m_memoryAllocator, &m_commandcontext, *m_linearClampSampler);
 
 #ifdef ZERO_ENABLE_PROFILING
         m_gpuProfiler.Init(m_physicaldevice.Get(), m_device.Get(), m_device.GetFamilyGraphicsIndex());
@@ -268,6 +298,7 @@ namespace Zero
         {
             m_SwapChainDirty = false;
             m_device.Get().waitIdle(); // Stall GPU
+            m_completedEpoch = m_submittedEpoch;
             recreateSwapChain();
             return false;
         }
@@ -280,6 +311,7 @@ namespace Zero
         }
 
         ZERO_CORE_ASSERT(fenceResult == vk::Result::eSuccess, "failed to wait for fence");
+        m_completedEpoch = std::max(m_completedEpoch, m_frameEpochs[currentFrame]);
 
 #ifdef ZERO_ENABLE_PROFILING
         m_gpuProfiler.Collect(currentFrame, m_lastFrameTimings);
@@ -330,6 +362,7 @@ namespace Zero
         return true;
     }
 
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
     void VulkanDevice::InitImGui()
     {
         vk::DescriptorPoolSize poolSizes[] = {
@@ -393,6 +426,7 @@ namespace Zero
                 ImGui_ImplVulkan_UpdateTexture(tex);
         }
     }
+#endif
 
     void VulkanDevice::RenderFrame(FrameData* frame)
     {
@@ -420,6 +454,8 @@ namespace Zero
                 ZERO_PROFILE_SCOPE("QueueSubmit");
                 m_device.GetGraphicsQueue().submit(submitInfo,
                     *m_syncobjects.GetInFlightFences()[currentFrame]);
+                ++m_submittedEpoch;
+                m_frameEpochs[currentFrame] = m_submittedEpoch;
             }
 #ifdef ZERO_ENABLE_PROFILING
             m_gpuProfiler.MarkSubmitted(currentFrame);
@@ -435,6 +471,55 @@ namespace Zero
     void VulkanDevice::OnFinished()
     {
         m_device.Get().waitIdle();
+        m_completedEpoch = m_submittedEpoch;
+    }
+
+    void VulkanDevice::ArmFrameCapture()
+    {
+        m_captureBuffer.ready = false;
+        m_captureBuffer.armed = true;
+    }
+
+    bool VulkanDevice::ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight)
+    {
+        m_device.Get().waitIdle();
+        m_completedEpoch = m_submittedEpoch;
+
+        if (!m_captureBuffer.ready || !m_captureBuffer.mapped ||
+            m_captureBuffer.width == 0 || m_captureBuffer.height == 0)
+        {
+            return false;
+        }
+
+        const uint32_t w = m_captureBuffer.width;
+        const uint32_t h = m_captureBuffer.height;
+        const uint64_t bytes = static_cast<uint64_t>(w) * h * 4;
+        vmaInvalidateAllocation(m_memoryAllocator.GetAllocator(), m_captureBuffer.allocation, 0, bytes);
+
+        outWidth = w;
+        outHeight = h;
+        outRgba.resize(static_cast<size_t>(bytes));
+        const uint8_t* src = static_cast<const uint8_t*>(m_captureBuffer.mapped);
+
+        const bool isBgra = (m_captureBuffer.format == vk::Format::eB8G8R8A8Srgb ||
+                             m_captureBuffer.format == vk::Format::eB8G8R8A8Unorm);
+        if (isBgra)
+        {
+            for (size_t i = 0; i < static_cast<size_t>(bytes); i += 4)
+            {
+                outRgba[i + 0] = src[i + 2];
+                outRgba[i + 1] = src[i + 1];
+                outRgba[i + 2] = src[i + 0];
+                outRgba[i + 3] = src[i + 3];
+            }
+        }
+        else
+        {
+            std::memcpy(outRgba.data(), src, static_cast<size_t>(bytes));
+        }
+
+        m_captureBuffer.ready = false;
+        return true;
     }
 
     void VulkanDevice::OnRenderSurfaceResize()
@@ -465,7 +550,7 @@ namespace Zero
         {
             ZERO_VK_GPU_ZONE(gpuFrameZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "GPU::Frame");
 
-            if (!m_pendingStagingCopies.empty() || !m_pendingBufferCopies.empty())
+            if (!m_pendingStagingCopies.empty() || !m_pendingBufferCopies.empty() || !m_pendingImageUploads.empty())
             {
                 ZERO_VK_GPU_ZONE(transfersZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "Transfers");
                 recordPendingTransfers(commandBuffer);
@@ -765,6 +850,22 @@ namespace Zero
                     }
                 }
 
+                if (frame && !frame->ui.batches.empty())
+                {
+                    ZERO_VK_GPU_ZONE(uiZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "NativeUI");
+                    m_uiRenderer.Record(
+                        commandBuffer,
+                        currentFrame,
+                        m_swapchain.GetExtent(),
+                        m_swapchain.GetFormat(),
+                        m_depthFormat,
+                        frame->ui,
+                        m_completedEpoch,
+                        m_submittedEpoch + 1
+                    );
+                }
+
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
                 ImDrawData* drawData = frame ? frame->imguiFrame.GetNativeDrawData() : nullptr;
                 if (drawData)
                 {
@@ -777,6 +878,7 @@ namespace Zero
 #endif
                     ImGui_ImplVulkan_RenderDrawData(drawData, *commandBuffer);
                 }
+#endif
 
                 commandBuffer.endRendering();
             }
@@ -787,17 +889,93 @@ namespace Zero
                 executeComputeDispatches(commandBuffer, frame->postComputeDispatches, "Post");
             }
 
-            // After rendering, transition the swapchain image to PRESENT_SRC
-            transition_image_layout(
-                imageIndex,
-                vk::ImageLayout::eColorAttachmentOptimal,
-                vk::ImageLayout::ePresentSrcKHR,
-                vk::AccessFlagBits2::eColorAttachmentWrite,             // srcAccessMask
-                {},                                                     // dstAccessMask
-                vk::PipelineStageFlagBits2::eColorAttachmentOutput,     // srcStage
-                vk::PipelineStageFlagBits2::eBottomOfPipe,               // dstStage
-                commandBuffer
-            );
+            bool didCaptureThisFrame = false;
+            if (m_captureBuffer.armed)
+            {
+                const vk::Extent2D ext = m_swapchain.GetExtent();
+                const uint64_t bytes = static_cast<uint64_t>(ext.width) * ext.height * 4;
+                if (ext.width > 0 && ext.height > 0 && bytes > 0)
+                {
+                    if (m_captureBuffer.buffer != VK_NULL_HANDLE &&
+                        (m_captureBuffer.width != ext.width || m_captureBuffer.height != ext.height))
+                    {
+                        vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_captureBuffer.buffer, m_captureBuffer.allocation);
+                        m_captureBuffer.buffer = VK_NULL_HANDLE;
+                        m_captureBuffer.allocation = VK_NULL_HANDLE;
+                        m_captureBuffer.mapped = nullptr;
+                    }
+                    if (m_captureBuffer.buffer == VK_NULL_HANDLE)
+                    {
+                        VkBufferCreateInfo bufInfo{};
+                        bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                        bufInfo.size = bytes;
+                        bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+                        VmaAllocationCreateInfo allocInfo{};
+                        allocInfo.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+                        allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+                        VmaAllocationInfo vmaInfo{};
+                        if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &bufInfo, &allocInfo,
+                                            &m_captureBuffer.buffer, &m_captureBuffer.allocation, &vmaInfo) == VK_SUCCESS)
+                        {
+                            m_captureBuffer.mapped = vmaInfo.pMappedData;
+                            m_captureBuffer.width = ext.width;
+                            m_captureBuffer.height = ext.height;
+                        }
+                    }
+
+                    if (m_captureBuffer.buffer != VK_NULL_HANDLE)
+                    {
+                        transition_image_layout(
+                            imageIndex,
+                            vk::ImageLayout::eColorAttachmentOptimal,
+                            vk::ImageLayout::eTransferSrcOptimal,
+                            vk::AccessFlagBits2::eColorAttachmentWrite,
+                            vk::AccessFlagBits2::eTransferRead,
+                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                            vk::PipelineStageFlagBits2::eTransfer,
+                            commandBuffer
+                        );
+
+                        vk::BufferImageCopy copy{};
+                        copy.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+                        copy.imageExtent = vk::Extent3D{ ext.width, ext.height, 1 };
+                        commandBuffer.copyImageToBuffer(m_swapchain.GetImages()[imageIndex], vk::ImageLayout::eTransferSrcOptimal, m_captureBuffer.buffer, copy);
+
+                        transition_image_layout(
+                            imageIndex,
+                            vk::ImageLayout::eTransferSrcOptimal,
+                            vk::ImageLayout::ePresentSrcKHR,
+                            vk::AccessFlagBits2::eTransferRead,
+                            {},
+                            vk::PipelineStageFlagBits2::eTransfer,
+                            vk::PipelineStageFlagBits2::eBottomOfPipe,
+                            commandBuffer
+                        );
+                        m_captureBuffer.format = m_swapchain.GetFormat();
+                        m_captureBuffer.armed = false;
+                        m_captureBuffer.ready = true;
+                        didCaptureThisFrame = true;
+                    }
+                }
+            }
+
+            if (!didCaptureThisFrame)
+            {
+                // After rendering, transition the swapchain image to PRESENT_SRC
+                transition_image_layout(
+                    imageIndex,
+                    vk::ImageLayout::eColorAttachmentOptimal,
+                    vk::ImageLayout::ePresentSrcKHR,
+                    vk::AccessFlagBits2::eColorAttachmentWrite,             // srcAccessMask
+                    {},                                                     // dstAccessMask
+                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,     // srcStage
+                    vk::PipelineStageFlagBits2::eBottomOfPipe,               // dstStage
+                    commandBuffer
+                );
+            }
         }
 
 #ifdef ZERO_ENABLE_PROFILING
@@ -881,6 +1059,363 @@ namespace Zero
     void VulkanDevice::DestroyComputePipeline(ComputePipeline* pipeline)
     {
         delete pipeline;
+    }
+
+    namespace
+    {
+        [[nodiscard]] uint32_t GetTextureBpp(PixelFormat fmt) noexcept
+        {
+            switch (fmt)
+            {
+            case PixelFormat::R8_UNorm:
+                return 1;
+            case PixelFormat::RGBA8_UNorm:
+            case PixelFormat::RGBA8_UNorm_sRGB:
+            case PixelFormat::BGRA8_UNorm:
+            case PixelFormat::BGRA8_UNorm_sRGB:
+                return 4;
+            default:
+                return 0;
+            }
+        }
+
+        void TransitionImageSubresource(vk::raii::CommandBuffer& cmd,
+                                        VkImage image,
+                                        vk::ImageLayout oldLayout,
+                                        vk::ImageLayout newLayout,
+                                        vk::PipelineStageFlags2 srcStage,
+                                        vk::AccessFlags2 srcAccess,
+                                        vk::PipelineStageFlags2 dstStage,
+                                        vk::AccessFlags2 dstAccess)
+        {
+            vk::ImageMemoryBarrier2 barrier{};
+            barrier.srcStageMask = srcStage;
+            barrier.srcAccessMask = srcAccess;
+            barrier.dstStageMask = dstStage;
+            barrier.dstAccessMask = dstAccess;
+            barrier.oldLayout = oldLayout;
+            barrier.newLayout = newLayout;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+            barrier.subresourceRange.baseMipLevel = 0;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.baseArrayLayer = 0;
+            barrier.subresourceRange.layerCount = 1;
+
+            vk::DependencyInfo dep{};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &barrier;
+            cmd.pipelineBarrier2(dep);
+        }
+    }
+
+    Texture* VulkanDevice::CreateTexture(const ImageDesc& desc)
+    {
+        if (desc.type != ImageType::Image2D ||
+            desc.width == 0 || desc.height == 0 ||
+            desc.depth != 1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
+            desc.samples != SampleCount::Count1 ||
+            desc.isDepthFormat() || !hasUsage(desc.usage, ImageUsage::Sampled))
+        {
+            ZERO_CORE_ERROR("Unsupported ImageDesc in VulkanDevice::CreateTexture");
+            return nullptr;
+        }
+
+        const vk::Format vkFormat = Vulkan::toVkFormat(desc.format);
+        if (vkFormat == vk::Format::eUndefined || GetTextureBpp(desc.format) == 0)
+        {
+            ZERO_CORE_ERROR("Unsupported PixelFormat in VulkanDevice::CreateTexture");
+            return nullptr;
+        }
+
+        VkImageCreateInfo imageInfo{};
+        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.extent.width = desc.width;
+        imageInfo.extent.height = desc.height;
+        imageInfo.extent.depth = 1;
+        imageInfo.mipLevels = 1;
+        imageInfo.arrayLayers = 1;
+        imageInfo.format = static_cast<VkFormat>(vkFormat);
+        imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        imageInfo.usage = static_cast<VkImageUsageFlags>(Vulkan::toVkImageUsage(desc.usage | ImageUsage::CopyDst));
+        imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocInfo{};
+        allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        VkResult res = vmaCreateImage(
+            m_memoryAllocator.GetAllocator(),
+            &imageInfo,
+            &allocInfo,
+            &image,
+            &allocation,
+            nullptr
+        );
+        if (res != VK_SUCCESS || image == VK_NULL_HANDLE)
+        {
+            ZERO_CORE_ERROR("vmaCreateImage failed for {}x{} texture (VkResult={})", desc.width, desc.height, static_cast<int>(res));
+            return nullptr;
+        }
+
+        vk::raii::ImageView imageView{ nullptr };
+        try
+        {
+            vk::ImageViewCreateInfo viewInfo{};
+            viewInfo.image = image;
+            viewInfo.viewType = vk::ImageViewType::e2D;
+            viewInfo.format = vkFormat;
+            viewInfo.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+            viewInfo.subresourceRange.baseMipLevel = 0;
+            viewInfo.subresourceRange.levelCount = 1;
+            viewInfo.subresourceRange.baseArrayLayer = 0;
+            viewInfo.subresourceRange.layerCount = 1;
+            imageView = vk::raii::ImageView(m_device.Get(), viewInfo);
+        }
+        catch (const std::exception& e)
+        {
+            ZERO_CORE_ERROR("Failed to create Vulkan ImageView: {}", e.what());
+            vmaDestroyImage(m_memoryAllocator.GetAllocator(), image, allocation);
+            return nullptr;
+        }
+
+#ifdef ZERO_DEBUG
+        if (desc.debugName)
+        {
+            vmaSetAllocationName(m_memoryAllocator.GetAllocator(), allocation, desc.debugName);
+            VkDevice rawDevice = *m_device.Get();
+            if (rawDevice != VK_NULL_HANDLE)
+            {
+                VkDebugUtilsObjectNameInfoEXT nameInfo{};
+                nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+                nameInfo.objectType = VK_OBJECT_TYPE_IMAGE;
+                nameInfo.objectHandle = reinterpret_cast<uint64_t>(image);
+                nameInfo.pObjectName = desc.debugName;
+                auto fn = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
+                    vkGetDeviceProcAddr(rawDevice, "vkSetDebugUtilsObjectNameEXT"));
+                if (fn)
+                    fn(rawDevice, &nameInfo);
+            }
+        }
+#endif
+
+        return new VulkanTexture(
+            &m_memoryAllocator,
+            image,
+            allocation,
+            std::move(imageView),
+            vkFormat,
+            desc,
+            m_nextTextureVersion++
+        );
+    }
+
+    void VulkanDevice::DestroyTexture(Texture* texture)
+    {
+        if (!texture)
+            return;
+
+        VulkanTexture* vkTex = static_cast<VulkanTexture*>(texture);
+        m_pendingImageUploads.erase(
+            std::remove_if(m_pendingImageUploads.begin(), m_pendingImageUploads.end(),
+                [vkTex](const PendingImageUpload& up) { return up.texture == vkTex; }),
+            m_pendingImageUploads.end()
+        );
+        delete vkTex;
+    }
+
+    bool VulkanDevice::UpdateTexture(Texture* dst, const TextureUpdate& update)
+    {
+        if (!dst || !update.data || update.dataSize == 0 || update.width == 0 || update.height == 0)
+            return false;
+        if (update.mipLevel != 0 || update.arrayLayer != 0)
+            return false;
+
+        VulkanTexture* vkTex = static_cast<VulkanTexture*>(dst);
+        if (update.dstX > vkTex->GetWidth() || update.dstY > vkTex->GetHeight() ||
+            update.width > vkTex->GetWidth() - update.dstX ||
+            update.height > vkTex->GetHeight() - update.dstY)
+        {
+            ZERO_CORE_ERROR("UpdateTexture region out of bounds");
+            return false;
+        }
+
+        const uint32_t bpp = GetTextureBpp(vkTex->GetFormat());
+        if (bpp == 0)
+            return false;
+
+        const uint64_t rowBytes = static_cast<uint64_t>(update.width) * bpp;
+        const uint64_t srcPitch = update.srcRowPitch == 0 ? rowBytes : static_cast<uint64_t>(update.srcRowPitch);
+        if (srcPitch < rowBytes)
+            return false;
+
+        const uint64_t requiredInputBytes = update.height > 1
+            ? (static_cast<uint64_t>(update.height - 1) * srcPitch + rowBytes)
+            : rowBytes;
+        if (update.dataSize < requiredInputBytes)
+            return false;
+
+        const uint64_t uploadBytes = rowBytes * update.height;
+        if (!m_stagingMappedPtr || uploadBytes == 0)
+            return false;
+
+        const size_t alignedSize = static_cast<size_t>((uploadBytes + 15ull) & ~15ull);
+        if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE)
+        {
+            ZERO_CORE_ERROR("Staging slab exhausted for texture upload ({} bytes needed, {} available)",
+                            alignedSize, STAGING_SLAB_SIZE - m_slabCursor);
+            return false;
+        }
+
+        const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_slabCursor;
+        uint8_t* dstPtr = m_stagingMappedPtr + slabOffset;
+        const uint8_t* srcPtr = static_cast<const uint8_t*>(update.data);
+
+        if (srcPitch == rowBytes)
+        {
+            std::memcpy(dstPtr, srcPtr, static_cast<size_t>(uploadBytes));
+        }
+        else
+        {
+            for (uint32_t row = 0; row < update.height; ++row)
+            {
+                std::memcpy(dstPtr + static_cast<size_t>(row) * rowBytes,
+                            srcPtr + static_cast<size_t>(row) * srcPitch,
+                            static_cast<size_t>(rowBytes));
+            }
+        }
+
+        vmaFlushAllocation(m_memoryAllocator.GetAllocator(), m_stagingAllocation, slabOffset, alignedSize);
+
+        m_pendingImageUploads.push_back(PendingImageUpload{
+            vkTex,
+            static_cast<VkDeviceSize>(slabOffset),
+            update.dstX,
+            update.dstY,
+            update.width,
+            update.height,
+            update.mipLevel,
+            update.arrayLayer
+        });
+        m_slabCursor += alignedSize;
+        return true;
+    }
+
+    bool VulkanDevice::ReadbackTexture(Texture* src, std::vector<uint8_t>& outBytes)
+    {
+        if (!src)
+            return false;
+
+        VulkanTexture* vkTex = static_cast<VulkanTexture*>(src);
+        if (!hasUsage(vkTex->GetUsage(), ImageUsage::CopySrc))
+        {
+            ZERO_CORE_ERROR("ReadbackTexture requires ImageUsage::CopySrc");
+            return false;
+        }
+
+        const uint32_t bpp = GetTextureBpp(vkTex->GetFormat());
+        if (bpp == 0)
+            return false;
+
+        const uint64_t byteCount = static_cast<uint64_t>(vkTex->GetWidth()) * vkTex->GetHeight() * bpp;
+        if (byteCount == 0)
+            return false;
+
+        VkBufferCreateInfo bufInfo{};
+        bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufInfo.size = byteCount;
+        bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocInfo{};
+        allocInfo.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+        allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VkBuffer readbackBuffer = VK_NULL_HANDLE;
+        VmaAllocation readbackAlloc = VK_NULL_HANDLE;
+        VmaAllocationInfo readbackAllocInfo{};
+        if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &bufInfo, &allocInfo,
+                            &readbackBuffer, &readbackAlloc, &readbackAllocInfo) != VK_SUCCESS)
+        {
+            return false;
+        }
+
+        // Wait for queued GPU work so image contents are ready before copying
+        m_device.Get().waitIdle();
+        m_completedEpoch = m_submittedEpoch;
+
+        vk::CommandBufferAllocateInfo cmdAlloc{};
+        cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
+        cmdAlloc.level = vk::CommandBufferLevel::ePrimary;
+        cmdAlloc.commandBufferCount = 1;
+        vk::raii::CommandBuffers cmds(m_device.Get(), cmdAlloc);
+        vk::raii::CommandBuffer& cmd = cmds[0];
+
+        cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+
+        const vk::ImageLayout oldLayout = vkTex->GetLayout();
+        TransitionImageSubresource(
+            cmd,
+            vkTex->GetHandle(),
+            oldLayout,
+            vk::ImageLayout::eTransferSrcOptimal,
+            oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
+                ? (vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader)
+                : vk::PipelineStageFlagBits2::eTopOfPipe,
+            oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
+                ? vk::AccessFlagBits2::eShaderSampledRead
+                : vk::AccessFlags2{},
+            vk::PipelineStageFlagBits2::eTransfer,
+            vk::AccessFlagBits2::eTransferRead
+        );
+
+        vk::BufferImageCopy region{};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+        region.imageOffset = vk::Offset3D{ 0, 0, 0 };
+        region.imageExtent = vk::Extent3D{ vkTex->GetWidth(), vkTex->GetHeight(), 1 };
+        cmd.copyImageToBuffer(vkTex->GetHandle(), vk::ImageLayout::eTransferSrcOptimal, readbackBuffer, region);
+
+        const vk::ImageLayout restoreLayout = (oldLayout == vk::ImageLayout::eUndefined)
+            ? vk::ImageLayout::eShaderReadOnlyOptimal
+            : oldLayout;
+        TransitionImageSubresource(
+            cmd,
+            vkTex->GetHandle(),
+            vk::ImageLayout::eTransferSrcOptimal,
+            restoreLayout,
+            vk::PipelineStageFlagBits2::eTransfer,
+            vk::AccessFlagBits2::eTransferRead,
+            vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+            vk::AccessFlagBits2::eShaderSampledRead
+        );
+        vkTex->SetLayout(restoreLayout);
+        cmd.end();
+
+        vk::raii::Fence fence(m_device.Get(), vk::FenceCreateInfo{});
+        vk::SubmitInfo submit{};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &*cmd;
+        m_device.GetGraphicsQueue().submit(submit, *fence);
+        (void)m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX);
+
+        vmaInvalidateAllocation(m_memoryAllocator.GetAllocator(), readbackAlloc, 0, byteCount);
+        outBytes.resize(static_cast<size_t>(byteCount));
+        if (readbackAllocInfo.pMappedData)
+        {
+            std::memcpy(outBytes.data(), readbackAllocInfo.pMappedData, static_cast<size_t>(byteCount));
+        }
+
+        vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), readbackBuffer, readbackAlloc);
+        return true;
     }
 
     Buffer* VulkanDevice::CreateBuffer(const BufferDesc& desc)
@@ -1053,8 +1588,10 @@ namespace Zero
 
     void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer)
     {
-        if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty())
+        if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
+
+        const bool hadBufferTransfers = !m_pendingStagingCopies.empty() || !m_pendingBufferCopies.empty();
 
         for (const auto& copy : m_pendingStagingCopies)
         {
@@ -1076,26 +1613,115 @@ namespace Zero
         }
         m_pendingBufferCopies.clear();
 
-        vk::MemoryBarrier2 barrier{};
-        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-        barrier.dstStageMask = vk::PipelineStageFlagBits2::eVertexInput |
-                               vk::PipelineStageFlagBits2::eVertexShader |
-                               vk::PipelineStageFlagBits2::eFragmentShader |
-                               vk::PipelineStageFlagBits2::eComputeShader |
-                               vk::PipelineStageFlagBits2::eDrawIndirect;
-        barrier.dstAccessMask = vk::AccessFlagBits2::eVertexAttributeRead |
-                                vk::AccessFlagBits2::eIndexRead |
-                                vk::AccessFlagBits2::eShaderStorageRead |
-                                vk::AccessFlagBits2::eShaderStorageWrite |
-                                vk::AccessFlagBits2::eUniformRead |
-                                vk::AccessFlagBits2::eIndirectCommandRead;
+        if (hadBufferTransfers)
+        {
+            vk::MemoryBarrier2 barrier{};
+            barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+            barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+            barrier.dstStageMask = vk::PipelineStageFlagBits2::eVertexInput |
+                                   vk::PipelineStageFlagBits2::eVertexShader |
+                                   vk::PipelineStageFlagBits2::eFragmentShader |
+                                   vk::PipelineStageFlagBits2::eComputeShader |
+                                   vk::PipelineStageFlagBits2::eDrawIndirect;
+            barrier.dstAccessMask = vk::AccessFlagBits2::eVertexAttributeRead |
+                                    vk::AccessFlagBits2::eIndexRead |
+                                    vk::AccessFlagBits2::eShaderStorageRead |
+                                    vk::AccessFlagBits2::eShaderStorageWrite |
+                                    vk::AccessFlagBits2::eUniformRead |
+                                    vk::AccessFlagBits2::eIndirectCommandRead;
 
-        vk::DependencyInfo depInfo{};
-        depInfo.memoryBarrierCount = 1;
-        depInfo.pMemoryBarriers = &barrier;
+            vk::DependencyInfo depInfo{};
+            depInfo.memoryBarrierCount = 1;
+            depInfo.pMemoryBarriers = &barrier;
 
-        commandBuffer.pipelineBarrier2(depInfo);
+            commandBuffer.pipelineBarrier2(depInfo);
+        }
+
+        if (!m_pendingImageUploads.empty())
+        {
+            m_uploadedTexturesToTransition.clear();
+
+            for (const auto& up : m_pendingImageUploads)
+            {
+                if (!up.texture)
+                    continue;
+
+                const vk::ImageLayout oldLayout = up.texture->GetLayout();
+                if (oldLayout == vk::ImageLayout::eUndefined)
+                {
+                    TransitionImageSubresource(
+                        commandBuffer,
+                        up.texture->GetHandle(),
+                        vk::ImageLayout::eUndefined,
+                        vk::ImageLayout::eTransferDstOptimal,
+                        vk::PipelineStageFlagBits2::eTopOfPipe,
+                        vk::AccessFlags2{},
+                        vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferWrite
+                    );
+                }
+                else if (oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal)
+                {
+                    TransitionImageSubresource(
+                        commandBuffer,
+                        up.texture->GetHandle(),
+                        vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::ImageLayout::eTransferDstOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderSampledRead,
+                        vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferWrite
+                    );
+                }
+                else if (oldLayout == vk::ImageLayout::eTransferDstOptimal)
+                {
+                    TransitionImageSubresource(
+                        commandBuffer,
+                        up.texture->GetHandle(),
+                        vk::ImageLayout::eTransferDstOptimal,
+                        vk::ImageLayout::eTransferDstOptimal,
+                        vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferWrite,
+                        vk::PipelineStageFlagBits2::eTransfer,
+                        vk::AccessFlagBits2::eTransferWrite
+                    );
+                }
+
+                vk::BufferImageCopy region{};
+                region.bufferOffset = up.srcOffset;
+                region.bufferRowLength = 0;
+                region.bufferImageHeight = 0;
+                region.imageSubresource = { vk::ImageAspectFlagBits::eColor, up.mipLevel, up.arrayLayer, 1 };
+                region.imageOffset = vk::Offset3D{ static_cast<int32_t>(up.dstX), static_cast<int32_t>(up.dstY), 0 };
+                region.imageExtent = vk::Extent3D{ up.width, up.height, 1 };
+                commandBuffer.copyBufferToImage(m_stagingBuffer, up.texture->GetHandle(), vk::ImageLayout::eTransferDstOptimal, region);
+
+                up.texture->SetLayout(vk::ImageLayout::eTransferDstOptimal);
+
+                if (std::find(m_uploadedTexturesToTransition.begin(), m_uploadedTexturesToTransition.end(), up.texture) == m_uploadedTexturesToTransition.end())
+                {
+                    m_uploadedTexturesToTransition.push_back(up.texture);
+                }
+            }
+
+            for (VulkanTexture* tex : m_uploadedTexturesToTransition)
+            {
+                TransitionImageSubresource(
+                    commandBuffer,
+                    tex->GetHandle(),
+                    vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferWrite,
+                    vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderSampledRead
+                );
+                tex->SetLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
+            }
+
+            m_uploadedTexturesToTransition.clear();
+            m_pendingImageUploads.clear();
+        }
     }
 
     void VulkanDevice::emitComputeBarrier(vk::raii::CommandBuffer& commandBuffer, RHI::ComputeBarrier barrier)

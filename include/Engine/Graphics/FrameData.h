@@ -7,8 +7,11 @@
 #include <Engine/Scene/SceneTypes.h>
 #include <Engine/Scene/Scene.h>
 #include <Engine/Graphics/ResourceHandle.h>
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <Engine/Graphics/ImGuiFrame.h>
+#endif
 #include <Engine/Graphics/RHITypes.h>
+#include <Engine/UI/UIFrame.h>
 
 namespace Zero
 {
@@ -59,7 +62,10 @@ namespace Zero
 
         std::vector<DirectionalLightData> dirLights;
         std::vector<PointLightData> pointLights;
+        UIFrame ui;
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
         ImGuiFrame imguiFrame;
+#endif
 
         void Reserve(uint32_t drawCount, uint32_t transformCount,
             uint32_t gpuBatchCount = 0)
@@ -82,7 +88,10 @@ namespace Zero
             dirLights.clear();
             pointLights.clear();
             sceneCount = 0;
+            ui.Reset();
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
             imguiFrame.Reset();
+#endif
         }
 
         FrameData() = default;

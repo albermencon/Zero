@@ -112,8 +112,20 @@ namespace Zero
 
     void ImGuiLayer::OnEvent(Event& event)
     {
+        if (ImGui::GetCurrentContext() == nullptr)
+            return;
         ImGuiIO& io = ImGui::GetIO();
-        event.Handled |= event.IsInCategory(EventCategoryMouse) & io.WantCaptureMouse;
-        event.Handled |= event.IsInCategory(EventCategoryKeyboard) & io.WantCaptureKeyboard;
+        event.Handled |= (event.IsInCategory(EventCategoryMouse) && io.WantCaptureMouse);
+        event.Handled |= (event.IsInCategory(EventCategoryKeyboard) && io.WantCaptureKeyboard);
+    }
+
+    bool ImGuiLayer::WantsCaptureMouse() const noexcept
+    {
+        return ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
+    }
+
+    bool ImGuiLayer::WantsCaptureKeyboard() const noexcept
+    {
+        return ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureKeyboard;
     }
 }
