@@ -28,6 +28,7 @@ namespace Zero
         // Frame buffer props
         virtual uint32_t GetFrameBufferWidth() const override;
         virtual uint32_t GetFrameBufferHeight() const override;
+        virtual float GetContentScale() const override;
 
         // Other window props
         virtual void SetTitle(const std::string& title) override;

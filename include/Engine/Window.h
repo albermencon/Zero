@@ -89,6 +89,7 @@ namespace Zero
         uint32_t GetFrameBufferWidth() const;
         uint32_t GetFrameBufferHeight() const;
         std::pair<uint32_t, uint32_t> GetFrameBufferSize() const;
+        float GetContentScale() const;
 
         // Window state
         void SetTitle(const std::string& title);

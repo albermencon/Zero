@@ -83,6 +83,11 @@ namespace Zero
         return { GetFrameBufferWidth(), GetFrameBufferHeight() };
     }
 
+    float Window::GetContentScale() const
+    {
+        return m_Impl->GetContentScale();
+    }
+
     void Window::SetTitle(const std::string& title)
     {
         m_Impl->SetTitle(title);

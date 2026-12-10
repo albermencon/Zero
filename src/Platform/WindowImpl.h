@@ -23,6 +23,7 @@ namespace Zero
 
         virtual uint32_t GetFrameBufferWidth() const = 0;
         virtual uint32_t GetFrameBufferHeight() const = 0;
+        virtual float GetContentScale() const { return 1.0f; }
 
         virtual void SetTitle(const std::string& title) = 0;
         virtual const std::string& GetTitle() const = 0;
