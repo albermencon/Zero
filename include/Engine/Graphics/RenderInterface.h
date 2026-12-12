@@ -97,6 +97,10 @@ namespace Zero
         [[nodiscard]] bool IsReady(TextureHandle  handle) const noexcept;
         [[nodiscard]] bool IsReady(PipelineHandle handle) const noexcept;
 
+        // Number of UpdateTexture calls successfully staged for this generation.
+        // Includes partial updates. This is not a GPU completion fence.
+        [[nodiscard]] uint64_t GetStagedTextureUpdateCount(TextureHandle handle) const noexcept;
+
         // Set 0 uses binding 0 for Texture2D, 1 for Texture2DArray and 2 for SamplerId.
         // Returns zero for unavailable slots. Only sample a nonzero index while IsReady(handle)
         // and after the first upload has been submitted. Creation alone does not initialize pixels.

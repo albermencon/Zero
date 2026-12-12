@@ -559,6 +559,10 @@ namespace Zero
 				if (m_backend->UpdateTexture(tex, upd))
 				{
 					impl.totalTextureUploadedBytes.fetch_add(op.data.size(), std::memory_order_relaxed);
+					Zero::ScopedLock lock(impl.queueMutex);
+					auto& meta = impl.textureMeta[op.handle.GetIndex()];
+					if (meta.alive && meta.generation == op.handle.GetGeneration())
+						++meta.stagedUpdates;
 				}
 				else
 				{
