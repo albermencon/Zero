@@ -137,25 +137,29 @@ namespace Zero
     {
         auto& impl = RenderInterfaceImpl::Get();
         constexpr uint32_t kMaxDimension = 16384;
+        constexpr uint32_t kMaxArrayLayers = 2048;
 
         const uint32_t bpp = GetSupportedColorBpp(desc.format);
         if (desc.type != ImageType::Image2D ||
             desc.width == 0 || desc.height == 0 ||
             desc.width > kMaxDimension || desc.height > kMaxDimension ||
-            desc.depth != 1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
+            desc.depth != 1 || desc.mipLevels != 1 ||
+            desc.arrayLayers == 0 || desc.arrayLayers > kMaxArrayLayers ||
             desc.samples != SampleCount::Count1 ||
+            desc.isCubeCompatible ||
             desc.isDepthFormat() ||
             !hasUsage(desc.usage, ImageUsage::Sampled) ||
             bpp == 0)
         {
-            ZERO_CORE_ERROR("RenderInterface::CreateTexture rejected unsupported ImageDesc ({}x{}, format={})",
-                            desc.width, desc.height, static_cast<uint32_t>(desc.format));
+            ZERO_CORE_ERROR("RenderInterface::CreateTexture rejected unsupported ImageDesc ({}x{}x{}, format={})",
+                            desc.width, desc.height, desc.arrayLayers, static_cast<uint32_t>(desc.format));
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return TextureHandle{ 0 };
         }
 
         const uint64_t pixelCount = static_cast<uint64_t>(desc.width) * static_cast<uint64_t>(desc.height);
-        if (pixelCount > (std::numeric_limits<uint64_t>::max() / bpp))
+        if (pixelCount > (std::numeric_limits<uint64_t>::max() / desc.arrayLayers) ||
+            (pixelCount * desc.arrayLayers) > (std::numeric_limits<uint64_t>::max() / bpp))
         {
             ZERO_CORE_ERROR("RenderInterface::CreateTexture size overflow");
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
@@ -188,6 +192,7 @@ namespace Zero
         impl.textureMeta[idx] = TextureMetadata{
             desc.width,
             desc.height,
+            desc.arrayLayers,
             desc.format,
             handle.GetGeneration(),
             true
@@ -202,7 +207,7 @@ namespace Zero
         auto& impl = RenderInterfaceImpl::Get();
         if (!handle.IsValid() || !update.data || update.dataSize == 0 ||
             update.width == 0 || update.height == 0 ||
-            update.mipLevel != 0 || update.arrayLayer != 0)
+            update.mipLevel != 0)
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture invalid parameters");
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
@@ -229,6 +234,14 @@ namespace Zero
         if (!meta.alive || meta.generation != handle.GetGeneration())
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture stale or destroyed handle {}", handle.GetId());
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        if (update.arrayLayer >= meta.arrayLayers)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture arrayLayer {} out of bounds (arrayLayers={})",
+                            update.arrayLayer, meta.arrayLayers);
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return;
         }

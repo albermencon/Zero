@@ -70,7 +70,7 @@ namespace Zero
 
         void DestroyTexture(TextureHandle handle);
 
-        // Synchronous readback of a CopySrc-capable 2D texture (for diagnostics/tests).
+        // Synchronous readback of a CopySrc-capable 2D or 2D array texture (layers tightly packed).
         bool ReadbackTexture(TextureHandle handle, std::vector<uint8_t>& outBytes);
 
         // Diagnostic frame capture helpers for verifying rendered swapchain output.

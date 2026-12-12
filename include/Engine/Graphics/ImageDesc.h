@@ -216,6 +216,7 @@ SwapchainImage = ColorAttachment | CopySrc,           // typical swapchain
         ImageLayout  initialLayout = ImageLayout::Undefined;
 
         // -- Cube / array flags -----------------------------------------------
+        bool isArray = false;            // forces 2D array view even when arrayLayers == 1
         bool isCubeCompatible = false;   // allows cube-map views (arrayLayers must be % 6)
 
         // =====================================================================
@@ -232,6 +233,23 @@ SwapchainImage = ColorAttachment | CopySrc,           // typical swapchain
             d.width = w;
             d.height = h;
             d.mipLevels = mips;
+            d.format = fmt;
+            d.usage = ImageUsage::Sampled | ImageUsage::CopyDst;
+            return d;
+        }
+
+        /// 2D color texture array (sampled only — for layered assets/atlases)
+        [[nodiscard]] static constexpr ImageDesc Texture2DArray(
+            uint32_t w, uint32_t h, uint32_t layers,
+            PixelFormat fmt = PixelFormat::RGBA8_UNorm,
+            uint32_t mips = 1)
+        {
+            ImageDesc d;
+            d.width = w;
+            d.height = h;
+            d.mipLevels = mips;
+            d.arrayLayers = layers;
+            d.isArray = true;
             d.format = fmt;
             d.usage = ImageUsage::Sampled | ImageUsage::CopyDst;
             return d;

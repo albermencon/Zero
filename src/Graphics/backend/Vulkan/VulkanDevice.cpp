@@ -16,6 +16,7 @@
 #include <Engine/Window.h>
 #include <Engine/Graphics/RenderResources.h>
 #include <GLFW/glfw3.h>
+#include <limits>
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
@@ -163,6 +164,7 @@ namespace Zero
             m_stagingAllocation = VK_NULL_HANDLE;
             m_stagingMappedPtr = nullptr;
         }
+        m_memoryAllocator.Shutdown();
     }
 
     void VulkanDevice::init() {
@@ -1081,6 +1083,7 @@ namespace Zero
 
         void TransitionImageSubresource(vk::raii::CommandBuffer& cmd,
                                         VkImage image,
+                                        uint32_t layerCount,
                                         vk::ImageLayout oldLayout,
                                         vk::ImageLayout newLayout,
                                         vk::PipelineStageFlags2 srcStage,
@@ -1102,7 +1105,7 @@ namespace Zero
             barrier.subresourceRange.baseMipLevel = 0;
             barrier.subresourceRange.levelCount = 1;
             barrier.subresourceRange.baseArrayLayer = 0;
-            barrier.subresourceRange.layerCount = 1;
+            barrier.subresourceRange.layerCount = layerCount;
 
             vk::DependencyInfo dep{};
             dep.imageMemoryBarrierCount = 1;
@@ -1113,10 +1116,13 @@ namespace Zero
 
     Texture* VulkanDevice::CreateTexture(const ImageDesc& desc)
     {
+        const uint32_t maxLayers = m_physicaldevice.Get().getProperties().limits.maxImageArrayLayers;
         if (desc.type != ImageType::Image2D ||
             desc.width == 0 || desc.height == 0 ||
-            desc.depth != 1 || desc.mipLevels != 1 || desc.arrayLayers != 1 ||
+            desc.depth != 1 || desc.mipLevels != 1 ||
+            desc.arrayLayers == 0 || desc.arrayLayers > maxLayers ||
             desc.samples != SampleCount::Count1 ||
+            desc.isCubeCompatible ||
             desc.isDepthFormat() || !hasUsage(desc.usage, ImageUsage::Sampled))
         {
             ZERO_CORE_ERROR("Unsupported ImageDesc in VulkanDevice::CreateTexture");
@@ -1137,7 +1143,7 @@ namespace Zero
         imageInfo.extent.height = desc.height;
         imageInfo.extent.depth = 1;
         imageInfo.mipLevels = 1;
-        imageInfo.arrayLayers = 1;
+        imageInfo.arrayLayers = desc.arrayLayers;
         imageInfo.format = static_cast<VkFormat>(vkFormat);
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1160,22 +1166,26 @@ namespace Zero
         );
         if (res != VK_SUCCESS || image == VK_NULL_HANDLE)
         {
-            ZERO_CORE_ERROR("vmaCreateImage failed for {}x{} texture (VkResult={})", desc.width, desc.height, static_cast<int>(res));
+            ZERO_CORE_ERROR("vmaCreateImage failed for {}x{}x{} texture (VkResult={})", desc.width, desc.height, desc.arrayLayers, static_cast<int>(res));
             return nullptr;
         }
+
+        const vk::ImageViewType viewType = (desc.isArray || desc.arrayLayers > 1)
+            ? vk::ImageViewType::e2DArray
+            : vk::ImageViewType::e2D;
 
         vk::raii::ImageView imageView{ nullptr };
         try
         {
             vk::ImageViewCreateInfo viewInfo{};
             viewInfo.image = image;
-            viewInfo.viewType = vk::ImageViewType::e2D;
+            viewInfo.viewType = viewType;
             viewInfo.format = vkFormat;
             viewInfo.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
             viewInfo.subresourceRange.baseMipLevel = 0;
             viewInfo.subresourceRange.levelCount = 1;
             viewInfo.subresourceRange.baseArrayLayer = 0;
-            viewInfo.subresourceRange.layerCount = 1;
+            viewInfo.subresourceRange.layerCount = desc.arrayLayers;
             imageView = vk::raii::ImageView(m_device.Get(), viewInfo);
         }
         catch (const std::exception& e)
@@ -1234,10 +1244,10 @@ namespace Zero
     {
         if (!dst || !update.data || update.dataSize == 0 || update.width == 0 || update.height == 0)
             return false;
-        if (update.mipLevel != 0 || update.arrayLayer != 0)
-            return false;
 
         VulkanTexture* vkTex = static_cast<VulkanTexture*>(dst);
+        if (update.mipLevel != 0 || update.arrayLayer >= vkTex->GetArrayLayers())
+            return false;
         if (update.dstX > vkTex->GetWidth() || update.dstY > vkTex->GetHeight() ||
             update.width > vkTex->GetWidth() - update.dstX ||
             update.height > vkTex->GetHeight() - update.dstY)
@@ -1320,12 +1330,14 @@ namespace Zero
         }
 
         const uint32_t bpp = GetTextureBpp(vkTex->GetFormat());
-        if (bpp == 0)
+        const uint32_t layers = vkTex->GetArrayLayers();
+        if (bpp == 0 || layers == 0)
             return false;
 
-        const uint64_t byteCount = static_cast<uint64_t>(vkTex->GetWidth()) * vkTex->GetHeight() * bpp;
-        if (byteCount == 0)
+        const uint64_t layerBytes = static_cast<uint64_t>(vkTex->GetWidth()) * vkTex->GetHeight() * bpp;
+        if (layerBytes == 0 || layerBytes > (std::numeric_limits<uint64_t>::max() / layers))
             return false;
+        const uint64_t byteCount = layerBytes * layers;
 
         VkBufferCreateInfo bufInfo{};
         bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1363,6 +1375,7 @@ namespace Zero
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
+            layers,
             oldLayout,
             vk::ImageLayout::eTransferSrcOptimal,
             oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
@@ -1379,7 +1392,7 @@ namespace Zero
         region.bufferOffset = 0;
         region.bufferRowLength = 0;
         region.bufferImageHeight = 0;
-        region.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+        region.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, layers };
         region.imageOffset = vk::Offset3D{ 0, 0, 0 };
         region.imageExtent = vk::Extent3D{ vkTex->GetWidth(), vkTex->GetHeight(), 1 };
         cmd.copyImageToBuffer(vkTex->GetHandle(), vk::ImageLayout::eTransferSrcOptimal, readbackBuffer, region);
@@ -1390,6 +1403,7 @@ namespace Zero
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
+            layers,
             vk::ImageLayout::eTransferSrcOptimal,
             restoreLayout,
             vk::PipelineStageFlagBits2::eTransfer,
@@ -1647,11 +1661,13 @@ namespace Zero
                     continue;
 
                 const vk::ImageLayout oldLayout = up.texture->GetLayout();
+                const uint32_t layers = up.texture->GetArrayLayers();
                 if (oldLayout == vk::ImageLayout::eUndefined)
                 {
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        layers,
                         vk::ImageLayout::eUndefined,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::PipelineStageFlagBits2::eTopOfPipe,
@@ -1665,6 +1681,7 @@ namespace Zero
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        layers,
                         vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
@@ -1678,6 +1695,7 @@ namespace Zero
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        layers,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::PipelineStageFlagBits2::eTransfer,
@@ -1709,6 +1727,7 @@ namespace Zero
                 TransitionImageSubresource(
                     commandBuffer,
                     tex->GetHandle(),
+                    tex->GetArrayLayers(),
                     vk::ImageLayout::eTransferDstOptimal,
                     vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eTransfer,

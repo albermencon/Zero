@@ -506,7 +506,7 @@ namespace Zero
                 if (rawTex)
                 {
                     const auto* vkTex = static_cast<const VulkanTexture*>(rawTex);
-                    if (vkTex->IsReadyForSampling())
+                    if (vkTex->IsReadyForSampling() && vkTex->GetViewType() == ImageViewType::View2D)
                         texToBind = vkTex;
                 }
             }
