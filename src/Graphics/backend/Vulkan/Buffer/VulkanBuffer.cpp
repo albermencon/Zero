@@ -39,6 +39,14 @@ namespace Zero
             return nullptr;
         }
 
+        if (m_domain == MemoryDomain::GPUtoCPU &&
+            vmaInvalidateAllocation(m_allocator->GetAllocator(), m_allocation, 0, VK_WHOLE_SIZE) != VK_SUCCESS)
+        {
+            Unmap();
+            ZERO_CORE_ERROR("Failed to invalidate Vulkan readback buffer");
+            return nullptr;
+        }
+
         return mappedData;
     }
 
