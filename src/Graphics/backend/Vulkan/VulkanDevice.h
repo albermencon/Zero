@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <vector>
 #include <Engine/Graphics/RHITypes.h>
 #include "Graphics/core/GraphicsDevice.h"
@@ -64,6 +65,10 @@ namespace Zero
         virtual ComputePipeline* CreateComputePipeline(const ComputePipelineDesc& desc) override;
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) override;
 
+        uint32_t GetBindlessCapacity() const override { return m_bindlessCapacity; }
+        void RegisterBindlessTexture(uint32_t slotIndex, Texture* texture) override;
+        // Retired slots stay unreferenced until overwritten after fence completion.
+        void UnregisterBindlessTexture(uint32_t, Texture*) override {}
         virtual Texture* CreateTexture(const ImageDesc& desc) override;
         virtual void DestroyTexture(Texture* texture) override;
         virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) override;
@@ -179,7 +184,12 @@ namespace Zero
         uint64_t m_completedEpoch = 0;
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
         uint64_t m_nextTextureVersion = 1;
-        vk::raii::Sampler m_linearClampSampler{ nullptr };
+        void initBindlessTextures();
+        uint32_t m_bindlessCapacity = 0;
+        std::array<vk::raii::Sampler, 4> m_bindlessSamplers{ nullptr, nullptr, nullptr, nullptr };
+        vk::raii::DescriptorSetLayout m_bindlessSetLayout{ nullptr };
+        vk::raii::DescriptorPool m_bindlessDescriptorPool{ nullptr };
+        vk::raii::DescriptorSet m_bindlessDescriptorSet{ nullptr };
         VulkanUIRenderer m_uiRenderer;
 
         struct FrameCaptureBuffer

@@ -16,7 +16,7 @@ namespace Zero
 	class VulkanGraphicsPipeline : public GraphicsPipeline
 	{
 	public:
-		VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc);
+		VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout = nullptr);
 		~VulkanGraphicsPipeline() override = default;
 
 		[[nodiscard]] const vk::raii::PipelineLayout& GetPipelineLayout() const noexcept { return m_pipelineLayout; }
@@ -26,7 +26,7 @@ namespace Zero
 		[[nodiscard]] vk::ShaderStageFlags GetPushConstantStages() const noexcept { return m_pushConstantStages; }
 
 	private:
-		void createFromDesc(const GraphicsPipelineDesc& desc);
+		void createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout);
 
 	private:
 		vk::raii::DescriptorSetLayout m_descriptorSetLayout = nullptr;

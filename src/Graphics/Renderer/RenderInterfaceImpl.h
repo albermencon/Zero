@@ -89,6 +89,7 @@ namespace Zero
         }
 
         ResourceRegistry<Buffer*, BufferHandle, 65536> bufferRegistry;
+        uint32_t bindlessCapacity = 0;
         ResourceRegistry<Texture*, TextureHandle, 16384> textureRegistry;
         ResourceRegistry<Pipeline*, PipelineHandle, 4096> pipelineRegistry;
 

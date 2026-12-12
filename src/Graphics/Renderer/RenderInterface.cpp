@@ -403,6 +403,13 @@ namespace Zero
         return impl.textureRegistry.GetState(handle) == ResourceState::Ready;
     }
 
+    uint32_t RenderInterface::GetTextureBindlessIndex(TextureHandle handle) const noexcept
+    {
+        const auto index = handle.GetIndex();
+        return handle.IsValid() && index < RenderInterfaceImpl::Get().bindlessCapacity && IsReady(handle)
+            ? static_cast<uint32_t>(index) : 0u;
+    }
+
     bool RenderInterface::IsReady(PipelineHandle handle) const noexcept
     {
         auto& impl = RenderInterfaceImpl::Get();

@@ -83,6 +83,8 @@ namespace Zero
         // Pipelines
 
         // PSO compilation is async on RenderThread. Poll IsReady() before use.
+        // Vulkan reserves set 0 for bindless textures and samplers. Pipeline descriptor
+        // bindings declare set 1 for both graphics and compute.
         [[nodiscard]] PipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc& desc);
         [[nodiscard]] PipelineHandle CreateComputePipeline(const ComputePipelineDesc& desc);
 
@@ -94,6 +96,11 @@ namespace Zero
         [[nodiscard]] bool IsReady(BufferHandle   handle) const noexcept;
         [[nodiscard]] bool IsReady(TextureHandle  handle) const noexcept;
         [[nodiscard]] bool IsReady(PipelineHandle handle) const noexcept;
+
+        // Set 0 uses binding 0 for Texture2D, 1 for Texture2DArray and 2 for SamplerId.
+        // Returns zero for unavailable slots. Only sample a nonzero index while IsReady(handle)
+        // and after the first upload has been submitted. Creation alone does not initialize pixels.
+        [[nodiscard]] uint32_t GetTextureBindlessIndex(TextureHandle handle) const noexcept;
 
         [[nodiscard]] uint64_t GetBufferDeviceAddress(BufferHandle handle) const noexcept;
 

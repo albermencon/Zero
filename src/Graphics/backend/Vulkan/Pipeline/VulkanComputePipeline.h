@@ -15,7 +15,7 @@ namespace Zero
 	class VulkanComputePipeline : public ComputePipeline
 	{
 	public:
-		VulkanComputePipeline(VulkanLogicalDevice* device, const ComputePipelineDesc& desc);
+		VulkanComputePipeline(VulkanLogicalDevice* device, const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout);
 		~VulkanComputePipeline() override = default;
 
 		[[nodiscard]] const vk::raii::PipelineLayout& GetPipelineLayout() const noexcept { return m_pipelineLayout; }
@@ -24,7 +24,7 @@ namespace Zero
 		[[nodiscard]] uint32_t GetPushConstantSize() const noexcept { return m_pushConstantSize; }
 
 	private:
-		void createComputePipeline(const ComputePipelineDesc& desc);
+		void createComputePipeline(const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout);
 
 	private:
 		vk::raii::DescriptorSetLayout m_descriptorSetLayout = nullptr;
