@@ -13,13 +13,14 @@ namespace Zero
 		VulkanPhysicalDevice(const vk::raii::Instance& instance);
 		~VulkanPhysicalDevice() = default;
 
-		// Getter
+		uint32_t GetMaxBindlessSampledImages() const { return m_maxBindlessSampledImages; }
 		const vk::raii::PhysicalDevice& Get() const { return m_physicalDevice; }
 
 	private:
 		void pickPhysicalDevice(const vk::raii::Instance& instance);
 
 	private:
+		uint32_t m_maxBindlessSampledImages = 0;
 		vk::raii::PhysicalDevice m_physicalDevice = nullptr;
 	};
 }

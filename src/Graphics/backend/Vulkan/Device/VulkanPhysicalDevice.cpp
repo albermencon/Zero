@@ -16,18 +16,10 @@ namespace Zero
 	void VulkanPhysicalDevice::pickPhysicalDevice(const vk::raii::Instance& instance)
 	{
         std::vector<vk::raii::PhysicalDevice> devices = instance.enumeratePhysicalDevices();
-        if (devices.empty())
-        {
-            ZERO_CORE_ERROR("failed to find GPUs with Vulkan support");
-            ZERO_CORE_ERROR("failed to find GPUs with Vulkan support");
-        }
-
-        // Use an ordered map to automatically sort candidates by increasing score
-        std::multimap<int, vk::raii::PhysicalDevice> candidates;
-
+        uint32_t bestScore = 0;
         for (const auto& device : devices) {
             auto deviceProperties = device.getProperties();
-            auto deviceFeatures = device.getFeatures();
+
             uint32_t score = 0;
 
             if (deviceProperties.apiVersion < VK_API_VERSION_1_3)
@@ -43,18 +35,35 @@ namespace Zero
             // Maximum possible size of textures affects graphics quality
             score += deviceProperties.limits.maxImageDimension2D;
 
-            // Application can't function without geometry shaders
-            if (!deviceFeatures.geometryShader) {
+            const auto features = device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
+            const auto& core = features.get<vk::PhysicalDeviceFeatures2>().features;
+            const auto& f = features.get<vk::PhysicalDeviceVulkan12Features>();
+            if (!core.geometryShader || !core.shaderSampledImageArrayDynamicIndexing ||
+                !f.descriptorBindingPartiallyBound || !f.descriptorBindingSampledImageUpdateAfterBind ||
+                !f.runtimeDescriptorArray || !f.shaderSampledImageArrayNonUniformIndexing)
                 continue;
+
+            const auto properties = device.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan12Properties>();
+            const auto& limits = properties.get<vk::PhysicalDeviceVulkan12Properties>();
+            const uint32_t resources = std::min(limits.maxPerStageUpdateAfterBindResources,
+                                                limits.maxUpdateAfterBindDescriptorsInAllPools);
+            if (resources < 4 || limits.maxDescriptorSetUpdateAfterBindSamplers < 4 ||
+                limits.maxPerStageDescriptorUpdateAfterBindSamplers < 4)
+                continue;
+
+            // Both sampled-image arrays share the set and per-stage budgets.
+            const uint32_t capacity = std::min({16384u, (resources - 4) / 2,
+                limits.maxDescriptorSetUpdateAfterBindSampledImages / 2,
+                limits.maxPerStageDescriptorUpdateAfterBindSampledImages / 2});
+            if (capacity >= 4096 && score > bestScore)
+            {
+                bestScore = score;
+                m_physicalDevice = device;
+                m_maxBindlessSampledImages = capacity;
             }
-            candidates.insert(std::make_pair(score, device));
         }
 
-        // Check if the best candidate is suitable at all
-        if (candidates.rbegin()->first > 0) {
-            m_physicalDevice = candidates.rbegin()->second;
-        }
-        else {
+        if (!bestScore) {
             ZERO_CORE_ERROR("failed to find a suitable GPU");
             throw std::runtime_error("failed to find a suitable GPU!");
         }
