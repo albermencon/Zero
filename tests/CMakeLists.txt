@@ -9,6 +9,22 @@ add_executable(ZeroTests
     ${TEST_SOURCES}
 )
 
+# Compile both view types into the test executable using the engine's Slang compiler.
+foreach(array_mode IN ITEMS 0 1)
+    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/Bindless.slang")
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/Bindless${array_mode}.spv")
+    add_custom_command(
+        OUTPUT "${output}.h"
+        COMMAND "${ZERO_SLANGC_EXE}" "${shader}" -target spirv -profile sm_6_6
+                -entry main -stage compute -DSAMPLE_ARRAY=${array_mode}
+                -source-embed-style u32 -source-embed-name kBindless${array_mode} -o "${output}"
+        DEPENDS "${shader}" slang_build
+        VERBATIM
+    )
+    target_sources(ZeroTests PRIVATE "${output}.h")
+endforeach()
+target_include_directories(ZeroTests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Link against the engine (Zero) and doctest
 target_link_libraries(ZeroTests PRIVATE Zero doctest)
 if (ZERO_IPO_SUPPORTED)
