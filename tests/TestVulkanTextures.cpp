@@ -7,6 +7,9 @@
 #include "Graphics/Renderer/Renderer.h"
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
 #include "Graphics/core/Texture.h"
+#include "Graphics/core/Buffer.h"
+#include "Bindless0.spv.h"
+#include "Bindless1.spv.h"
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -225,6 +228,8 @@ TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, can
     ri.UpdateTexture(newHandle, fullUpd);
     PumpFrames(frameIndex, 1);
     REQUIRE(ri.IsReady(newHandle));
+    CHECK(ri.GetTextureBindlessIndex(oldHandle) == 0);
+    CHECK(ri.GetTextureBindlessIndex(newHandle) == newHandle.GetIndex());
 
     // Stale handle operations must not affect newHandle
     ri.UpdateTexture(oldHandle, patchUpd);
@@ -429,4 +434,115 @@ TEST_CASE("Vulkan - Texture2DArray multi-layer upload, partial layer update, and
     CHECK(finalStats.liveNativeTextures == 0);
     CHECK(finalStats.retiredPendingFence == 0);
     CHECK(finalStats.pendingTextures == 0);
+}
+
+TEST_CASE("Vulkan - Bindless Texture2D and Texture2DArray compute sampling via BDA")
+{
+    WindowProps props("BindlessTextures", BackendType::Vulkan, 128, 128, false, false, false, false);
+    Window window(props);
+    auto& renderer = Renderer::Get();
+    renderer.Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    auto& ri = RenderInterface::Get();
+    uint64_t frameIndex = 0;
+
+    constexpr uint32_t width = 8;
+    constexpr uint32_t layers = 4;
+    constexpr uint32_t pixels = width * width;
+    constexpr uint32_t bytes = pixels * sizeof(uint32_t);
+    const auto flat = ri.CreateTexture(ImageDesc::Texture2D(width, width));
+    const auto array = ri.CreateTexture(ImageDesc::Texture2DArray(width, width, layers));
+    CHECK(ri.GetTextureBindlessIndex({}) == 0);
+    CHECK(ri.GetTextureBindlessIndex(flat) == 0);
+    CHECK(ri.GetTextureBindlessIndex(array) == 0);
+
+    std::vector<uint32_t> expected((layers + 1) * pixels);
+    for (uint32_t slice = 0; slice <= layers; ++slice)
+    {
+        auto* data = expected.data() + slice * pixels;
+        for (uint32_t p = 0; p < pixels; ++p)
+            data[p] = 0xff000000u | ((slice * 51) << 16) | ((p / width) << 8) | p;
+
+        TextureUpdate update{};
+        update.data = data;
+        update.dataSize = bytes;
+        update.width = update.height = width;
+        update.arrayLayer = slice ? slice - 1 : 0;
+        ri.UpdateTexture(slice ? array : flat, update);
+    }
+
+    struct Params
+    {
+        uint64_t address;
+        uint32_t index, layer;
+        SamplerId sampler;
+        uint32_t width;
+    };
+    static_assert(sizeof(Params) == 24);
+    auto createPipeline = [&](const uint32_t* code, size_t size, bool customLayout) {
+        ComputePipelineDesc desc{};
+        // Exercise both layout forms. The shader only uses the global set.
+        if (customLayout)
+            desc.bindings.push_back({ 0, DescriptorType::StorageBuffer, ShaderStageFlag::Compute, 1 });
+        desc.computeShader.spvData = code;
+        desc.computeShader.spvSize = size;
+        desc.pushConstants.push_back({ ShaderStageFlag::Compute, 0, sizeof(Params) });
+        return ri.CreateComputePipeline(desc);
+    };
+    const auto flatPipeline = createPipeline(kBindless0, sizeof(kBindless0), false);
+    const auto arrayPipeline = createPipeline(kBindless1, sizeof(kBindless1), true);
+    const auto output = ri.CreateBuffer({ "BindlessReadback", bytes * (layers + 1),
+        BufferUsage::Storage | BufferUsage::ShaderDeviceAddress, MemoryDomain::GPUtoCPU });
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(flatPipeline));
+    REQUIRE(ri.IsReady(arrayPipeline));
+    REQUIRE(ri.IsReady(flat));
+    REQUIRE(ri.IsReady(array));
+    REQUIRE(ri.GetTextureBindlessIndex(flat) == flat.GetIndex());
+    REQUIRE(ri.GetTextureBindlessIndex(array) == array.GetIndex());
+    const uint64_t address = ri.GetBufferDeviceAddress(output);
+    REQUIRE(address != 0);
+
+    renderer.RequestFrame();
+    auto* frame = SceneManager::Get().BuildFrame(frameIndex++, 0.016f);
+    for (uint32_t slice = 0; slice <= layers; ++slice)
+    {
+        const Params params{ address + slice * bytes, ri.GetTextureBindlessIndex(slice ? array : flat),
+            slice ? slice - 1 : 0, static_cast<SamplerId>(slice % 4), width };
+        RHI::ComputeDispatch dispatch{};
+        dispatch.pipeline = slice ? arrayPipeline : flatPipeline;
+        dispatch.groupCountX = dispatch.groupCountY = width;
+        dispatch.pushConstantSize = sizeof(params);
+        std::memcpy(dispatch.pushConstants, &params, sizeof(params));
+        if (slice == layers)
+            dispatch.barrier = RHI::ComputeBarrier::ComputeToHost;
+        frame->preComputeDispatches.push_back(dispatch);
+    }
+    renderer.SubmitFrame(frame);
+    renderer.WaitIdle();
+
+    auto* buffer = RenderInterfaceImpl::Get().bufferRegistry.GetBackendResource(output);
+    REQUIRE(buffer != nullptr);
+    const auto* actual = static_cast<const uint32_t*>(buffer->Map());
+    REQUIRE(actual != nullptr);
+    for (size_t p = 0; p < expected.size(); ++p)
+    {
+        CAPTURE(p);
+        CHECK(actual[p] == expected[p]);
+    }
+    buffer->Unmap();
+
+    ri.DestroyPipeline(flatPipeline);
+    ri.DestroyPipeline(arrayPipeline);
+    ri.DestroyBuffer(output);
+    ri.DestroyTexture(flat);
+    ri.DestroyTexture(array);
+    CHECK(ri.GetTextureBindlessIndex(flat) == 0);
+    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    renderer.Shutdown();
+    SceneManager::Get().Shutdown();
+    const auto stats = ri.GetTextureResourceStats();
+    CHECK(stats.liveNativeTextures == 0);
+    CHECK(stats.retiredPendingFence == 0);
+    CHECK(stats.pendingTextures == 0);
 }
