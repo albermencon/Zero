@@ -1749,6 +1749,13 @@ namespace Zero
         vk::MemoryBarrier2 memBarrier{};
         switch (barrier)
         {
+        case RHI::ComputeBarrier::ComputeToHost:
+            memBarrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+            memBarrier.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
+            memBarrier.dstStageMask = vk::PipelineStageFlagBits2::eHost;
+            memBarrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+            break;
+
         case RHI::ComputeBarrier::ComputeToCompute:
             memBarrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
             memBarrier.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;

@@ -143,7 +143,8 @@ namespace Zero::RHI
 		None = 0,
 		ComputeToCompute = 1,
 		ComputeToDrawIndirect = 2,
-		ComputeToGraphics = 3
+		ComputeToGraphics = 3,
+		ComputeToHost = 4
 	};
 
 	struct alignas(16) ComputeDispatch
