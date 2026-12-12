@@ -228,6 +228,8 @@ TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, can
     ri.UpdateTexture(newHandle, fullUpd);
     PumpFrames(frameIndex, 1);
     REQUIRE(ri.IsReady(newHandle));
+    CHECK(ri.GetStagedTextureUpdateCount(oldHandle) == 0);
+    CHECK(ri.GetStagedTextureUpdateCount(newHandle) == 1);
     CHECK(ri.GetTextureBindlessIndex(oldHandle) == 0);
     CHECK(ri.GetTextureBindlessIndex(newHandle) == newHandle.GetIndex());
 
@@ -360,6 +362,8 @@ TEST_CASE("Vulkan - Texture2DArray multi-layer upload, partial layer update, and
     CHECK(ri.GetTextureResourceStats().failedRequests == beforeBadLayer + 1);
 
     PumpFrames(frameIndex, 1);
+    CHECK(ri.GetStagedTextureUpdateCount(singleLayerTex) == 0);
+    CHECK(ri.GetStagedTextureUpdateCount(arrayTex) == Layers);
     REQUIRE(ri.IsReady(singleLayerTex));
     REQUIRE(ri.IsReady(arrayTex));
 

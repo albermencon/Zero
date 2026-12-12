@@ -49,6 +49,7 @@ namespace Zero
         PixelFormat format = PixelFormat::Undefined;
         uint16_t generation = 0;
         bool alive = false;
+        uint64_t stagedUpdates = 0;
     };
 
     struct PipelineCreateRequest

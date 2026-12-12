@@ -403,6 +403,16 @@ namespace Zero
         return impl.textureRegistry.GetState(handle) == ResourceState::Ready;
     }
 
+    uint64_t RenderInterface::GetStagedTextureUpdateCount(TextureHandle handle) const noexcept
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        if (!handle.IsValid() || handle.GetIndex() >= impl.textureMeta.size())
+            return 0;
+        Zero::ScopedLock lock(impl.queueMutex);
+        const auto& meta = impl.textureMeta[handle.GetIndex()];
+        return meta.alive && meta.generation == handle.GetGeneration() ? meta.stagedUpdates : 0;
+    }
+
     uint32_t RenderInterface::GetTextureBindlessIndex(TextureHandle handle) const noexcept
     {
         const auto index = handle.GetIndex();
