@@ -69,7 +69,13 @@ namespace Zero
         featureChain.get<vk::PhysicalDeviceFeatures2>().features.multiDrawIndirect = VK_TRUE;
         //featureChain.get<vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR>().presentModeFifoLatestReady = VK_TRUE;
         featureChain.get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters = VK_TRUE;
-        featureChain.get<vk::PhysicalDeviceVulkan12Features>().drawIndirectCount = VK_TRUE;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+        auto& features12 = featureChain.get<vk::PhysicalDeviceVulkan12Features>();
+        features12.descriptorBindingPartiallyBound = VK_TRUE;
+        features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        features12.runtimeDescriptorArray = VK_TRUE;
+        features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        features12.drawIndirectCount = VK_TRUE;
         featureChain.get<vk::PhysicalDeviceVulkan12Features>().bufferDeviceAddress = VK_TRUE;
         featureChain.get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering = VK_TRUE; // Enable dynamic rendering from Vulkan 1.3
         featureChain.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 = VK_TRUE;
