@@ -14,6 +14,7 @@ namespace Zero
             , m_arrayLayers(desc.arrayLayers)
             , m_format(desc.format)
             , m_usage(desc.usage)
+            , m_viewType((desc.isArray || desc.arrayLayers > 1) ? ImageViewType::View2DArray : ImageViewType::View2D)
             , m_version(version)
         {
         }
@@ -26,6 +27,8 @@ namespace Zero
         [[nodiscard]] uint32_t GetArrayLayers() const noexcept { return m_arrayLayers; }
         [[nodiscard]] PixelFormat GetFormat() const noexcept { return m_format; }
         [[nodiscard]] ImageUsage GetUsage() const noexcept { return m_usage; }
+        [[nodiscard]] ImageViewType GetViewType() const noexcept { return m_viewType; }
+        [[nodiscard]] bool IsArray() const noexcept { return m_viewType == ImageViewType::View2DArray; }
         [[nodiscard]] uint64_t GetVersion() const noexcept { return m_version; }
 
     protected:
@@ -35,6 +38,7 @@ namespace Zero
         uint32_t m_arrayLayers = 1;
         PixelFormat m_format = PixelFormat::RGBA8_UNorm;
         ImageUsage m_usage = ImageUsage::Sampled;
+        ImageViewType m_viewType = ImageViewType::View2D;
         uint64_t m_version = 0;
     };
 }

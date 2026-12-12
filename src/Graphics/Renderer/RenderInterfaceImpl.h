@@ -45,6 +45,7 @@ namespace Zero
     {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t arrayLayers = 1;
         PixelFormat format = PixelFormat::Undefined;
         uint16_t generation = 0;
         bool alive = false;

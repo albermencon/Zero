@@ -6,6 +6,7 @@
 #include <Engine/Scene/SceneManager.h>
 #include "Graphics/Renderer/Renderer.h"
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
+#include "Graphics/core/Texture.h"
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -60,6 +61,24 @@ TEST_CASE("Vulkan - Texture validation rejects unsupported requests")
 
     const uint32_t afterFailed = ri.GetTextureResourceStats().failedRequests;
     CHECK(afterFailed == beforeFailed + 5);
+
+    // 0 array layers
+    {
+        ImageDesc d = ImageDesc::Texture2DArray(8, 8, 0, PixelFormat::RGBA8_UNorm);
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+    // Excessive array layers
+    {
+        ImageDesc d = ImageDesc::Texture2DArray(8, 8, 2049, PixelFormat::RGBA8_UNorm);
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+    // Cubemap (not supported yet)
+    {
+        ImageDesc d = ImageDesc::Cubemap(8, PixelFormat::RGBA8_UNorm);
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+
+    CHECK(ri.GetTextureResourceStats().failedRequests == afterFailed + 3);
 }
 
 TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, cancellation, stale gen, and shutdown")
@@ -235,6 +254,172 @@ TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, can
             Renderer::Get().SubmitFrame(f);
         }
     }
+
+    Renderer::Get().WaitIdle();
+    Renderer::Get().Shutdown();
+    SceneManager::Get().Shutdown();
+
+    const TextureResourceStats finalStats = ri.GetTextureResourceStats();
+    CHECK(finalStats.liveNativeTextures == 0);
+    CHECK(finalStats.retiredPendingFence == 0);
+    CHECK(finalStats.pendingTextures == 0);
+}
+
+TEST_CASE("Vulkan - Texture2DArray multi-layer upload, partial layer update, and readback")
+{
+    WindowProps props("VulkanTexture2DArrayTest", BackendType::Vulkan, 128, 128, false, false, false, false);
+    Window window(props);
+
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    auto& ri = RenderInterface::Get();
+
+    // 1. Single-layer Texture2DArray still produces an e2DArray view
+    ImageDesc singleLayerDesc = ImageDesc::Texture2DArray(4, 4, 1, PixelFormat::RGBA8_UNorm);
+    singleLayerDesc.debugName = "TestSingleLayerArray";
+    TextureHandle singleLayerTex = ri.CreateTexture(singleLayerDesc);
+    REQUIRE(singleLayerTex.IsValid());
+
+    // 2. 4-layer 8x6 Texture2DArray
+    constexpr uint32_t W = 8;
+    constexpr uint32_t H = 6;
+    constexpr uint32_t Layers = 4;
+    constexpr uint32_t kSrcPitch = 48;
+    constexpr size_t LayerBytes = static_cast<size_t>(W) * H * 4;
+
+    ImageDesc arrayDesc = ImageDesc::Texture2DArray(W, H, Layers, PixelFormat::RGBA8_UNorm);
+    arrayDesc.usage = ImageUsage::Sampled | ImageUsage::CopyDst | ImageUsage::CopySrc;
+    arrayDesc.debugName = "TestTexture2DArray";
+
+    TextureHandle arrayTex = ri.CreateTexture(arrayDesc);
+    REQUIRE(arrayTex.IsValid());
+
+    std::vector<uint8_t> expected(LayerBytes * Layers, 0);
+    std::vector<std::vector<uint8_t>> layerInputs(Layers);
+    for (uint32_t layer = 0; layer < Layers; ++layer)
+    {
+        const uint32_t pitch = (layer == 2) ? kSrcPitch : (W * 4);
+        layerInputs[layer].assign(static_cast<size_t>(H) * pitch, 0xCC);
+        for (uint32_t y = 0; y < H; ++y)
+        {
+            for (uint32_t x = 0; x < W; ++x)
+            {
+                const uint8_t r = static_cast<uint8_t>(10 + layer * 50 + x * 3);
+                const uint8_t g = static_cast<uint8_t>(20 + layer * 40 + y * 5);
+                const uint8_t b = static_cast<uint8_t>(30 + ((x + y + layer) & 1u) * 180);
+                const uint8_t a = 255;
+
+                const size_t eIdx = layer * LayerBytes + (static_cast<size_t>(y) * W + x) * 4;
+                expected[eIdx + 0] = r;
+                expected[eIdx + 1] = g;
+                expected[eIdx + 2] = b;
+                expected[eIdx + 3] = a;
+
+                const size_t sIdx = static_cast<size_t>(y) * pitch + x * 4;
+                layerInputs[layer][sIdx + 0] = r;
+                layerInputs[layer][sIdx + 1] = g;
+                layerInputs[layer][sIdx + 2] = b;
+                layerInputs[layer][sIdx + 3] = a;
+            }
+        }
+    }
+
+    // Upload layers in non-sequential order to catch subresource/layout bugs
+    const uint32_t uploadOrder[Layers] = { 2, 0, 3, 1 };
+    for (uint32_t layer : uploadOrder)
+    {
+        TextureUpdate upd{};
+        upd.data = layerInputs[layer].data();
+        upd.dataSize = layerInputs[layer].size();
+        upd.arrayLayer = layer;
+        upd.width = W;
+        upd.height = H;
+        upd.srcRowPitch = (layer == 2) ? kSrcPitch : 0;
+        ri.UpdateTexture(arrayTex, upd);
+    }
+
+    // Out-of-bounds arrayLayer must be rejected cleanly
+    const uint32_t beforeBadLayer = ri.GetTextureResourceStats().failedRequests;
+    {
+        uint8_t badPixel[4] = { 9, 8, 7, 6 };
+        TextureUpdate bad{};
+        bad.data = badPixel;
+        bad.dataSize = sizeof(badPixel);
+        bad.arrayLayer = Layers;
+        bad.width = 1;
+        bad.height = 1;
+        ri.UpdateTexture(arrayTex, bad);
+    }
+    CHECK(ri.GetTextureResourceStats().failedRequests == beforeBadLayer + 1);
+
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(singleLayerTex));
+    REQUIRE(ri.IsReady(arrayTex));
+
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        const Texture* singleTex = impl.textureRegistry.GetBackendResource(singleLayerTex);
+        REQUIRE(singleTex != nullptr);
+        CHECK(singleTex->GetArrayLayers() == 1);
+        CHECK(singleTex->GetViewType() == ImageViewType::View2DArray);
+        CHECK(singleTex->IsArray());
+
+        const Texture* arrayTexPtr = impl.textureRegistry.GetBackendResource(arrayTex);
+        REQUIRE(arrayTexPtr != nullptr);
+        CHECK(arrayTexPtr->GetArrayLayers() == Layers);
+        CHECK(arrayTexPtr->GetViewType() == ImageViewType::View2DArray);
+        CHECK(arrayTexPtr->IsArray());
+    }
+
+    // Partial sub-rectangle update on layer 2 across a second frame
+    constexpr uint32_t targetLayer = 2;
+    constexpr uint32_t subX = 2, subY = 3, subW = 4, subH = 2;
+    std::vector<uint8_t> patch(static_cast<size_t>(subW) * subH * 4);
+    for (uint32_t py = 0; py < subH; ++py)
+    {
+        for (uint32_t px = 0; px < subW; ++px)
+        {
+            const uint8_t r = 250;
+            const uint8_t g = static_cast<uint8_t>(10 + px * 55);
+            const uint8_t b = static_cast<uint8_t>(25 + py * 90);
+            const uint8_t a = 255;
+
+            const size_t pIdx = (static_cast<size_t>(py) * subW + px) * 4;
+            patch[pIdx + 0] = r;
+            patch[pIdx + 1] = g;
+            patch[pIdx + 2] = b;
+            patch[pIdx + 3] = a;
+
+            const size_t eIdx = targetLayer * LayerBytes + (static_cast<size_t>(subY + py) * W + (subX + px)) * 4;
+            expected[eIdx + 0] = r;
+            expected[eIdx + 1] = g;
+            expected[eIdx + 2] = b;
+            expected[eIdx + 3] = a;
+        }
+    }
+
+    TextureUpdate patchUpd{};
+    patchUpd.data = patch.data();
+    patchUpd.dataSize = patch.size();
+    patchUpd.arrayLayer = targetLayer;
+    patchUpd.dstX = subX;
+    patchUpd.dstY = subY;
+    patchUpd.width = subW;
+    patchUpd.height = subH;
+    ri.UpdateTexture(arrayTex, patchUpd);
+
+    PumpFrames(frameIndex, 1);
+
+    std::vector<uint8_t> readback;
+    REQUIRE(ri.ReadbackTexture(arrayTex, readback));
+    REQUIRE(readback.size() == expected.size());
+    CHECK(std::memcmp(readback.data(), expected.data(), expected.size()) == 0);
+
+    ri.DestroyTexture(singleLayerTex);
+    ri.DestroyTexture(arrayTex);
+    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
 
     Renderer::Get().WaitIdle();
     Renderer::Get().Shutdown();
