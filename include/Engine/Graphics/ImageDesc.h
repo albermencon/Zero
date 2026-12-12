@@ -5,6 +5,14 @@
 
 namespace Zero
 {
+    enum class SamplerId : uint32_t
+    {
+        LinearClamp = 0,
+        LinearRepeat = 1,
+        NearestClamp = 2,
+        NearestRepeat = 3
+    };
+
     // =========================================================================
     // ImageUsageFlags
     //

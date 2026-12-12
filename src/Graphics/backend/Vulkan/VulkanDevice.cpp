@@ -148,7 +148,11 @@ namespace Zero
 #endif
         m_uiRenderer.Shutdown();
         m_commandcontext.GetCommandPool().reset();
-        m_linearClampSampler.clear();
+        m_bindlessDescriptorSet.clear();
+        m_bindlessDescriptorPool.clear();
+        m_bindlessSetLayout.clear();
+        for (auto& sampler : m_bindlessSamplers)
+            sampler.clear();
         destroyDepthResources();
         if (m_captureBuffer.buffer != VK_NULL_HANDLE && m_memoryAllocator.GetAllocator() != VK_NULL_HANDLE)
         {
@@ -165,6 +169,64 @@ namespace Zero
             m_stagingMappedPtr = nullptr;
         }
         m_memoryAllocator.Shutdown();
+    }
+
+    void VulkanDevice::initBindlessTextures()
+    {
+        const auto& device = m_device.Get();
+        m_bindlessCapacity = m_physicaldevice.GetMaxBindlessSampledImages();
+        std::array<vk::Sampler, 4> samplers{};
+        for (uint32_t i = 0; i < samplers.size(); ++i)
+        {
+            const auto id = static_cast<SamplerId>(i);
+            const bool linear = id == SamplerId::LinearClamp || id == SamplerId::LinearRepeat;
+            const bool repeat = id == SamplerId::LinearRepeat || id == SamplerId::NearestRepeat;
+            vk::SamplerCreateInfo info{};
+            info.magFilter = info.minFilter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
+            info.mipmapMode = linear ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest;
+            info.addressModeU = info.addressModeV = info.addressModeW =
+                repeat ? vk::SamplerAddressMode::eRepeat : vk::SamplerAddressMode::eClampToEdge;
+            m_bindlessSamplers[i] = vk::raii::Sampler(device, info);
+            samplers[i] = *m_bindlessSamplers[i];
+        }
+
+        constexpr auto stages = vk::ShaderStageFlagBits::eAll;
+        const vk::DescriptorSetLayoutBinding bindings[] = {
+            { 0, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
+            { 1, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
+            { 2, vk::DescriptorType::eSampler, 4, stages, samplers.data() }
+        };
+        constexpr auto images = vk::DescriptorBindingFlagBits::ePartiallyBound |
+                                vk::DescriptorBindingFlagBits::eUpdateAfterBind;
+        const vk::DescriptorBindingFlags flags[] = { images, images, {} };
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ 3, flags };
+        vk::DescriptorSetLayoutCreateInfo layoutInfo{
+            vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool, 3, bindings, &bindingFlags };
+        m_bindlessSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+
+        const vk::DescriptorPoolSize sizes[] = {
+            { vk::DescriptorType::eSampledImage, 2 * m_bindlessCapacity },
+            { vk::DescriptorType::eSampler, 4 }
+        };
+        vk::DescriptorPoolCreateInfo poolInfo{
+            vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind | vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+            1, 2, sizes };
+        m_bindlessDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+        vk::DescriptorSetAllocateInfo alloc{ *m_bindlessDescriptorPool, 1, &*m_bindlessSetLayout };
+        m_bindlessDescriptorSet = std::move(vk::raii::DescriptorSets(device, alloc).front());
+    }
+
+    void VulkanDevice::RegisterBindlessTexture(uint32_t slotIndex, Texture* texture)
+    {
+        if (!slotIndex || slotIndex >= m_bindlessCapacity || !texture || !*m_bindlessDescriptorSet)
+            return;
+
+        auto* tex = static_cast<VulkanTexture*>(texture);
+        const uint32_t binding = tex->GetViewType() == ImageViewType::View2DArray ? 1u : 0u;
+        vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal };
+        vk::WriteDescriptorSet write{ *m_bindlessDescriptorSet, binding, slotIndex, 1,
+                                      vk::DescriptorType::eSampledImage, &image };
+        m_device.Get().updateDescriptorSets(write, nullptr);
     }
 
     void VulkanDevice::init() {
@@ -215,21 +277,8 @@ namespace Zero
             ZERO_CORE_ERROR("Failed to allocate persistent staging buffer.");
         }
 
-        {
-            vk::SamplerCreateInfo samplerInfo{};
-            samplerInfo.magFilter = vk::Filter::eLinear;
-            samplerInfo.minFilter = vk::Filter::eLinear;
-            samplerInfo.mipmapMode = vk::SamplerMipmapMode::eLinear;
-            samplerInfo.addressModeU = vk::SamplerAddressMode::eClampToEdge;
-            samplerInfo.addressModeV = vk::SamplerAddressMode::eClampToEdge;
-            samplerInfo.addressModeW = vk::SamplerAddressMode::eClampToEdge;
-            samplerInfo.maxAnisotropy = 1.0f;
-            samplerInfo.minLod = 0.0f;
-            samplerInfo.maxLod = 0.0f;
-            m_linearClampSampler = vk::raii::Sampler(m_device.Get(), samplerInfo);
-        }
-
-        m_uiRenderer.Init(&m_device, &m_memoryAllocator, &m_commandcontext, *m_linearClampSampler);
+        initBindlessTextures();
+        m_uiRenderer.Init(&m_device, &m_memoryAllocator, &m_commandcontext, *m_bindlessSamplers[0]);
 
 #ifdef ZERO_ENABLE_PROFILING
         m_gpuProfiler.Init(m_physicaldevice.Get(), m_device.Get(), m_device.GetFamilyGraphicsIndex());
@@ -698,6 +747,8 @@ namespace Zero
                             if (currentPipeline && *currentPipeline->GetPipeline())
                             {
                                 commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *currentPipeline->GetPipeline());
+                                commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                    *currentPipeline->GetPipelineLayout(), 0, *m_bindlessDescriptorSet, nullptr);
                             }
                         }
 
@@ -1032,7 +1083,7 @@ namespace Zero
     {
         try
         {
-            return new VulkanGraphicsPipeline(&m_device, desc);
+            return new VulkanGraphicsPipeline(&m_device, desc, *m_bindlessSetLayout);
         }
         catch (const std::exception& e)
         {
@@ -1050,7 +1101,7 @@ namespace Zero
     {
         try
         {
-            return new VulkanComputePipeline(&m_device, desc);
+            return new VulkanComputePipeline(&m_device, desc, *m_bindlessSetLayout);
         }
         catch (const std::exception& e)
         {
@@ -1380,7 +1431,7 @@ namespace Zero
             oldLayout,
             vk::ImageLayout::eTransferSrcOptimal,
             oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
-                ? (vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader)
+                ? (vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader)
                 : vk::PipelineStageFlagBits2::eTopOfPipe,
             oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
                 ? vk::AccessFlagBits2::eShaderSampledRead
@@ -1409,7 +1460,7 @@ namespace Zero
             restoreLayout,
             vk::PipelineStageFlagBits2::eTransfer,
             vk::AccessFlagBits2::eTransferRead,
-            vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+            vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
             vk::AccessFlagBits2::eShaderSampledRead
         );
         vkTex->SetLayout(restoreLayout);
@@ -1685,7 +1736,7 @@ namespace Zero
                         layers,
                         vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::ImageLayout::eTransferDstOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderSampledRead,
                         vk::PipelineStageFlagBits2::eTransfer,
                         vk::AccessFlagBits2::eTransferWrite
@@ -1733,7 +1784,7 @@ namespace Zero
                     vk::ImageLayout::eShaderReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eTransfer,
                     vk::AccessFlagBits2::eTransferWrite,
-                    vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderSampledRead
                 );
                 tex->SetLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -1821,6 +1872,8 @@ namespace Zero
                 {
                     currentPipeline = static_cast<VulkanComputePipeline*>(p);
                     commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *currentPipeline->GetPipeline());
+                    commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+                        *currentPipeline->GetPipelineLayout(), 0, *m_bindlessDescriptorSet, nullptr);
 #ifdef ZERO_ENABLE_PROFILING
                     char zoneLabel[48]{};
                     FormatPassPipelineLabel(zoneLabel, passPrefix, currentPipeline->GetDebugName());

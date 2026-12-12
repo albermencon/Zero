@@ -12,16 +12,16 @@
 
 namespace Zero
 {
-    VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc)
+    VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
         : m_device(device)
     {
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
         SetDebugName(desc.debugName, "GraphicsPipeline");
 #endif
-        createFromDesc(desc);
+        createFromDesc(desc, globalLayout);
     }
 
-    void VulkanGraphicsPipeline::createFromDesc(const GraphicsPipelineDesc& desc)
+    void VulkanGraphicsPipeline::createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
     {
         ShaderProgram shaderProgram;
         std::vector<ShaderModule> ownedModules;
@@ -77,8 +77,15 @@ namespace Zero
         descLayoutInfo.bindingCount = static_cast<uint32_t>(bindings.size());
         descLayoutInfo.pBindings = bindings.data();
 
-        m_descriptorSetLayout = vk::raii::DescriptorSetLayout(m_device->Get(), descLayoutInfo);
-        vk::DescriptorSetLayout rawLayout = *m_descriptorSetLayout;
+        vk::DescriptorSetLayout layouts[2]{};
+        uint32_t layoutCount = 0;
+        if (globalLayout)
+            layouts[layoutCount++] = globalLayout;
+        if (!bindings.empty())
+        {
+            m_descriptorSetLayout = vk::raii::DescriptorSetLayout(m_device->Get(), descLayoutInfo);
+            layouts[layoutCount++] = *m_descriptorSetLayout;
+        }
 
         std::vector<vk::PushConstantRange> pushConstants;
         pushConstants.reserve(desc.pushConstants.size());
@@ -96,11 +103,8 @@ namespace Zero
         }
 
         vk::PipelineLayoutCreateInfo pipelineLayoutInfo{};
-        if (!bindings.empty())
-        {
-            pipelineLayoutInfo.setLayoutCount = 1;
-            pipelineLayoutInfo.pSetLayouts = &rawLayout;
-        }
+        pipelineLayoutInfo.setLayoutCount = layoutCount;
+        pipelineLayoutInfo.pSetLayouts = layouts;
         if (!pushConstants.empty())
         {
             pipelineLayoutInfo.pushConstantRangeCount = static_cast<uint32_t>(pushConstants.size());

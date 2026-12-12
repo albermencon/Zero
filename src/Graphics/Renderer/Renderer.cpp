@@ -39,6 +39,7 @@ namespace Zero
 
 		m_backend = GraphicsBackend::Create(api, *window);
 		ZERO_CORE_ASSERT(m_backend, "Failed to create RenderBackend");
+		RenderInterfaceImpl::Get().bindlessCapacity = m_backend->GetBindlessCapacity();
 
 		// 
 		m_running.store(true, std::memory_order_release);
@@ -71,6 +72,7 @@ namespace Zero
 			impl.textureRegistry.ForEach([this, &impl](TextureHandle h, Texture* t) {
 				if (t)
 				{
+					m_backend->UnregisterBindlessTexture(h.GetIndex(), t);
 					m_backend->DestroyTexture(t);
 					impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
 				}
@@ -521,6 +523,7 @@ namespace Zero
 					break;
 				}
 
+				m_backend->RegisterBindlessTexture(op.handle.GetIndex(), tex);
 				impl.liveNativeTextures.fetch_add(1, std::memory_order_relaxed);
 				break;
 			}
@@ -635,6 +638,7 @@ namespace Zero
 
 			if (it->resource)
 			{
+				m_backend->UnregisterBindlessTexture(it->handle.GetIndex(), it->resource);
 				m_backend->DestroyTexture(it->resource);
 				impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
 			}

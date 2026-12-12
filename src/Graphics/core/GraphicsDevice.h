@@ -27,6 +27,9 @@ namespace Zero
         virtual ComputePipeline* CreateComputePipeline(const ComputePipelineDesc& desc) = 0;
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) = 0;
 
+        virtual uint32_t GetBindlessCapacity() const { return 0; }
+        virtual void RegisterBindlessTexture(uint32_t, Texture*) {}
+        virtual void UnregisterBindlessTexture(uint32_t, Texture*) {}
         virtual Texture* CreateTexture(const ImageDesc& desc) = 0;
         virtual void DestroyTexture(Texture* texture) = 0;
         virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) = 0;
