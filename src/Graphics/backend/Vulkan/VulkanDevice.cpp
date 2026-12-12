@@ -595,12 +595,13 @@ namespace Zero
             {
                 ZERO_VK_GPU_ZONE(renderPassZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "MainRenderPass");
 
-                // Transition depth buffer to DEPTH_ATTACHMENT_OPTIMAL
+                // All frames reuse this depth image. Discarding contents still requires
+                // ordering the transition after the previous frame's depth writes.
                 transition_depth_layout(
                     vk::ImageLayout::eUndefined,
                     vk::ImageLayout::eDepthAttachmentOptimal,
-                    {},
                     vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                    vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
                     vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
                     vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
                     commandBuffer
