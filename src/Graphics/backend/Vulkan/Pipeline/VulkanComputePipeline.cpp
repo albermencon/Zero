@@ -20,9 +20,11 @@ namespace Zero
 
     void VulkanComputePipeline::createComputePipeline(const ComputePipelineDesc& desc)
     {
-        if (!desc.computeShader.path)
+        const auto& shader = desc.computeShader;
+        const bool embedded = shader.spvData && shader.spvSize > 0;
+        if (!embedded && !shader.path)
         {
-            throw std::runtime_error("Compute pipeline requires a valid compute shader path.");
+            throw std::runtime_error("Compute pipeline requires SPIR-V data or a valid compute shader path.");
         }
 
         std::vector<vk::DescriptorSetLayoutBinding> bindings;
@@ -71,7 +73,9 @@ namespace Zero
 
         m_pipelineLayout = vk::raii::PipelineLayout(m_device->Get(), pipelineLayoutInfo);
 
-        auto computeSource = SpirVSource::fromFile(desc.computeShader.path);
+        auto computeSource = embedded
+            ? SpirVSource::fromEmbedded({ static_cast<const char*>(shader.spvData), shader.spvSize })
+            : SpirVSource::fromFile(shader.path);
         auto computeModule = ShaderModule(m_device->Get(), std::move(computeSource));
         const char* ep = desc.computeShader.entryPoint ? desc.computeShader.entryPoint : "main";
 
