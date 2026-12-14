@@ -97,6 +97,7 @@ set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(libuv)
 
 #slang
+if(ZERO_ENABLE_RUNTIME_SHADER_COMPILER)
 include(ExternalProject)
 
 set(SLANG_SOURCE_DIR  "${CMAKE_CURRENT_SOURCE_DIR}/slang")
@@ -222,6 +223,7 @@ endif()
 target_include_directories(slang::compiler
     INTERFACE "${SLANG_SOURCE_DIR}/include"
 )
+endif()
 
 # end of slang
 

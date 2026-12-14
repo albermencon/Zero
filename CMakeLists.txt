@@ -13,6 +13,7 @@ option(ZERO_ENABLE_PROFILING "Enable Tracy profiling" ON) # profiling with tracy
 option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_PROFILING)" OFF)
 option(ZERO_DOUBLE_PRECISION "Use 64-bit double precision for world-space positions" ON)
 option(ZERO_ENABLE_IMGUI_TOOLS "Enable Dear ImGui developer tools" ON)
+option(ZERO_ENABLE_RUNTIME_SHADER_COMPILER "Build Slang for runtime ShaderCompiler" OFF)
 
 # Forward precision mode to Jolt before third_party/joltphysics is added
 set(DOUBLE_PRECISION ${ZERO_DOUBLE_PRECISION} CACHE BOOL "" FORCE)
@@ -26,6 +27,10 @@ list(FILTER ZERO_SOURCES EXCLUDE REGEX ".*/Thread/Platform/.*\\.cpp$")
 
 if(NOT ZERO_ENABLE_IMGUI_TOOLS)
     list(FILTER ZERO_SOURCES EXCLUDE REGEX ".*/(ImGuiLayer|ImGuiFrame)\\.cpp$")
+endif()
+
+if(NOT ZERO_ENABLE_RUNTIME_SHADER_COMPILER)
+    list(FILTER ZERO_SOURCES EXCLUDE REGEX ".*/ShaderCompiler/ShaderCompiler\\.cpp$")
 endif()
 
 # Add only the correct one back
@@ -91,7 +96,15 @@ target_include_directories(Zero
         ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
-set(ZERO_SLANGC_EXE "${CMAKE_BINARY_DIR}/slang-build/Release/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}")
+if(ZERO_ENABLE_RUNTIME_SHADER_COMPILER)
+    set(ZERO_SLANGC_EXE "${CMAKE_BINARY_DIR}/slang-build/Release/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}" CACHE INTERNAL "Path to slangc executable" FORCE)
+    set(ZERO_SLANGC_DEPENDS "slang_build" CACHE INTERNAL "CMake target dependencies for slangc" FORCE)
+else()
+    find_program(_ZERO_FOUND_SLANGC NAMES slangc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+    set(ZERO_SLANGC_EXE "${_ZERO_FOUND_SLANGC}" CACHE INTERNAL "Path to slangc executable" FORCE)
+    set(ZERO_SLANGC_DEPENDS "" CACHE INTERNAL "CMake target dependencies for slangc" FORCE)
+endif()
+
 set(ZERO_UI_SLANG "${CMAKE_CURRENT_SOURCE_DIR}/Shaders/ui.slang")
 set(ZERO_UI_VERT_SPV "${CMAKE_CURRENT_BINARY_DIR}/Shaders/ui.vert.spv")
 set(ZERO_UI_FRAG_SPV "${CMAKE_CURRENT_BINARY_DIR}/Shaders/ui.frag.spv")
@@ -102,7 +115,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/Shaders"
     COMMAND "${ZERO_SLANGC_EXE}" "${ZERO_UI_SLANG}" -target spirv -profile spirv_1_5 -entry vertMain -stage vertex -o "${ZERO_UI_VERT_SPV}"
     COMMAND "${ZERO_SLANGC_EXE}" "${ZERO_UI_SLANG}" -target spirv -profile spirv_1_5 -entry fragMain -stage fragment -o "${ZERO_UI_FRAG_SPV}"
-    DEPENDS "${ZERO_UI_SLANG}" slang_build
+    DEPENDS "${ZERO_UI_SLANG}" ${ZERO_SLANGC_DEPENDS}
     COMMENT "Compiling Zero UI Slang shader to SPIR-V"
     VERBATIM
 )
@@ -154,10 +167,12 @@ target_link_libraries(Zero PRIVATE hwy)
 target_link_libraries(Zero PRIVATE Jolt)
 target_link_libraries(Zero PRIVATE moodycamel)
 target_link_libraries(Zero PRIVATE uv_a)
-target_link_libraries(Zero PRIVATE
-    slang::compiler
-    slang::rt
-)
+if(ZERO_ENABLE_RUNTIME_SHADER_COMPILER)
+    target_link_libraries(Zero PRIVATE
+        slang::compiler
+        slang::rt
+    )
+endif()
 
 if(UNIX)
     set_target_properties(Zero PROPERTIES
