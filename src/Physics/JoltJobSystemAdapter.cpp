@@ -33,6 +33,7 @@ namespace Zero
 
         JobSystemWithBarrier::Init(maxBarriers);
         m_jobs.Init(maxJobs, maxJobs);
+        m_maxJobs     = maxJobs;
         m_initialized = true;
     }
 
@@ -50,13 +51,17 @@ namespace Zero
                                                    JPH::uint32 inNumDependencies)
     {
         JPH::uint32 index = JPH::FixedSizeFreeList<Job>::cInvalidObjectIndex;
-        for (;;)
+        for (uint32_t attempts = 0;;)
         {
             index = m_jobs.ConstructObject(inName, inColor, this, inJobFunction, inNumDependencies);
             if (index != JPH::FixedSizeFreeList<Job>::cInvalidObjectIndex)
                 break;
 
-            JPH_ASSERT(false, "JoltJobSystemAdapter: no job slots available!");
+            if (m_inFlightQueuedJobs.load(std::memory_order_acquire) == 0 || ++attempts >= 100'000u)
+            {
+                JPH_ASSERT(false, "JoltJobSystemAdapter: no job slots available!");
+                attempts = 0u;
+            }
             std::this_thread::yield();
         }
 
@@ -67,6 +72,20 @@ namespace Zero
             QueueJob(job);
 
         return handle;
+    }
+
+    void JoltJobSystemAdapter::WaitForJobs(Barrier* inBarrier)
+    {
+        JobSystemWithBarrier::WaitForJobs(inBarrier);
+
+        // Keep queued BlockingThreadPool wrappers bounded across rapid consecutive steps
+        // so completed Job slots are released before m_jobs can fill.
+        const uint32_t maxInFlight = m_maxJobs / 4u;
+        while (m_pool.IsRunning() &&
+               m_inFlightQueuedJobs.load(std::memory_order_acquire) > maxInFlight)
+        {
+            std::this_thread::yield();
+        }
     }
 
     void JoltJobSystemAdapter::RunJoltJob(void* rawJob) noexcept
