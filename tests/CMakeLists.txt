@@ -18,7 +18,7 @@ foreach(array_mode IN ITEMS 0 1)
         COMMAND "${ZERO_SLANGC_EXE}" "${shader}" -target spirv -profile sm_6_6
                 -entry main -stage compute -DSAMPLE_ARRAY=${array_mode}
                 -source-embed-style u32 -source-embed-name kBindless${array_mode} -o "${output}"
-        DEPENDS "${shader}" slang_build
+        DEPENDS "${shader}" ${ZERO_SLANGC_DEPENDS}
         VERBATIM
     )
     target_sources(ZeroTests PRIVATE "${output}.h")
