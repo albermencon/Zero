@@ -30,6 +30,7 @@ namespace Zero
                             JPH::ColorArg inColor,
                             const JobFunction& inJobFunction,
                             JPH::uint32 inNumDependencies = 0) override;
+        void      WaitForJobs(Barrier* inBarrier) override;
 
     protected:
         void QueueJob(Job* inJob) override;
@@ -42,6 +43,7 @@ namespace Zero
         BlockingThreadPool&             m_pool;
         JPH::FixedSizeFreeList<Job>     m_jobs;
         std::atomic<uint32_t>           m_inFlightQueuedJobs{ 0 };
+        uint32_t                        m_maxJobs     = 0;
         bool                            m_initialized = false;
     };
 }
