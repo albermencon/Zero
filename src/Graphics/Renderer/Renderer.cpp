@@ -77,8 +77,13 @@ namespace Zero
 					impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
 				}
 			});
-			impl.pipelineRegistry.ForEach([this](PipelineHandle h, Pipeline* p) {
-				// if (p) m_backend->DestroyPipeline(p);
+			impl.pipelineRegistry.ForEach([this](PipelineHandle, Pipeline* pipeline) {
+				if (!pipeline)
+					return;
+				if (pipeline->IsCompute())
+					m_backend->DestroyComputePipeline(static_cast<ComputePipeline*>(pipeline));
+				else
+					m_backend->DestroyGraphicsPipeline(static_cast<GraphicsPipeline*>(pipeline));
 			});
 
 			m_retiredTextures.clear();
