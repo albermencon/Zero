@@ -10,7 +10,7 @@ endif()
 
 option(BUILD_SHARED "Build as shared library" OFF)
 option(ZERO_ENABLE_PROFILING "Enable Tracy profiling" ON) # profiling with tracy
-option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_PROFILING)" OFF)
+option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_PROFILING)" ON)
 option(ZERO_DOUBLE_PRECISION "Use 64-bit double precision for world-space positions" ON)
 option(ZERO_ENABLE_IMGUI_TOOLS "Enable Dear ImGui developer tools" ON)
 option(ZERO_ENABLE_RUNTIME_SHADER_COMPILER "Build Slang for runtime ShaderCompiler" OFF)
