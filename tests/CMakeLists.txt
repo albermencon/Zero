@@ -23,6 +23,38 @@ foreach(array_mode IN ITEMS 0 1)
     )
     target_sources(ZeroTests PRIVATE "${output}.h")
 endforeach()
+
+# Compile RenderGraph GPU test shaders (Option B storage images + depth sampling + composites)
+set(_rg_shader_src "${CMAKE_CURRENT_SOURCE_DIR}/RenderGraphShaders.slang")
+set(_rg_shader_specs
+    "RgSceneVert|sceneVert|vertex|RG_SCENE_VERT"
+    "RgSceneFrag|sceneFrag|fragment|RG_SCENE_FRAG"
+    "RgDepthVisComp|depthVisComp|compute|RG_DEPTH_VIS_COMP"
+    "RgChainComp|chainComp|compute|RG_CHAIN_COMP"
+    "RgCompositeVert|compositeVert|vertex|RG_COMPOSITE_VERT"
+    "RgCompositeFrag|compositeFrag|fragment|RG_COMPOSITE_FRAG"
+    "RgFragDepthVert|fragDepthVert|vertex|RG_FRAG_DEPTH_VERT"
+    "RgFragDepthFrag|fragDepthFrag|fragment|RG_FRAG_DEPTH_FRAG"
+    "RgOutlineComp|outlineComp|compute|RG_OUTLINE_COMP"
+    "RgHistoryComp|historyComp|compute|RG_HISTORY_COMP"
+)
+foreach(_spec IN LISTS _rg_shader_specs)
+    string(REPLACE "|" ";" _parts "${_spec}")
+    list(GET _parts 0 _name)
+    list(GET _parts 1 _entry)
+    list(GET _parts 2 _stage)
+    list(GET _parts 3 _define)
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/${_name}.spv")
+    add_custom_command(
+        OUTPUT "${_out}.h"
+        COMMAND "${ZERO_SLANGC_EXE}" "${_rg_shader_src}" -target spirv -profile sm_6_6
+                -entry "${_entry}" -stage "${_stage}" "-D${_define}=1"
+                -source-embed-style u32 -source-embed-name "k${_name}" -o "${_out}"
+        DEPENDS "${_rg_shader_src}" ${ZERO_SLANGC_DEPENDS}
+        VERBATIM
+    )
+    target_sources(ZeroTests PRIVATE "${_out}.h")
+endforeach()
 target_include_directories(ZeroTests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Link against the engine (Zero) and doctest
