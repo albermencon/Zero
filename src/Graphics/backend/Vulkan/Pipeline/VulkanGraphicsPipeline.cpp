@@ -18,6 +18,12 @@ namespace Zero
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
         SetDebugName(desc.debugName, "GraphicsPipeline");
 #endif
+        if (desc.blendState.attachmentCount != desc.renderTargetLayout.colorCount)
+            throw std::invalid_argument("Blend attachment count differs from target layout");
+        if (desc.renderTargetLayout.colorCount == 1) m_color = Vulkan::toVkFormat(desc.renderTargetLayout.colorFormats[0]);
+        m_depth = Vulkan::toVkFormat(desc.renderTargetLayout.depthStencilFormat);
+        m_writesDepth = desc.depthStencilState.depthWriteEnable && desc.depthStencilState.depthTestEnable;
+        m_singleSample = desc.multisampleState.sampleCount == SampleCount::Count1;
         createFromDesc(desc, globalLayout);
     }
 

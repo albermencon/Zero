@@ -79,7 +79,8 @@ namespace Zero
         m_PresentMode = chooseSwapChainPresentMode(m_PhysicalDevice->Get().getSurfacePresentModesKHR(*m_Surface->Get()), policy);
 
         vk::ImageUsageFlags imageUsage = vk::ImageUsageFlagBits::eColorAttachment;
-        if (surfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc)
+        m_canCapture = bool(surfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc);
+        if (m_canCapture)
             imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
 
         vk::SwapchainCreateInfoKHR swapChainCreateInfo{};

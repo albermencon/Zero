@@ -25,7 +25,12 @@ namespace Zero
 		[[nodiscard]] uint32_t GetPushConstantSize() const noexcept { return m_pushConstantSize; }
 		[[nodiscard]] vk::ShaderStageFlags GetPushConstantStages() const noexcept { return m_pushConstantStages; }
 
-	private:
+        bool compatible(vk::Format color, vk::Format depth, bool readOnly) const {
+            return color == m_color && depth == m_depth && !(readOnly && m_writesDepth) && m_singleSample;
+        }
+    private:
+        vk::Format m_color{}, m_depth{};
+        bool m_writesDepth = false, m_singleSample = false;
 		void createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout);
 
 	private:

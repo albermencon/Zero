@@ -22,7 +22,8 @@ namespace Zero
 
 		void recreateSwapChain(PresentModePolicy policy);
 
-		// Getter
+		bool canCapture() const { return m_canCapture; }
+        // Getter
 		const vk::raii::SwapchainKHR& Get() const { return m_Swapchain; };
 		const std::vector<vk::Image>& GetImages() const { return m_Images; };
 		const std::vector<vk::raii::ImageView>& GetImageViews() const { return m_ImageViews; };
@@ -49,6 +50,7 @@ namespace Zero
 		vk::Format m_ImageFormat;
 		vk::ColorSpaceKHR m_ColorSpace;
 		vk::Extent2D m_Extent;
+        bool m_canCapture = false;
 	private:
 		// dependencies
 		VulkanLogicalDevice* m_Device;
