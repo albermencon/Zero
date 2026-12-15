@@ -75,7 +75,14 @@ namespace Zero::RG
     struct Resource { std::string name; Desc desc; uint32_t versions = 1; };
     struct Lifetime { uint32_t first = Invalid, last = 0, usages = 0, width = 0, height = 0; };
     enum class Layout { Undefined, Color, Depth, DepthReadOnly, Sampled, General, TransferSrc, TransferDst, Present };
-    struct State { uint32_t accesses = 0, stages = 0; Layout layout = Layout::Undefined; };
+    struct State {
+        uint32_t accesses = 0, stages = 0;
+        Layout layout = Layout::Undefined;
+        // Descriptor layout is a property of the physical image, even across attachment use.
+        bool sampleInGeneral = false;
+        // Read scopes made visible since the last write, grouped by shader stage.
+        uint64_t visibleReads = 0;
+    };
     constexpr uint32_t bit(Access a) { return 1u << static_cast<unsigned>(a); }
     constexpr uint32_t bit(Stage s) { return 1u << static_cast<unsigned>(s); }
     struct Barrier { uint32_t resource; State before, after; };

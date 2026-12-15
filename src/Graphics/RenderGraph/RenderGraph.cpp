@@ -16,9 +16,17 @@ namespace Zero::RG
         }
         bool output(Op op) { return op == Op::Present || op == Op::Export || op == Op::Capture; }
         bool attachment(Access a) { return a == Access::DepthRead || a == Access::DepthWrite || a == Access::Color; }
-        bool writes(Access a) {
-            return a == Access::StorageWrite || a == Access::StorageReadWrite || a == Access::Color ||
-                   a == Access::DepthWrite || a == Access::TransferDst;
+        constexpr uint32_t writeMask = bit(Access::StorageWrite) | bit(Access::StorageReadWrite) |
+            bit(Access::Color) | bit(Access::DepthWrite) | bit(Access::TransferDst);
+        constexpr uint32_t storageMask = bit(Access::StorageRead) | bit(Access::StorageWrite) | bit(Access::StorageReadWrite);
+
+        uint64_t readScopes(const State& state) {
+            static_assert(static_cast<unsigned>(Access::External) < 16);
+            uint64_t scopes = 0;
+            for (unsigned stage = 0; stage <= static_cast<unsigned>(Stage::Compute); ++stage)
+                if (state.stages & (1u << stage))
+                    scopes |= uint64_t(state.accesses) << (16 * stage);
+            return scopes;
         }
         bool shader(Access a) {
             return a == Access::Sample || a == Access::Uniform || a == Access::StorageRead ||
@@ -141,6 +149,7 @@ namespace Zero::RG
         auto fail = [&](std::string message) { plan.error = std::move(message); return std::move(plan); };
         struct Value { uint32_t writer = Invalid; std::vector<uint32_t> readers; };
         std::vector<std::vector<Value>> values;
+        values.reserve(resources_.size());
         plan.lifetimes.resize(resources_.size());
         for (const auto& r : resources_) {
             const auto& d = r.desc;
@@ -157,13 +166,21 @@ namespace Zero::RG
                 life.height = d.extent.height ? d.extent.height : ceilDiv(height,d.extent.divisor);
                 if (!life.width || !life.height) return fail(r.name + ": zero extent");
             }
-            values.emplace_back(r.versions);
+            // Read-only imports have no in-frame producer or overwrite to order.
+            values.emplace_back(r.versions == 1 ? 0 : r.versions);
         }
         const uint32_t count = static_cast<uint32_t>(nodes_.size());
-        uint32_t present = Invalid;
+        uint32_t present = Invalid, capture = Invalid;
+        std::vector<uint32_t> accesses(resources_.size());
         for (uint32_t i = 0; i < count; ++i) {
             const auto& n = nodes_[i];
             const auto& cmd = n.command;
+            if (cmd.op == Op::Capture) {
+                if (capture != Invalid || n.uses.size() != 1 || n.uses.front().access != Access::TransferSrc ||
+                    resources_[n.uses.front().value.resource].desc.source != Source::Swapchain)
+                    return fail(n.name + ": invalid capture source or duplicate capture");
+                capture = i;
+            }
             if (cmd.op == Op::Present) {
                 if (present != Invalid || n.uses.size() != 1 || n.uses[0].access != Access::Present)
                     return fail(n.name + ": invalid presentation");
@@ -176,10 +193,9 @@ namespace Zero::RG
                 for (auto v : cmd.groups) if (!v) return fail(n.name + ": empty dispatch");
                 for (auto v : cmd.localSize) if (!v) return fail(n.name + ": invalid workgroup size");
             }
-            std::unordered_map<uint32_t, uint32_t> accesses;
             for (const auto& u : n.uses) {
                 const auto& r = resources_[u.value.resource];
-                if (!allowed(r.desc,u.access) || writes(u.access) != u.write || shader(u.access) != (u.stage != Stage::Fixed) ||
+                if (!allowed(r.desc,u.access) || bool(writeMask & bit(u.access)) != u.write || shader(u.access) != (u.stage != Stage::Fixed) ||
                     (u.access == Access::External && cmd.op != Op::Export) ||
                     (attachment(u.access) && !graphics(cmd.op)) ||
                     (graphics(cmd.op) && u.stage == Stage::Compute) ||
@@ -190,13 +206,15 @@ namespace Zero::RG
                 if ((!u.write || u.load == Load::Preserve) && !u.value.number && !r.desc.initialized)
                     return fail(n.name + ": undefined contents of " + r.name);
                 auto& mask = accesses[u.value.resource];
-                if (mask && (u.write || (mask & (bit(Access::StorageWrite)|bit(Access::StorageReadWrite)|bit(Access::DepthWrite)|bit(Access::Color)|bit(Access::TransferDst)))))
+                if (mask && (u.write || (mask & writeMask)))
                     return fail(n.name + ": conflicting simultaneous uses of " + r.name);
                 mask |= bit(u.access);
                 auto& versions = values[u.value.resource];
+                if (versions.empty()) continue;
                 if (u.write) versions[u.value.number+1].writer = i;
                 if (!u.write || u.load == Load::Preserve) versions[u.value.number].readers.push_back(i);
             }
+            for (const auto& u : n.uses) accesses[u.value.resource] = 0;
             if (cmd.covering.resource != Invalid && !std::ranges::any_of(n.uses,[&](const Use& u){
                 auto out = u.value; ++out.number;
                 return u.write && u.access == Access::StorageWrite && out == cmd.covering;
@@ -222,6 +240,10 @@ namespace Zero::RG
                 if (!found) return fail(n.name + ": unbound constant patch");
             }
         }
+        if (capture != Invalid && (present == Invalid ||
+            nodes_[capture].uses.front().value != nodes_[present].uses.front().value))
+            return fail(nodes_[capture].name + ": capture must read the presented color version");
+
         std::vector<std::vector<uint32_t>> deps(count), next(count);
         std::vector<uint32_t> degree(count), stack;
         plan.live.resize(count);
@@ -229,7 +251,7 @@ namespace Zero::RG
             const auto& n=nodes_[i];
             if (n.sideEffect || output(n.command.op)) stack.push_back(i);
             for (auto prev:n.after) deps[i].push_back(prev.index);
-            for (auto& u:n.uses) if (!u.write || u.load==Load::Preserve) {
+            for (auto& u:n.uses) if (u.value.number && (!u.write || u.load==Load::Preserve)) {
                 auto p=values[u.value.resource][u.value.number].writer;
                 if (p!=Invalid) deps[i].push_back(p);
             }
@@ -287,33 +309,48 @@ namespace Zero::RG
             life.first=std::min(life.first,i); life.last=i; life.usages|=bit(u.access);
         }
 
-        struct History { State lastWrite{}, readers{}, visible{}; Layout layout=Layout::Undefined; uint32_t step=Invalid, lastWriteStep=Invalid; };
+        struct History {
+            State lastWrite{}, readers{};
+            uint64_t visible = 0;
+            Layout layout = Layout::Undefined;
+            bool sampleInGeneral = false;
+            uint32_t step = Invalid, lastWriteStep = Invalid;
+        };
         std::vector<History> history(resources_.size());
         if (!initial.empty() && initial.size()!=resources_.size()) return fail("invalid initial states");
-        for (size_t r=0;r<initial.size();++r) {
-            history[r].lastWrite=initial[r];
-            history[r].layout=initial[r].layout;
+        for (size_t r = 0; r < history.size(); ++r) {
+            auto& h = history[r];
+            const auto prior = initial.empty() ? State{} : initial[r];
+            if (prior.accesses & writeMask)
+                h.lastWrite = {prior.accesses & writeMask, prior.stages};
+            if (prior.accesses & ~writeMask)
+                h.readers = {prior.accesses & ~writeMask, prior.stages};
+            h.visible = prior.visibleReads;
+            h.layout = prior.layout;
+            h.sampleInGeneral = prior.sampleInGeneral || prior.layout == Layout::General ||
+                (plan.lifetimes[r].usages & storageMask);
         }
         auto combine=[](State& into,State s){into.accesses|=s.accesses; into.stages|=s.stages;};
+        std::vector<uint32_t> demandIndex(resources_.size(), Invalid);
         for(size_t oi=0; oi<order.size(); ++oi) {
             const auto id=order[oi];
             const auto& node=nodes_[id];
             Step step; step.rendering=graphics(node.command.op);
             struct Demand { State state{}; bool write=false, local=false; };
             std::vector<std::pair<uint32_t,Demand>> demands;
-            std::unordered_map<uint32_t,size_t> demandIndex;
-            std::unordered_map<uint32_t,bool> samples;
-            for (const auto& u:node.uses) if(u.access==Access::Sample) samples.emplace(u.value.resource,true);
+            demands.reserve(node.uses.size());
+            for (const auto& u : node.uses) accesses[u.value.resource] |= bit(u.access);
             for(const auto& u:node.uses) {
                 if (u.access == Access::External) continue;
                 auto r=u.value.resource;
-                auto [it,inserted]=demandIndex.emplace(r,demands.size());
-                if(inserted) demands.emplace_back(r,Demand{});
-                auto& demand=demands[it->second].second;
-                bool sampled=samples.contains(r);
+                if (demandIndex[r] == Invalid) {
+                    demandIndex[r] = static_cast<uint32_t>(demands.size());
+                    demands.emplace_back(r, Demand{});
+                }
+                auto& demand = demands[demandIndex[r]].second;
+                bool sampled = (accesses[r] & bit(Access::Sample)) != 0;
                 bool ro=sampled || history[r].layout==Layout::DepthReadOnly;
-                auto layout=layoutFor(resources_[r].desc,u.access,plan.lifetimes[r].usages &
-                    (bit(Access::StorageWrite)|bit(Access::StorageReadWrite)|bit(Access::StorageRead)),ro);
+                auto layout=layoutFor(resources_[r].desc,u.access,history[r].sampleInGeneral,ro);
                 if(demand.state.accesses && layout!=demand.state.layout) return fail(node.name + ": incompatible simultaneous layouts");
                 demand.state.layout=layout; demand.state.accesses|=bit(u.access); demand.state.stages|=bit(u.stage);
                 demand.write|=u.write; demand.local=attachment(u.access) && !sampled;
@@ -340,25 +377,25 @@ namespace Zero::RG
                     const auto& h=history[r];
                     if(!d.local && h.step==curIdx &&
                        (d.write || h.layout!=d.state.layout || (h.lastWriteStep==curIdx && h.lastWrite.accesses &&
-                       ((d.state.stages & ~h.visible.stages) || (d.state.accesses & ~h.visible.accesses))))) merge=false;
+                       (readScopes(d.state) & ~h.visible)))) merge=false;
                 }
             }
             if(!merge) plan.steps.push_back(std::move(step));
             auto& current=plan.steps.back();
             const auto index=static_cast<uint32_t>(plan.steps.size()-1);
             for(auto& [r,d]:demands) {
+                accesses[r] = 0;
+                demandIndex[r] = Invalid;
                 auto& h=history[r];
                 bool local=merge && d.local && h.step==index;
                 bool layoutChange=h.layout!=d.state.layout;
-                bool needsVisibility=h.lastWrite.accesses && ((d.state.stages & ~h.visible.stages) || (d.state.accesses & ~h.visible.accesses));
+                bool needsVisibility=h.lastWrite.accesses && (readScopes(d.state) & ~h.visible);
                 if(!local && (layoutChange || needsVisibility || (d.write && (h.readers.accesses || h.lastWrite.accesses)))) {
                     State src=h.lastWrite;
                     if(layoutChange || d.write) combine(src,h.readers);
                     src.layout=h.layout;
                     State dst=d.state;
                     if(!d.write) {
-                        const bool isStorage = (plan.lifetimes[r].usages &
-                            (bit(Access::StorageWrite)|bit(Access::StorageReadWrite)|bit(Access::StorageRead))) != 0;
                         for(size_t oj=oi+1; oj<order.size(); ++oj) {
                             const auto& fn=nodes_[order[oj]];
                             bool fWrite=false, fMismatch=false, fSamples=false;
@@ -369,7 +406,7 @@ namespace Zero::RG
                                 if(fu.value.resource!=r || fu.access==Access::External) continue;
                                 if(fu.write) { fWrite=true; break; }
                                 const bool fro = fSamples || dst.layout==Layout::DepthReadOnly;
-                                const auto fl = layoutFor(resources_[r].desc, fu.access, isStorage, fro);
+                                const auto fl = layoutFor(resources_[r].desc, fu.access, h.sampleInGeneral, fro);
                                 if(fl!=dst.layout) { fMismatch=true; break; }
                                 fRead.accesses |= bit(fu.access);
                                 fRead.stages |= bit(fu.stage);
@@ -379,7 +416,7 @@ namespace Zero::RG
                         }
                     }
                     current.barriers.push_back({r,src,dst});
-                    combine(h.visible,dst);
+                    h.visible |= readScopes(dst);
                 }
                 if(d.write) {h.lastWrite=d.state; h.readers={}; h.visible={}; h.lastWriteStep=index;}
                 else combine(h.readers,d.state);
@@ -387,8 +424,11 @@ namespace Zero::RG
             }
             current.passes.push_back(id);
         }
+        plan.finalStates.reserve(history.size());
         for (auto& h:history) {
             State state=h.lastWrite; combine(state,h.readers); state.layout=h.layout;
+            state.visibleReads = h.visible;
+            state.sampleInGeneral = h.sampleInGeneral;
             plan.finalStates.push_back(state);
         }
         // Scan backwards: only a read of incoming contents requires the preceding store.

@@ -5,6 +5,98 @@
 
 using namespace Zero::RG;
 
+TEST_CASE("RenderGraph - imported storage history keeps its descriptor layout when only sampled") {
+    Graph g;
+    auto history = g.importTexture({1});
+    auto sample = g.add("Read history", {.op = Op::Dispatch, .pipeline = {1}}, true);
+    g.read(sample, history, Access::Sample, Stage::Compute);
+    State previous{bit(Access::StorageWrite), bit(Stage::Compute), Layout::General};
+    auto plan = g.compile(64, 64, {&previous, 1});
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+    REQUIRE(plan.steps.front().barriers.size() == 1);
+    const auto& barrier = plan.steps.front().barriers.front();
+    CHECK(barrier.before.layout == Layout::General);
+    CHECK(barrier.after.layout == Layout::General);
+    CHECK(barrier.after.accesses == bit(Access::Sample));
+    CHECK(plan.finalStates.front().layout == Layout::General);
+
+    previous = {bit(Access::TransferDst), bit(Stage::Fixed), Layout::Sampled};
+    auto ordinary = g.compile(64, 64, {&previous, 1});
+    REQUIRE(bool(ordinary));
+    CHECK(ordinary.finalStates.front().layout == Layout::Sampled);
+
+    previous = {.accesses = bit(Access::Color), .stages = bit(Stage::Fixed), .layout = Layout::Color, .sampleInGeneral = true};
+    auto attachment = g.compile(64, 64, {&previous, 1});
+    REQUIRE(bool(attachment));
+    CHECK(attachment.finalStates.front().layout == Layout::General);
+}
+
+TEST_CASE("RenderGraph - repeated reads preserve visibility and all prior readers") {
+    Graph g;
+    auto input = g.importBuffer({1});
+    auto read = g.add("Read", {.op = Op::Dispatch, .pipeline = {1}}, true);
+    g.read(read, input, Access::StorageRead, Stage::Compute);
+    State prior{};
+    SUBCASE("immutable import") {}
+    SUBCASE("uploaded once") { prior = {bit(Access::TransferDst), bit(Stage::Fixed)}; }
+    auto first = g.compile(1, 1, {&prior, 1});
+    REQUIRE(bool(first));
+    CHECK(first.steps.front().barriers.size() == (prior.accesses ? 1u : 0u));
+    auto second = g.compile(1, 1, first.finalStates);
+    REQUIRE(bool(second));
+    CHECK(second.steps.front().barriers.empty());
+
+    Graph graphics;
+    auto buffer = graphics.importBuffer({1});
+    auto surface = graphics.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+    auto draw = graphics.add("Vertex read", {.op = Op::DrawList});
+    graphics.read(draw, buffer, Access::StorageRead, Stage::Vertex);
+    graphics.present(graphics.write(draw, surface, Access::Color, Load::Clear));
+    State incoming[] = {second.finalStates.front(), {}};
+    auto third = graphics.compile(1, 1, incoming);
+    REQUIRE(bool(third));
+    CHECK(third.steps.front().barriers.size() == (prior.accesses ? 2u : 1u));
+
+    Graph overwrite;
+    auto fill = overwrite.add("Overwrite", {.op = Op::FillBuffer}, true);
+    overwrite.write(fill, overwrite.importBuffer({1}), Access::TransferDst, Load::Discard);
+    auto fourth = overwrite.compile(1, 1, {third.finalStates.data(), 1});
+    REQUIRE(bool(fourth));
+    REQUIRE(fourth.steps.front().barriers.size() == 1);
+    const auto stages = fourth.steps.front().barriers.front().before.stages;
+    CHECK((stages & bit(Stage::Compute)) != 0);
+    CHECK((stages & bit(Stage::Vertex)) != 0);
+}
+
+TEST_CASE("RenderGraph - reject malformed capture before recording") {
+    Graph g;
+    auto target = g.image("Surface", {.source = Source::Swapchain, .format = Format::Surface});
+    auto draw = g.add("Opaque", {.op = Op::DrawList});
+    target = g.write(draw, target, Access::Color, Load::Clear);
+    auto capture = g.add("Capture", {.op = Op::Capture});
+    SUBCASE("missing source") {}
+    SUBCASE("buffer source") { g.read(capture, g.importBuffer({1}), Access::TransferSrc); }
+    SUBCASE("wrong image") { g.read(capture, g.importTexture({1}), Access::TransferSrc); }
+    SUBCASE("extra use") {
+        g.read(capture, target, Access::TransferSrc);
+        g.read(capture, g.importBuffer({1}), Access::TransferSrc);
+    }
+    SUBCASE("duplicate capture") {
+        g.read(capture, target, Access::TransferSrc);
+        auto duplicate = g.add("Capture again", {.op = Op::Capture});
+        g.read(duplicate, target, Access::TransferSrc);
+    }
+    SUBCASE("stale color") {
+        g.read(capture, target, Access::TransferSrc);
+        auto blend = g.add("Blend", {.op = Op::DrawList});
+        target = g.write(blend, target, Access::Color, Load::Preserve);
+    }
+    g.present(target);
+    auto plan = g.compile(64, 64);
+    CHECK_FALSE(bool(plan));
+    CHECK(plan.error.find("Capture") != std::string::npos);
+}
+
 TEST_CASE("RenderGraph - sort keys preserve Sky pass and ordering") {
     using namespace Zero::RHI;
     const RenderPass passes[] = {

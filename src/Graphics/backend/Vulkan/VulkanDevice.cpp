@@ -547,7 +547,8 @@ namespace Zero
                 m_device.GetGraphicsQueue().submit(submitInfo,
                     *m_syncobjects.GetInFlightFences()[currentFrame]);
                 m_depthState = m_nextDepthState;
-                for (auto& [handle,state] : m_nextBufferStates) m_bufferStates[handle] = state;
+                for (const auto& [buffer, state] : m_nextBufferStates)
+                    m_bufferStates[buffer] = {state, m_submittedEpoch + 1, currentFrame};
                 m_nextBufferStates.clear();
                 for (auto& [handle,state] : m_nextTextureStates) m_textureStates[handle] = state;
                 m_nextTextureStates.clear();
@@ -714,6 +715,12 @@ namespace Zero
                 if (!currentPipeline || !*currentPipeline->GetPipeline())
                     continue;
 
+                const auto type = static_cast<RHI::DrawCmdType>(packet.cmdType);
+                const bool hasIndexBuffer = packet.geometryId < frame->geometryTable.size() &&
+                    frame->geometryTable[packet.geometryId].indexBuffer.IsValid();
+                if (type == RHI::DrawCmdType::Indexed && !hasIndexBuffer)
+                    continue;
+
                 if (packet.geometryId < frame->geometryTable.size())
                 {
                     const auto& geom = frame->geometryTable[packet.geometryId];
@@ -771,7 +778,7 @@ namespace Zero
                     );
                 }
 
-                switch (static_cast<RHI::DrawCmdType>(packet.cmdType))
+                switch (type)
                 {
                 case RHI::DrawCmdType::Arrays:
                     commandBuffer.draw(packet.arrays.vertexCount, 1, packet.arrays.firstVertex, 0);
@@ -782,7 +789,7 @@ namespace Zero
                     break;
 
                 case RHI::DrawCmdType::Instanced:
-                    if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
+                    if (hasIndexBuffer)
                     {
                         commandBuffer.drawIndexed(packet.instanced.indexCount, packet.instanced.instanceCount, packet.instanced.firstIndex, packet.instanced.vertexOffset, packet.instanced.firstInstance);
                     }
@@ -797,7 +804,7 @@ namespace Zero
                     vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdi.indirectBufferId);
                     if (indirectBuffer)
                     {
-                        if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
+                        if (hasIndexBuffer)
                         {
                             constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
                             commandBuffer.drawIndexedIndirect(indirectBuffer, packet.mdi.offset, packet.mdi.drawCount, stride);
@@ -817,7 +824,7 @@ namespace Zero
                     vk::Buffer countBuffer = getVkBufferByIndex(packet.mdiCount.countBufferId);
                     if (indirectBuffer && countBuffer)
                     {
-                        if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
+                        if (hasIndexBuffer)
                         {
                             constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
                             commandBuffer.drawIndexedIndirectCount(
@@ -1476,6 +1483,9 @@ namespace Zero
     {
         if (buffer)
         {
+            const auto handle = static_cast<VulkanBuffer*>(buffer)->GetHandle();
+            m_bufferStates.erase(handle);
+            m_nextBufferStates.erase(handle);
             delete buffer;
         }
     }
@@ -1487,6 +1497,16 @@ namespace Zero
         VulkanBuffer* vkDst = static_cast<VulkanBuffer*>(dst);
         if (vkDst->IsMappable())
         {
+            // A GPU barrier cannot delay this CPU write. Wait only for this
+            // allocation's last submission if its frame slot is still in flight.
+            const auto last = m_bufferStates.find(vkDst->GetHandle());
+            if (last != m_bufferStates.end() && last->second.epoch > m_completedEpoch)
+            {
+                const auto& fence = m_syncobjects.GetInFlightFences()[last->second.slot];
+                if (m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX) != vk::Result::eSuccess)
+                    throw std::runtime_error("Failed to wait for mapped buffer users");
+                m_completedEpoch = last->second.epoch;
+            }
             VmaAllocationInfo allocResult{};
             vmaGetAllocationInfo(m_memoryAllocator.GetAllocator(), vkDst->GetAllocation(), &allocResult);
 

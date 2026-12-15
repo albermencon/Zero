@@ -158,15 +158,9 @@ namespace Zero
         FrameData empty;
         auto* frame=input?input:&empty;
         auto extent=m_swapchain.GetExtent();
-        finishGraph(*frame,prepareCapture());
+        const bool captureReady = prepareCapture();
+        finishGraph(*frame, captureReady);
         auto& impl=RenderInterfaceImpl::Get();
-        if (m_bufferStates.size() > 64) {
-            for (auto it = m_bufferStates.begin(); it != m_bufferStates.end();) {
-                if (impl.bufferRegistry.GetState(BufferHandle{it->first}) != ResourceState::Ready)
-                    it = m_bufferStates.erase(it);
-                else ++it;
-            }
-        }
         if (m_textureStates.size() > 64) {
             for (auto it = m_textureStates.begin(); it != m_textureStates.end();) {
                 if (impl.textureRegistry.GetState(TextureHandle{it->first}) != ResourceState::Ready)
@@ -174,10 +168,36 @@ namespace Zero
                 else ++it;
             }
         }
-        std::unordered_set<VkBuffer> uploadedBuffers;
-        for (const auto& c : m_pendingStagingCopies) uploadedBuffers.insert(c.dstBuffer);
-        for (const auto& c : m_pendingBufferCopies) uploadedBuffers.insert(c.dstBuffer);
+        // The transfer prologue consumes submitted states before it produces
+        // the initial states used by graph compilation, even on a fallback frame.
+        for (const auto& copy : m_pendingStagingCopies)
+            m_nextBufferStates[copy.dstBuffer].accesses |= bit(Access::TransferDst);
+        for (const auto& copy : m_pendingBufferCopies) {
+            m_nextBufferStates[copy.srcBuffer].accesses |= bit(Access::TransferSrc);
+            m_nextBufferStates[copy.dstBuffer].accesses |= bit(Access::TransferDst);
+        }
+        std::vector<vk::BufferMemoryBarrier2> beforeTransfers;
+        for (auto& [buffer, transfer] : m_nextBufferStates) {
+            transfer.stages = bit(Stage::Fixed);
+            auto prior = m_bufferStates.find(buffer);
+            if (prior == m_bufferStates.end()) continue;
+            const auto& previous = prior->second.state;
+            const auto src = masks(previous, true);
+            const auto dst = masks(transfer, false);
+            const bool overwrite = (transfer.accesses & bit(Access::TransferDst)) != 0;
+            if (src.stages && (overwrite || src.access)) {
+                beforeTransfers.emplace_back(src.stages, src.access, dst.stages, dst.access,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, buffer, 0, VK_WHOLE_SIZE);
+            }
+            if (!overwrite) {
+                transfer.accesses |= previous.accesses;
+                transfer.stages |= previous.stages;
+                transfer.visibleReads = previous.visibleReads;
+            }
+        }
         std::unordered_set<VkBuffer> graphSyncedBuffers;
+        std::unordered_set<VulkanTexture*> uploadedImages;
+        for (const auto& upload : m_pendingImageUploads) uploadedImages.insert(upload.texture);
 
         std::vector<Physical> physical;
         std::vector<Command> commands;
@@ -194,20 +214,29 @@ namespace Zero
             for(uint32_t r=0;r<initial.size();++r) {
                 auto& d=g.resources()[r].desc;
                 if(d.source==Source::SceneDepth) { initial[r]=m_depthState; initial[r].layout=Layout::Undefined; }
+                // Pooled color targets use storage-capable views registered in GENERAL,
+                // including frames where they are only rendered to and sampled.
+                if (d.kind == Kind::Image && d.source == Source::Transient && d.format == Format::RGBA16F)
+                    initial[r].sampleInGeneral = true;
                 if(d.kind==Kind::Buffer && d.source==Source::External) {
                     auto* b = static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
-                    if (b && uploadedBuffers.contains(b->GetHandle())) {
-                        initial[r] = { bit(Access::TransferDst), bit(Stage::Fixed), Layout::Undefined };
-                    } else if (auto it=m_bufferStates.find(d.handle); it!=m_bufferStates.end()) {
-                        initial[r]=it->second;
-                    }
+                    if (!b) continue;
+                    if (auto it = m_nextBufferStates.find(b->GetHandle()); it != m_nextBufferStates.end())
+                        initial[r] = it->second;
+                    else if (auto it = m_bufferStates.find(b->GetHandle()); it != m_bufferStates.end())
+                        initial[r] = it->second.state;
                 }
                 if(d.kind==Kind::Image && d.source==Source::External) {
-                    if (auto it=m_textureStates.find(d.handle); it!=m_textureStates.end()) {
-                        initial[r]=it->second;
-                    } else if (auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}))) {
+                    auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}));
+                    if (!tex) continue;
+                    const bool storage = hasUsage(tex->GetUsage(), ImageUsage::Storage);
+                    if (uploadedImages.contains(tex))
+                        initial[r].layout = storage ? Layout::General : Layout::Sampled;
+                    else if (auto it = m_textureStates.find(d.handle); it != m_textureStates.end())
+                        initial[r] = it->second;
+                    else
                         initial[r].layout = fromVkLayout(tex->GetLayout());
-                    }
+                    initial[r].sampleInGeneral = storage;
                 }
             }
             plan=g.compile(extent.width,extent.height,initial);
@@ -225,7 +254,7 @@ namespace Zero
                     auto usage=bufferUsage(life.usages);
                     if(d.source==Source::External) {
                         p.buffer=static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
-                        if (p.buffer && uploadedBuffers.contains(p.buffer->GetHandle()))
+                        if (p.buffer && m_nextBufferStates.contains(p.buffer->GetHandle()))
                             graphSyncedBuffers.insert(p.buffer->GetHandle());
                     } else {
                         if(d.bytes>256ull*1024*1024-bytes) return "transient memory budget exceeded";
@@ -304,6 +333,8 @@ namespace Zero
             }
             for(const auto& step:plan.steps) for(auto id:step.passes) {
                 const auto& node=g.nodes()[id]; auto& c=commands[id];
+                if (c.op == Op::Capture && !captureReady)
+                    return node.name + ": capture requires an armed readback buffer";
                 auto compatible=[&](VulkanGraphicsPipeline* pipe){
                     return pipe->compatible(step.color.resource==Invalid ? vk::Format::eUndefined : physical[step.color.resource].format,
                         step.depth.resource==Invalid ? vk::Format::eUndefined : physical[step.depth.resource].format,step.depth.readOnly);
@@ -364,11 +395,13 @@ namespace Zero
         if(auto error=prepare();!error.empty()) {
             ZERO_CORE_ERROR("Render graph rejected: {}",error);
             impl.rgFallbackCount.fetch_add(1, std::memory_order_relaxed);
+            // A rejected frame must not redirect its capture to a later submission.
+            m_captureBuffer.armed = false;
             empty.Clear(); frame=&empty;
             finishGraph(empty,false);
             if(auto fallback=prepare();!fallback.empty()) throw std::runtime_error(fallback);
         }
-        uint32_t totalScopes = 0, totalBarriers = 0;
+        uint32_t totalScopes = 0, totalBarriers = static_cast<uint32_t>(beforeTransfers.size());
         for (const auto& s : plan.steps) {
             if (s.rendering) ++totalScopes;
             totalBarriers += static_cast<uint32_t>(s.barriers.size());
@@ -386,6 +419,8 @@ namespace Zero
         m_gpuProfiler.BeginCommandBuffer(currentFrame,cmd);
         m_gpuProfiler.BeginZone(currentFrame,cmd,"GPU::Frame");
 #endif
+        if (!beforeTransfers.empty())
+            cmd.pipelineBarrier2(vk::DependencyInfo{}.setBufferMemoryBarriers(beforeTransfers));
         recordPendingTransfers(cmd, graphSyncedBuffers);
         auto& graph=frame->graph;
         uint32_t scopeIndex = 0;
@@ -471,7 +506,7 @@ namespace Zero
             auto& d=graph.resources()[r].desc;
             if(d.source==Source::SceneDepth) m_nextDepthState=plan.finalStates[r];
             if(d.kind==Kind::Buffer && d.source==Source::External && plan.lifetimes[r].first!=Invalid)
-                m_nextBufferStates[d.handle]=plan.finalStates[r];
+                m_nextBufferStates[physical[r].buffer->GetHandle()]=plan.finalStates[r];
             if(d.kind==Kind::Image && d.source==Source::External && plan.lifetimes[r].first!=Invalid) {
                 m_nextTextureStates[d.handle]=plan.finalStates[r];
                 if(physical[r].texture)

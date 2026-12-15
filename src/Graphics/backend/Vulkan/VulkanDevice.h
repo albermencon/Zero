@@ -134,7 +134,15 @@ namespace Zero
         };
         std::vector<Target> m_graphTargets[MAX_FRAMES_IN_FLIGHT];
         bool m_recordedCapture = false;
-        std::unordered_map<uint32_t,RG::State> m_bufferStates, m_nextBufferStates;
+        struct SubmittedBuffer {
+            RG::State state;
+            uint64_t epoch;
+            uint32_t slot;
+        };
+        // Transfers are queued by physical buffer, including uploads to resources
+        // that are absent from this frame's graph.
+        std::unordered_map<VkBuffer, SubmittedBuffer> m_bufferStates;
+        std::unordered_map<VkBuffer, RG::State> m_nextBufferStates;
         std::unordered_map<uint32_t,RG::State> m_textureStates, m_nextTextureStates;
         std::vector<std::pair<class VulkanTexture*, vk::ImageLayout>> m_nextTextureLayouts;
         std::vector<GraphBuffer> m_graphBuffers[MAX_FRAMES_IN_FLIGHT];

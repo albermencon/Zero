@@ -5,6 +5,8 @@
 #include <Engine/Graphics/FrameData.h>
 #include <Engine/Scene/SceneManager.h>
 #include "Graphics/Renderer/Renderer.h"
+#include "Graphics/Renderer/RenderInterfaceImpl.h"
+#include "Graphics/core/Buffer.h"
 
 #include "RgSceneVert.spv.h"
 #include "RgSceneFrag.spv.h"
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace
@@ -371,6 +374,120 @@ namespace
             return g.write(blend, color, Access::Color, Load::Preserve);
         }
     };
+}
+
+TEST_CASE("Vulkan RenderGraph - indexed packets cannot inherit another draw's index buffer")
+{
+    RgTestFixture fx(64, 64, "RGIndexBinding");
+    auto& ri = RenderInterface::Get();
+    const uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    auto desc = BufferDesc::Index(sizeof(indices));
+    desc.initialData = indices;
+    desc.initialDataSize = sizeof(indices);
+    auto ib = ri.CreateBuffer(desc);
+    ri.ArmFrameCapture();
+    auto* frame = fx.BeginWithScene();
+    const auto opaque = frame->BeginSceneGraph().opaque;
+    frame->graph.read(opaque, frame->graph.importBuffer(ib), Access::Index);
+    frame->geometryTable.push_back({{}, ib});
+    auto& left = frame->drawPackets.back();
+    left.geometryId = static_cast<uint32_t>(frame->geometryTable.size() - 1);
+    left.cmdType = static_cast<uint8_t>(RHI::DrawCmdType::Indexed);
+    left.indexed = {6, 0, 0};
+    auto missing = left;
+    missing.sortKey = RHI::CreateSortKey(RHI::RenderPass::Opaque, 1, fx.scenePipe.GetIndex(), 0, 0.f);
+    missing.geometryId = 0xff;
+    missing.indexed.firstIndex = 6;
+    frame->drawPackets.push_back(missing);
+    Renderer::Get().SubmitFrame(frame);
+    Renderer::Get().WaitIdle();
+    std::vector<uint8_t> pixels;
+    uint32_t w = 0, h = 0;
+    REQUIRE(ri.ReadCapturedFrame(pixels, w, h));
+    const auto drawn = SampleCaptured(pixels, w, w / 4, h / 2);
+    const auto clear = SampleCaptured(pixels, w, w / 2, h / 2);
+    const auto right = SampleCaptured(pixels, w, 3 * w / 4, h / 2);
+    CHECK(drawn.b > drawn.g + 80);
+    CHECK(right.g == clear.g);
+    CHECK(right.b == clear.b);
+    ri.DestroyBuffer(ib);
+}
+
+TEST_CASE("Vulkan RenderGraph - malformed capture falls back and the next capture succeeds")
+{
+    RgTestFixture fx(64, 64, "RGCaptureRecovery");
+    auto& renderer = Renderer::Get();
+    auto& ri = RenderInterface::Get();
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0, height = 0;
+    ri.ArmFrameCapture();
+    auto* invalid = fx.BeginWithScene();
+    invalid->graph.add("Undeclared capture", {.op = Op::Capture});
+    renderer.SubmitFrame(invalid);
+    renderer.WaitIdle();
+    CHECK(ri.GetRenderGraphStats().fallbackCount == 1);
+    CHECK_FALSE(ri.ReadCapturedFrame(pixels, width, height));
+    fx.SubmitEmpty();
+    renderer.WaitIdle();
+    CHECK_FALSE(ri.ReadCapturedFrame(pixels, width, height));
+
+    ri.ArmFrameCapture();
+    renderer.SubmitFrame(fx.BeginWithScene());
+    renderer.WaitIdle();
+    REQUIRE(ri.ReadCapturedFrame(pixels, width, height));
+    CHECK(pixels.size() == size_t(width) * height * 4);
+    CHECK(ri.GetRenderGraphStats().fallbackCount == 1);
+}
+
+TEST_CASE("Vulkan RenderGraph - upload after an in-flight graph reader")
+{
+    RgTestFixture fx(64, 64, "RGBufferUpload");
+    auto& renderer = Renderer::Get();
+    auto& ri = RenderInterface::Get();
+    const uint32_t first = 0x11223344, second = 0x55667788;
+    BufferDesc source{.size = sizeof(first), .usage = BufferUsage::TransferSrc | BufferUsage::TransferDst,
+                      .initialData = &first, .initialDataSize = sizeof(first)};
+    SUBCASE("staging copy") {}
+    SUBCASE("mapped upload") { source.memory = MemoryDomain::CPUtoGPU; }
+    const auto src = ri.CreateBuffer(source);
+    auto copy = [&]() {
+        const auto dst = ri.CreateBuffer({.size = sizeof(first), .usage = BufferUsage::TransferDst,
+                                          .memory = MemoryDomain::GPUtoCPU});
+        auto* frame = fx.BeginWithScene();
+        auto& g = frame->graph;
+        auto pass = g.add("Read source", {.op = Op::Copy});
+        g.read(pass, g.importBuffer(src), Access::TransferSrc);
+        auto output = g.write(pass, g.importBuffer(dst, 0, false), Access::TransferDst, Load::Discard);
+        g.read(g.add("Readback", {.op = Op::Export}), output, Access::HostRead);
+        renderer.SubmitFrame(frame);
+        return dst;
+    };
+
+    // Wait only until the renderer has consumed the first batch of resource requests.
+    // The second update must land in the next submission without a GPU idle wait.
+    const auto baseline = ri.GetRenderGraphStats().lastBarrierCount;
+    const auto before = copy();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ri.GetRenderGraphStats().lastBarrierCount == baseline && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    const auto firstBarriers = ri.GetRenderGraphStats().lastBarrierCount;
+    REQUIRE(firstBarriers > baseline);
+    ri.UpdateBuffer(src, {&second, sizeof(second)});
+    const auto after = copy();
+    renderer.WaitIdle();
+    CHECK(ri.GetRenderGraphStats().fallbackCount == 0);
+    if (source.memory == MemoryDomain::GPU)
+        CHECK(ri.GetRenderGraphStats().lastBarrierCount == firstBarriers + 1);
+    for (auto [handle, expected] : {std::pair{before, first}, std::pair{after, second}}) {
+        auto* buffer = RenderInterfaceImpl::Get().bufferRegistry.GetBackendResource(handle);
+        REQUIRE(buffer);
+        auto* value = static_cast<const uint32_t*>(buffer->Map());
+        REQUIRE(value);
+        CHECK(*value == expected);
+        buffer->Unmap();
+        ri.DestroyBuffer(handle);
+    }
+    ri.DestroyBuffer(src);
 }
 
 TEST_CASE("Vulkan RenderGraph - baseline parity, Option B depth vis, HDR readback and filtered composite")
