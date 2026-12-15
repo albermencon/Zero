@@ -65,7 +65,12 @@ namespace Zero
         virtual ComputePipeline* CreateComputePipeline(const ComputePipelineDesc& desc) override;
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) override;
 
-        uint32_t GetBindlessCapacity() const override { return m_bindlessCapacity; }
+        uint32_t GetBindlessCapacity() const override {
+            const uint32_t reserved = 1u + m_physicaldevice.GetStorageCapacity();
+            return m_bindlessCapacity > reserved ? (m_bindlessCapacity - reserved) : 0u;
+        }
+        bool SupportsSceneDepthSampling() const noexcept override { return m_depthSampleable; }
+        bool SupportsStorageImages() const noexcept override { return m_physicaldevice.GetStorageCapacity() > 0; }
         void RegisterBindlessTexture(uint32_t slotIndex, Texture* texture) override;
         // Retired slots stay unreferenced until overwritten after fence completion.
         void UnregisterBindlessTexture(uint32_t, Texture*) override {}
@@ -112,6 +117,11 @@ namespace Zero
             vk::raii::CommandBuffer& commandBuffer
         );
     private:
+        void publishDepth();
+        bool m_depthSampleable = false;
+        uint32_t m_transientStoragePerSlot = 0;
+        std::vector<uint32_t> m_freePersistentStorageSlots;
+        std::unordered_map<const class VulkanTexture*, uint32_t> m_persistentStorageSlots;
         void createDepthResources();
         void destroyDepthResources();
 

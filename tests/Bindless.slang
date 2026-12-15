@@ -1,6 +1,7 @@
 [[vk::binding(0, 0)]] Texture2D<float4> textures[];
 [[vk::binding(1, 0)]] Texture2DArray<float4> arrays[];
 [[vk::binding(2, 0)]] SamplerState samplers[4];
+[[vk::binding(3, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> storageImages[];
 
 struct Params
 {

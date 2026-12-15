@@ -28,6 +28,8 @@ namespace Zero
         virtual void DestroyComputePipeline(ComputePipeline* pipeline) = 0;
 
         virtual uint32_t GetBindlessCapacity() const { return 0; }
+        virtual bool SupportsSceneDepthSampling() const noexcept { return false; }
+        virtual bool SupportsStorageImages() const noexcept { return false; }
         virtual void RegisterBindlessTexture(uint32_t, Texture*) {}
         virtual void UnregisterBindlessTexture(uint32_t, Texture*) {}
         virtual Texture* CreateTexture(const ImageDesc& desc) = 0;

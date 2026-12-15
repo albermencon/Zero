@@ -91,6 +91,8 @@ namespace Zero
 
         ResourceRegistry<Buffer*, BufferHandle, 65536> bufferRegistry;
         uint32_t bindlessCapacity = 0;
+        bool supportsSceneDepthSampling = false;
+        bool supportsStorageImages = false;
         ResourceRegistry<Texture*, TextureHandle, 16384> textureRegistry;
         ResourceRegistry<Pipeline*, PipelineHandle, 4096> pipelineRegistry;
 
@@ -127,6 +129,8 @@ namespace Zero
             pendingTextureCreates.store(0, std::memory_order_relaxed);
             retiredTexturesPendingFence.store(0, std::memory_order_relaxed);
             liveNativeTextures.store(0, std::memory_order_relaxed);
+            supportsSceneDepthSampling = false;
+            supportsStorageImages = false;
         }
     };
 }

@@ -195,34 +195,70 @@ namespace Zero
         const vk::DescriptorSetLayoutBinding bindings[] = {
             { 0, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
             { 1, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
-            { 2, vk::DescriptorType::eSampler, 4, stages, samplers.data() }
+            { 2, vk::DescriptorType::eSampler, 4, stages, samplers.data() },
+            { 3, vk::DescriptorType::eStorageImage, m_physicaldevice.GetStorageCapacity(), vk::ShaderStageFlagBits::eCompute }
         };
         constexpr auto images = vk::DescriptorBindingFlagBits::ePartiallyBound |
                                 vk::DescriptorBindingFlagBits::eUpdateAfterBind;
-        const vk::DescriptorBindingFlags flags[] = { images, images, {} };
-        vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ 3, flags };
+        const vk::DescriptorBindingFlags flags[] = { images, images, {}, images };
+        const uint32_t bindingCount = m_physicaldevice.GetStorageCapacity() ? 4 : 3;
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ bindingCount, flags };
         vk::DescriptorSetLayoutCreateInfo layoutInfo{
-            vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool, 3, bindings, &bindingFlags };
+            vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool, bindingCount, bindings, &bindingFlags };
         m_bindlessSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
 
         const vk::DescriptorPoolSize sizes[] = {
             { vk::DescriptorType::eSampledImage, 2 * m_bindlessCapacity },
-            { vk::DescriptorType::eSampler, 4 }
+            { vk::DescriptorType::eSampler, 4 },
+            { vk::DescriptorType::eStorageImage, m_physicaldevice.GetStorageCapacity() }
         };
         vk::DescriptorPoolCreateInfo poolInfo{
             vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind | vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-            1, 2, sizes };
+            1, bindingCount - 1, sizes };
         m_bindlessDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
         vk::DescriptorSetAllocateInfo alloc{ *m_bindlessDescriptorPool, 1, &*m_bindlessSetLayout };
         m_bindlessDescriptorSet = std::move(vk::raii::DescriptorSets(device, alloc).front());
+
+        const uint32_t totalStorage = m_physicaldevice.GetStorageCapacity();
+        m_transientStoragePerSlot = totalStorage >= 6u
+            ? ((totalStorage * 2u / 3u) / MAX_FRAMES_IN_FLIGHT)
+            : (totalStorage / MAX_FRAMES_IN_FLIGHT);
+        m_freePersistentStorageSlots.clear();
+        m_persistentStorageSlots.clear();
+        const uint32_t persistentStart = m_transientStoragePerSlot * MAX_FRAMES_IN_FLIGHT;
+        for (uint32_t s = totalStorage; s > persistentStart; --s)
+            m_freePersistentStorageSlots.push_back(s - 1u);
     }
 
     void VulkanDevice::RegisterBindlessTexture(uint32_t slotIndex, Texture* texture)
     {
-        if (!slotIndex || slotIndex >= m_bindlessCapacity || !texture || !*m_bindlessDescriptorSet)
+        if (!slotIndex || slotIndex >= GetBindlessCapacity() || !texture || !*m_bindlessDescriptorSet)
             return;
 
         auto* tex = static_cast<VulkanTexture*>(texture);
+        if (hasUsage(tex->GetUsage(), ImageUsage::Storage) && tex->GetViewType() == ImageViewType::View2D)
+        {
+            vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eGeneral };
+            vk::WriteDescriptorSet sampleWrite{ *m_bindlessDescriptorSet, 0, slotIndex, 1,
+                                                vk::DescriptorType::eSampledImage, &image };
+            if (!m_freePersistentStorageSlots.empty())
+            {
+                const uint32_t storageSlot = m_freePersistentStorageSlots.back();
+                m_freePersistentStorageSlots.pop_back();
+                m_persistentStorageSlots[tex] = storageSlot;
+                vk::WriteDescriptorSet writes[] = {
+                    sampleWrite,
+                    { *m_bindlessDescriptorSet, 3, storageSlot, 1, vk::DescriptorType::eStorageImage, &image }
+                };
+                m_device.Get().updateDescriptorSets(writes, nullptr);
+            }
+            else
+            {
+                m_device.Get().updateDescriptorSets(sampleWrite, nullptr);
+            }
+            return;
+        }
+
         const uint32_t binding = tex->GetViewType() == ImageViewType::View2DArray ? 1u : 0u;
         vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal };
         vk::WriteDescriptorSet write{ *m_bindlessDescriptorSet, binding, slotIndex, 1,
@@ -279,6 +315,7 @@ namespace Zero
         }
 
         initBindlessTextures();
+        publishDepth();
         m_uiRenderer.Init(&m_device, &m_memoryAllocator, &m_commandcontext, *m_bindlessSamplers[0]);
 
 #ifdef ZERO_ENABLE_PROFILING
@@ -1122,6 +1159,8 @@ namespace Zero
         {
             switch (fmt)
             {
+            case PixelFormat::RGBA16_Float:
+                return 8;
             case PixelFormat::R8_UNorm:
                 return 1;
             case PixelFormat::RGBA8_UNorm:
@@ -1187,6 +1226,16 @@ namespace Zero
         {
             ZERO_CORE_ERROR("Unsupported PixelFormat in VulkanDevice::CreateTexture");
             return nullptr;
+        }
+        if (hasUsage(desc.usage, ImageUsage::Storage))
+        {
+            const auto features = m_physicaldevice.Get().getFormatProperties(vkFormat).optimalTilingFeatures;
+            const auto required = vk::FormatFeatureFlagBits::eStorageImage | vk::FormatFeatureFlagBits::eSampledImage;
+            if ((features & required) != required)
+            {
+                ZERO_CORE_ERROR("Storage image format features unsupported in VulkanDevice::CreateTexture");
+                return nullptr;
+            }
         }
 
         VkImageCreateInfo imageInfo{};
@@ -1285,6 +1334,11 @@ namespace Zero
             return;
 
         VulkanTexture* vkTex = static_cast<VulkanTexture*>(texture);
+        if (auto it = m_persistentStorageSlots.find(vkTex); it != m_persistentStorageSlots.end())
+        {
+            m_freePersistentStorageSlots.push_back(it->second);
+            m_persistentStorageSlots.erase(it);
+        }
         m_pendingImageUploads.erase(
             std::remove_if(m_pendingImageUploads.begin(), m_pendingImageUploads.end(),
                 [vkTex](const PendingImageUpload& up) { return up.texture == vkTex; }),
@@ -1425,18 +1479,18 @@ namespace Zero
         cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
 
         const vk::ImageLayout oldLayout = vkTex->GetLayout();
+        const vk::PipelineStageFlags2 srcStage =
+            oldLayout == vk::ImageLayout::eUndefined
+                ? vk::PipelineStageFlagBits2::eNone
+                : (vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader);
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
             layers,
             oldLayout,
             vk::ImageLayout::eTransferSrcOptimal,
-            oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
-                ? (vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader)
-                : vk::PipelineStageFlagBits2::eTopOfPipe,
-            oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal
-                ? vk::AccessFlagBits2::eShaderSampledRead
-                : vk::AccessFlags2{},
+            srcStage,
+            vk::AccessFlags2{},
             vk::PipelineStageFlagBits2::eTransfer,
             vk::AccessFlagBits2::eTransferRead
         );
@@ -1451,8 +1505,13 @@ namespace Zero
         cmd.copyImageToBuffer(vkTex->GetHandle(), vk::ImageLayout::eTransferSrcOptimal, readbackBuffer, region);
 
         const vk::ImageLayout restoreLayout = (oldLayout == vk::ImageLayout::eUndefined)
-            ? vk::ImageLayout::eShaderReadOnlyOptimal
+            ? (hasUsage(vkTex->GetUsage(), ImageUsage::Storage)
+                ? vk::ImageLayout::eGeneral
+                : vk::ImageLayout::eShaderReadOnlyOptimal)
             : oldLayout;
+        const vk::AccessFlags2 restoreAccess = (restoreLayout == vk::ImageLayout::eGeneral)
+            ? (vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
+            : vk::AccessFlagBits2::eShaderSampledRead;
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
@@ -1462,7 +1521,7 @@ namespace Zero
             vk::PipelineStageFlagBits2::eTransfer,
             vk::AccessFlagBits2::eTransferRead,
             vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-            vk::AccessFlagBits2::eShaderSampledRead
+            restoreAccess
         );
         vkTex->SetLayout(restoreLayout);
         cmd.end();
@@ -1723,22 +1782,24 @@ namespace Zero
                         layers,
                         vk::ImageLayout::eUndefined,
                         vk::ImageLayout::eTransferDstOptimal,
-                        vk::PipelineStageFlagBits2::eTopOfPipe,
+                        vk::PipelineStageFlagBits2::eNone,
                         vk::AccessFlags2{},
                         vk::PipelineStageFlagBits2::eTransfer,
                         vk::AccessFlagBits2::eTransferWrite
                     );
                 }
-                else if (oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal)
+                else if (oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal || oldLayout == vk::ImageLayout::eGeneral)
                 {
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
                         layers,
-                        vk::ImageLayout::eShaderReadOnlyOptimal,
+                        oldLayout,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderSampledRead,
+                        oldLayout == vk::ImageLayout::eGeneral
+                            ? vk::AccessFlagBits2::eShaderStorageWrite
+                            : vk::AccessFlags2{},
                         vk::PipelineStageFlagBits2::eTransfer,
                         vk::AccessFlagBits2::eTransferWrite
                     );
@@ -1777,18 +1838,25 @@ namespace Zero
 
             for (VulkanTexture* tex : m_uploadedTexturesToTransition)
             {
+                const bool isStorage = hasUsage(tex->GetUsage(), ImageUsage::Storage);
+                const vk::ImageLayout finalLayout = isStorage
+                    ? vk::ImageLayout::eGeneral
+                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+                const vk::AccessFlags2 dstAccess = isStorage
+                    ? (vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
+                    : vk::AccessFlagBits2::eShaderSampledRead;
                 TransitionImageSubresource(
                     commandBuffer,
                     tex->GetHandle(),
                     tex->GetArrayLayers(),
                     vk::ImageLayout::eTransferDstOptimal,
-                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    finalLayout,
                     vk::PipelineStageFlagBits2::eTransfer,
                     vk::AccessFlagBits2::eTransferWrite,
                     vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderSampledRead
+                    dstAccess
                 );
-                tex->SetLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
+                tex->SetLayout(finalLayout);
             }
 
             m_uploadedTexturesToTransition.clear();
@@ -1968,6 +2036,11 @@ namespace Zero
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties support{};
+        m_depthSampleable = vkGetPhysicalDeviceImageFormatProperties(*m_physicaldevice.Get(), imageInfo.format, imageInfo.imageType,
+            imageInfo.tiling, imageInfo.usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &support) == VK_SUCCESS &&
+            extent.width <= support.maxExtent.width && extent.height <= support.maxExtent.height;
+        if (m_depthSampleable) imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -1995,6 +2068,15 @@ namespace Zero
         viewInfo.subresourceRange.layerCount = 1;
 
         m_depthImageView = vk::raii::ImageView(m_device.Get(), viewInfo);
+        publishDepth();
+    }
+
+    void VulkanDevice::publishDepth()
+    {
+        if (!m_depthSampleable || !*m_bindlessDescriptorSet) return;
+        vk::DescriptorImageInfo image{nullptr, *m_depthImageView, vk::ImageLayout::eDepthStencilReadOnlyOptimal};
+        vk::WriteDescriptorSet write{*m_bindlessDescriptorSet, 0, m_bindlessCapacity-1, 1, vk::DescriptorType::eSampledImage, &image};
+        m_device.Get().updateDescriptorSets(write, nullptr);
     }
 
     void VulkanDevice::destroyDepthResources()

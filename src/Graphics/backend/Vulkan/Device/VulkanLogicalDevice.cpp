@@ -73,6 +73,11 @@ namespace Zero
         auto& features12 = featureChain.get<vk::PhysicalDeviceVulkan12Features>();
         features12.descriptorBindingPartiallyBound = VK_TRUE;
         features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        const auto available = physicalDevice.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
+        const bool storage = available.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageArrayDynamicIndexing &&
+                             available.get<vk::PhysicalDeviceVulkan12Features>().descriptorBindingStorageImageUpdateAfterBind;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageArrayDynamicIndexing = storage;
+        features12.descriptorBindingStorageImageUpdateAfterBind = storage;
         features12.runtimeDescriptorArray = VK_TRUE;
         features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         features12.drawIndirectCount = VK_TRUE;

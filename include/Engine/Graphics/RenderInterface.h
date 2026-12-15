@@ -79,6 +79,8 @@ namespace Zero
 
         // Texture resource instrumentation snapshot.
         [[nodiscard]] TextureResourceStats GetTextureResourceStats() const noexcept;
+        [[nodiscard]] bool SupportsSceneDepthSampling() const noexcept;
+        [[nodiscard]] bool SupportsStorageImages() const noexcept;
 
         // Pipelines
 

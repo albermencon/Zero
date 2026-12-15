@@ -39,7 +39,10 @@ namespace Zero
 
 		m_backend = GraphicsBackend::Create(api, *window);
 		ZERO_CORE_ASSERT(m_backend, "Failed to create RenderBackend");
-		RenderInterfaceImpl::Get().bindlessCapacity = m_backend->GetBindlessCapacity();
+		auto& riImpl = RenderInterfaceImpl::Get();
+		riImpl.bindlessCapacity = m_backend->GetBindlessCapacity();
+		riImpl.supportsSceneDepthSampling = m_backend->SupportsSceneDepthSampling();
+		riImpl.supportsStorageImages = m_backend->SupportsStorageImages();
 
 		// 
 		m_running.store(true, std::memory_order_release);

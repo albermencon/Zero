@@ -17,6 +17,8 @@ namespace Zero
         {
             switch (fmt)
             {
+            case PixelFormat::RGBA16_Float:
+                return 8;
             case PixelFormat::R8_UNorm:
                 return 1;
             case PixelFormat::RGBA8_UNorm:
@@ -433,6 +435,16 @@ namespace Zero
         Buffer* b = impl.bufferRegistry.GetBackendResource(handle);
         if (!b) return 0;
         return b->GetDeviceAddress();
+    }
+
+    bool RenderInterface::SupportsSceneDepthSampling() const noexcept
+    {
+        return RenderInterfaceImpl::Get().supportsSceneDepthSampling;
+    }
+
+    bool RenderInterface::SupportsStorageImages() const noexcept
+    {
+        return RenderInterfaceImpl::Get().supportsStorageImages;
     }
 
     RHI::FrameTimingStats RenderInterface::GetFrameTimings() const
