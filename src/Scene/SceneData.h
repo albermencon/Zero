@@ -1,10 +1,11 @@
 #pragma once
+#include <array>
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <string>
 #include <atomic>
 #include <mutex>
-#include <unordered_map>
 #include <Engine/Math/Mat4.h>
 #include <Engine/Math/Vec3.h>
 #include <Engine/Scene/SceneTypes.h>
@@ -15,40 +16,168 @@
 namespace Zero
 {
     // SlotAllocator
-    //   Fixed-size free-list for O(1) alloc/free of uint32_t slot indices.
-    //   Index 0 is reserved as "invalid".
-    //   Not thread-safe — only accessed from MainThread after FlushCommands().
+    //   Lock-free free-list with per-slot generation tags for O(1) alloc/free
+    //   of uint32_t handle IDs. Slot 0 is reserved as "invalid".
     class SlotAllocator
     {
     public:
-        explicit SlotAllocator(uint32_t capacity)
+        static constexpr uint32_t SlotBits = 20;
+        static constexpr uint32_t SlotMask = (1u << SlotBits) - 1u;
+        static constexpr uint32_t GenShift = SlotBits;
+
+        static constexpr uint32_t ChunkBits = 10;
+        static constexpr uint32_t ChunkSize = 1u << ChunkBits;
+        static constexpr uint32_t ChunkMask = ChunkSize - 1u;
+        static constexpr uint32_t MaxChunks = 1u << (SlotBits - ChunkBits);
+
+        explicit SlotAllocator(uint32_t reserveCapacity = 0, uint32_t genMask = 0xFFFu)
+            : m_genMask(genMask)
         {
-            m_free.reserve(capacity);
-            // Fill free list in reverse so first alloc returns index 1
-            for (uint32_t i = capacity; i >= 1; --i)
-                m_free.push_back(i);
-            m_capacity = capacity;
+            (void)reserveCapacity;
         }
+
+        ~SlotAllocator()
+        {
+            for (auto& c : m_chunks)
+            {
+                delete c.load(std::memory_order_relaxed);
+                c.store(nullptr, std::memory_order_relaxed);
+            }
+        }
+
+        SlotAllocator(const SlotAllocator&) = delete;
+        SlotAllocator& operator=(const SlotAllocator&) = delete;
+
+        [[nodiscard]] static constexpr uint32_t DecodeSlot(uint32_t handleId) noexcept
+        {
+            return handleId & SlotMask;
+        }
+
+        [[nodiscard]] static constexpr uint16_t DecodeGen(uint32_t handleId, uint32_t genMask) noexcept
+        {
+            return static_cast<uint16_t>((handleId >> GenShift) & genMask);
+        }
+
+        [[nodiscard]] uint32_t GenMask() const noexcept { return m_genMask; }
 
         [[nodiscard]] uint32_t Alloc()
         {
-            if (m_free.empty()) return 0; // 0 == invalid
-            uint32_t idx = m_free.back();
-            m_free.pop_back();
-            return idx;
+            uint64_t head = m_freeHead.load(std::memory_order_acquire);
+            for (;;)
+            {
+                const uint32_t slot = static_cast<uint32_t>(head & 0xFFFFFFFFu);
+                if (slot == 0)
+                    break;
+
+                SlotMeta& meta = GetMeta(slot);
+                const uint32_t next = meta.nextFree.load(std::memory_order_acquire);
+                const uint32_t nextTag = static_cast<uint32_t>(head >> 32) + 1u;
+                const uint64_t nextHead = (static_cast<uint64_t>(nextTag) << 32) | next;
+                if (m_freeHead.compare_exchange_weak(head, nextHead, std::memory_order_acq_rel, std::memory_order_acquire))
+                {
+                    m_freeCount.fetch_sub(1, std::memory_order_relaxed);
+                    const uint32_t gen = meta.generation.load(std::memory_order_relaxed);
+                    return (gen << GenShift) | slot;
+                }
+            }
+
+            uint32_t slot = m_nextSlot.load(std::memory_order_relaxed);
+            for (;;)
+            {
+                if (slot > SlotMask)
+                    return 0;
+                if (m_nextSlot.compare_exchange_weak(slot, slot + 1, std::memory_order_relaxed))
+                    break;
+            }
+
+            SlotMeta& meta = EnsureMeta(slot);
+            const uint32_t gen = meta.generation.load(std::memory_order_relaxed);
+            return (gen << GenShift) | slot;
         }
 
-        void Free(uint32_t idx)
+        void Free(uint32_t slot)
         {
-            if (idx != 0) m_free.push_back(idx);
+            if (slot == 0 || slot > SlotMask)
+                return;
+
+            Chunk* chunk = m_chunks[slot >> ChunkBits].load(std::memory_order_acquire);
+            if (!chunk)
+                return;
+
+            SlotMeta& meta = chunk->slots[slot & ChunkMask];
+            const uint16_t nextGen = static_cast<uint16_t>((meta.generation.load(std::memory_order_relaxed) + 1u) & m_genMask);
+            meta.generation.store(nextGen, std::memory_order_relaxed);
+
+            uint64_t head = m_freeHead.load(std::memory_order_relaxed);
+            for (;;)
+            {
+                meta.nextFree.store(static_cast<uint32_t>(head & 0xFFFFFFFFu), std::memory_order_relaxed);
+                const uint32_t nextTag = static_cast<uint32_t>(head >> 32) + 1u;
+                const uint64_t nextHead = (static_cast<uint64_t>(nextTag) << 32) | slot;
+                if (m_freeHead.compare_exchange_weak(head, nextHead, std::memory_order_release, std::memory_order_relaxed))
+                {
+                    m_freeCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
         }
 
-        [[nodiscard]] uint32_t Capacity() const noexcept { return m_capacity; }
-        [[nodiscard]] uint32_t Used()     const noexcept { return m_capacity - static_cast<uint32_t>(m_free.size()); }
+        [[nodiscard]] uint32_t HighWaterMark() const noexcept
+        {
+            const uint32_t next = m_nextSlot.load(std::memory_order_relaxed);
+            return next > 1 ? std::min(next - 1, SlotMask) : 0;
+        }
+
+        [[nodiscard]] uint32_t FreeCount() const noexcept
+        {
+            return m_freeCount.load(std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] uint32_t Used() const noexcept
+        {
+            const uint32_t hwm = HighWaterMark();
+            const uint32_t fc = FreeCount();
+            return hwm >= fc ? (hwm - fc) : 0;
+        }
 
     private:
-        std::vector<uint32_t> m_free;
-        uint32_t              m_capacity = 0;
+        struct SlotMeta
+        {
+            std::atomic<uint32_t> nextFree{ 0 };
+            std::atomic<uint16_t> generation{ 1 };
+        };
+
+        struct Chunk
+        {
+            SlotMeta slots[ChunkSize];
+        };
+
+        SlotMeta& GetMeta(uint32_t slot) const noexcept
+        {
+            Chunk* chunk = m_chunks[slot >> ChunkBits].load(std::memory_order_acquire);
+            return chunk->slots[slot & ChunkMask];
+        }
+
+        SlotMeta& EnsureMeta(uint32_t slot)
+        {
+            const uint32_t chunkIdx = slot >> ChunkBits;
+            Chunk* chunk = m_chunks[chunkIdx].load(std::memory_order_acquire);
+            if (!chunk)
+            {
+                Chunk* fresh = new Chunk{};
+                if (m_chunks[chunkIdx].compare_exchange_strong(chunk, fresh, std::memory_order_release, std::memory_order_acquire))
+                    chunk = fresh;
+                else
+                    delete fresh;
+            }
+            return chunk->slots[slot & ChunkMask];
+        }
+
+        std::array<std::atomic<Chunk*>, MaxChunks> m_chunks{};
+        alignas(64) std::atomic<uint64_t> m_freeHead{ 0 };
+        alignas(64) std::atomic<uint32_t> m_nextSlot{ 1 };
+        std::atomic<uint32_t>             m_freeCount{ 0 };
+        uint32_t                          m_genMask = 0xFFFu;
     };
 
     // RenderableStore
@@ -58,17 +187,19 @@ namespace Zero
     //   WARM (sorting)  : sortKeys, transformIndex
     //   COLD (draw)     : GPU handles, draw params, transforms
     //
-    //   slotToIndex[] maps RenderableHandle.id → dense array index.
+    //   slotToIndex[] maps decoded slot → dense array index.
     //   Removal swaps with last element (swap-and-pop) to keep arrays dense.
     struct RenderableStore
     {
         static constexpr uint32_t DefaultCapacity = 4096;
+        static constexpr uint16_t VacantGen = 0xFFFFu;
 
-        // Slot allocator — maps handle id → dense index
-        SlotAllocator slots{ DefaultCapacity };
+        // Slot allocator — assigns recycled slot + generation tags
+        SlotAllocator slots{ DefaultCapacity, 0xFFFu };
 
-        // slotToIndex[slotId] = dense index (-1 = not present)
+        // slotToIndex[slot] = dense index (UINT32_MAX = not present)
         std::vector<uint32_t> slotToIndex;
+        std::vector<uint16_t> slotGenerations;
         // indexToSlot[denseIdx] = slot id (for swap-and-pop fixup)
         std::vector<uint32_t> indexToSlot;
 
@@ -107,7 +238,8 @@ namespace Zero
 
         void Reserve(uint32_t n)
         {
-            slotToIndex.resize(slots.Capacity() + 1, UINT32_MAX);
+            slotToIndex.reserve(n + 1);
+            slotGenerations.reserve(n + 1);
             indexToSlot.reserve(n);
             boundsMinX.reserve(n); boundsMinY.reserve(n); boundsMinZ.reserve(n);
             boundsMaxX.reserve(n); boundsMaxY.reserve(n); boundsMaxZ.reserve(n);
@@ -119,14 +251,26 @@ namespace Zero
             transforms.reserve(n);
         }
 
-        // Insert — returns assigned slot id (= RenderableHandle.id)
-        uint32_t Insert(uint32_t slotId, const RenderableDescPOD& d)
+        // Insert — returns dense index
+        uint32_t Insert(uint32_t handleId, const RenderableDescPOD& d)
         {
-            if (slotId >= slotToIndex.size())
-                slotToIndex.resize(slotId + 1, UINT32_MAX);
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0)
+                return UINT32_MAX;
+
+            if (slot >= slotToIndex.size())
+            {
+                slotToIndex.resize(slot + 1, UINT32_MAX);
+                slotGenerations.resize(slot + 1, VacantGen);
+            }
+            if (slotToIndex[slot] != UINT32_MAX)
+                return slotToIndex[slot];
+
             uint32_t idx = Count();
-            slotToIndex[slotId] = idx;
-            indexToSlot.push_back(slotId);
+            slotToIndex[slot] = idx;
+            slotGenerations[slot] = gen;
+            indexToSlot.push_back(slot);
 
             boundsMinX.push_back(d.boundsMin.x);
             boundsMinY.push_back(d.boundsMin.y);
@@ -159,9 +303,11 @@ namespace Zero
         }
 
         // Swap-and-pop removal — O(1), keeps arrays dense
-        void Remove(uint32_t slot)
+        void Remove(uint32_t handleId)
         {
-            if (slot >= slotToIndex.size()) return;
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0 || slot >= slotToIndex.size() || slotGenerations[slot] != gen) return;
             uint32_t idx = slotToIndex[slot];
             if (idx == UINT32_MAX || Count() == 0) return;
             uint32_t last = Count() - 1;
@@ -204,20 +350,25 @@ namespace Zero
             indexToSlot.pop_back();
 
             slotToIndex[slot] = UINT32_MAX;
+            slotGenerations[slot] = VacantGen;
             slots.Free(slot);
         }
 
-        void UpdateTransform(uint32_t slot, const Mat4& t)
+        void UpdateTransform(uint32_t handleId, const Mat4& t)
         {
-            if (slot >= slotToIndex.size()) return;
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0 || slot >= slotToIndex.size() || slotGenerations[slot] != gen) return;
             uint32_t idx = slotToIndex[slot];
             if (idx == UINT32_MAX) return;
             transforms[idx] = t;
         }
 
-        void UpdateBounds(uint32_t slot, const Vec3& mn, const Vec3& mx)
+        void UpdateBounds(uint32_t handleId, const Vec3& mn, const Vec3& mx)
         {
-            if (slot >= slotToIndex.size()) return;
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0 || slot >= slotToIndex.size() || slotGenerations[slot] != gen) return;
             uint32_t idx = slotToIndex[slot];
             if (idx == UINT32_MAX) return;
             boundsMinX[idx] = mn.x; boundsMinY[idx] = mn.y; boundsMinZ[idx] = mn.z;
@@ -231,95 +382,119 @@ namespace Zero
     {
         static constexpr uint32_t DirBit = 1u << 31;
         static constexpr uint32_t TypeMask = ~DirBit;
+        static constexpr uint32_t LightGenMask = 0x7FFu; // 11 bits (bit 31 reserved for DirBit)
+        static constexpr uint16_t VacantGen = 0xFFFFu;
 
         // Directional lights
-        SlotAllocator dirSlots{ 64 };
+        SlotAllocator dirSlots{ 64, LightGenMask };
         std::vector<uint32_t> dirSlotToIndex;
+        std::vector<uint16_t> dirSlotGenerations;
         std::vector<uint32_t> dirIndexToSlot;
         std::vector<DirectionalLightDesc> dirLights;
 
         // Point lights
-        SlotAllocator pointSlots{ 256 };
+        SlotAllocator pointSlots{ 256, LightGenMask };
         std::vector<uint32_t> pointSlotToIndex;
+        std::vector<uint16_t> pointSlotGenerations;
         std::vector<uint32_t> pointIndexToSlot;
         std::vector<PointLightDesc> pointLights;
 
         LightStore()
         {
-            dirSlotToIndex.resize(dirSlots.Capacity() + 1, UINT32_MAX);
-            pointSlotToIndex.resize(pointSlots.Capacity() + 1, UINT32_MAX);
+            dirSlotToIndex.reserve(65);
+            dirSlotGenerations.reserve(65);
+            pointSlotToIndex.reserve(257);
+            pointSlotGenerations.reserve(257);
         }
 
         uint32_t AddDirectionalLight(uint32_t handleId, const DirectionalLightDesc& desc)
         {
-            uint32_t slot = handleId;
-            if (slot >= dirSlotToIndex.size())
-                dirSlotToIndex.resize(slot + 1, UINT32_MAX);
-
-            uint32_t idx = static_cast<uint32_t>(dirLights.size());
-            dirSlotToIndex[slot] = idx;
-            dirIndexToSlot.push_back(slot);
-            dirLights.push_back(desc);
-            return idx;
+            return AddLightImpl(handleId, desc, dirSlots, dirSlotToIndex, dirSlotGenerations, dirIndexToSlot, dirLights);
         }
 
         uint32_t AddPointLight(uint32_t handleId, const PointLightDesc& desc)
         {
-            uint32_t slot = handleId;
-            if (slot >= pointSlotToIndex.size())
-                pointSlotToIndex.resize(slot + 1, UINT32_MAX);
-
-            uint32_t idx = static_cast<uint32_t>(pointLights.size());
-            pointSlotToIndex[slot] = idx;
-            pointIndexToSlot.push_back(slot);
-            pointLights.push_back(desc);
-            return idx;
+            return AddLightImpl(handleId, desc, pointSlots, pointSlotToIndex, pointSlotGenerations, pointIndexToSlot, pointLights);
         }
 
         void RemoveDirectionalLight(uint32_t handleId)
         {
-            if (handleId >= dirSlotToIndex.size()) return;
-            uint32_t idx = dirSlotToIndex[handleId];
-            if (idx == UINT32_MAX) return;
-
-            uint32_t last = static_cast<uint32_t>(dirLights.size()) - 1;
-            if (idx != last)
-            {
-                uint32_t lastSlot = dirIndexToSlot[last];
-                dirLights[idx] = dirLights[last];
-                dirSlotToIndex[lastSlot] = idx;
-                dirIndexToSlot[idx] = lastSlot;
-            }
-            dirLights.pop_back();
-            dirIndexToSlot.pop_back();
-            dirSlotToIndex[handleId] = UINT32_MAX;
+            RemoveLightImpl(handleId, dirSlots, dirSlotToIndex, dirSlotGenerations, dirIndexToSlot, dirLights);
         }
 
         void RemovePointLight(uint32_t handleId)
         {
-            if (handleId >= pointSlotToIndex.size()) return;
-            uint32_t idx = pointSlotToIndex[handleId];
-            if (idx == UINT32_MAX) return;
-
-            uint32_t last = static_cast<uint32_t>(pointLights.size()) - 1;
-            if (idx != last)
-            {
-                uint32_t lastSlot = pointIndexToSlot[last];
-                pointLights[idx] = pointLights[last];
-                pointSlotToIndex[lastSlot] = idx;
-                pointIndexToSlot[idx] = lastSlot;
-            }
-            pointLights.pop_back();
-            pointIndexToSlot.pop_back();
-            pointSlotToIndex[handleId] = UINT32_MAX;
+            RemoveLightImpl(handleId, pointSlots, pointSlotToIndex, pointSlotGenerations, pointIndexToSlot, pointLights);
         }
 
         void UpdatePointLightPosition(uint32_t handleId, const Vec3& pos)
         {
-            if (handleId >= pointSlotToIndex.size()) return;
-            uint32_t idx = pointSlotToIndex[handleId];
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, pointSlots.GenMask());
+            if (slot == 0 || slot >= pointSlotToIndex.size() || pointSlotGenerations[slot] != gen) return;
+            uint32_t idx = pointSlotToIndex[slot];
             if (idx == UINT32_MAX) return;
             pointLights[idx].position = pos;
+        }
+
+    private:
+        template<typename DescT>
+        static uint32_t AddLightImpl(uint32_t handleId,
+                                     const DescT& desc,
+                                     const SlotAllocator& slots,
+                                     std::vector<uint32_t>& slotToIndex,
+                                     std::vector<uint16_t>& slotGenerations,
+                                     std::vector<uint32_t>& indexToSlot,
+                                     std::vector<DescT>& lights)
+        {
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0)
+                return UINT32_MAX;
+
+            if (slot >= slotToIndex.size())
+            {
+                slotToIndex.resize(slot + 1, UINT32_MAX);
+                slotGenerations.resize(slot + 1, VacantGen);
+            }
+            if (slotToIndex[slot] != UINT32_MAX)
+                return slotToIndex[slot];
+
+            uint32_t idx = static_cast<uint32_t>(lights.size());
+            slotToIndex[slot] = idx;
+            slotGenerations[slot] = gen;
+            indexToSlot.push_back(slot);
+            lights.push_back(desc);
+            return idx;
+        }
+
+        template<typename DescT>
+        static void RemoveLightImpl(uint32_t handleId,
+                                    SlotAllocator& slots,
+                                    std::vector<uint32_t>& slotToIndex,
+                                    std::vector<uint16_t>& slotGenerations,
+                                    std::vector<uint32_t>& indexToSlot,
+                                    std::vector<DescT>& lights)
+        {
+            const uint32_t slot = SlotAllocator::DecodeSlot(handleId);
+            const uint16_t gen = SlotAllocator::DecodeGen(handleId, slots.GenMask());
+            if (slot == 0 || slot >= slotToIndex.size() || slotGenerations[slot] != gen) return;
+            uint32_t idx = slotToIndex[slot];
+            if (idx == UINT32_MAX || lights.empty()) return;
+
+            uint32_t last = static_cast<uint32_t>(lights.size()) - 1;
+            if (idx != last)
+            {
+                uint32_t lastSlot = indexToSlot[last];
+                lights[idx] = lights[last];
+                slotToIndex[lastSlot] = idx;
+                indexToSlot[idx] = lastSlot;
+            }
+            lights.pop_back();
+            indexToSlot.pop_back();
+            slotToIndex[slot] = UINT32_MAX;
+            slotGenerations[slot] = VacantGen;
+            slots.Free(slot);
         }
     };
 
@@ -337,10 +512,6 @@ namespace Zero
         GPUDrivenBatch     gpuBatch{};
 
         moodycamel::ConcurrentQueue<SceneCommand> commands;
-        std::atomic<uint32_t> nextHandleId{ 1 };
-
-        // Track light type per handle (true = directional, false = point)
-        std::unordered_map<uint32_t, bool> lightTypeMap;
 
         Impl(uint32_t id_, std::string_view name_, RenderPath path)
             : id(id_), name(name_), renderPath(path)

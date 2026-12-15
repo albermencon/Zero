@@ -58,6 +58,7 @@ namespace Zero
 
     private:
         friend class SceneManager;
+        friend struct SceneTestAccess;
         friend void Scene_FlushCommands(Scene& scene);
 
         explicit Scene(uint32_t id, std::string_view name, RenderPath path);

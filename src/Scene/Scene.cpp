@@ -20,7 +20,9 @@ namespace Zero
 
     RenderableHandle Scene::AddRenderable(const RenderableDesc& desc)
     {
-        const uint32_t id = m_impl->nextHandleId.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t id = m_impl->renderables.slots.Alloc();
+        if (id == 0)
+            return {};
 
         SceneCommand cmd;
         cmd.type = SceneCommandType::AddRenderable;
@@ -49,6 +51,8 @@ namespace Zero
 
     void Scene::RemoveRenderable(RenderableHandle handle)
     {
+        if (!handle.IsValid())
+            return;
         SceneCommand cmd;
         cmd.type = SceneCommandType::RemoveRenderable;
         cmd.handleId = handle.id;
@@ -57,6 +61,8 @@ namespace Zero
 
     void Scene::UpdateTransform(RenderableHandle handle, const Mat4& transform)
     {
+        if (!handle.IsValid())
+            return;
         SceneCommand cmd;
         cmd.type = SceneCommandType::UpdateTransform;
         cmd.handleId = handle.id;
@@ -66,6 +72,8 @@ namespace Zero
 
     void Scene::UpdateBounds(RenderableHandle handle, const Vec3& min, const Vec3& max)
     {
+        if (!handle.IsValid())
+            return;
         SceneCommand cmd;
         cmd.type = SceneCommandType::UpdateBounds;
         cmd.handleId = handle.id;
@@ -76,7 +84,10 @@ namespace Zero
 
     LightHandle Scene::AddDirectionalLight(const DirectionalLightDesc& desc)
     {
-        const uint32_t id = m_impl->nextHandleId.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t slotHandle = m_impl->lights.dirSlots.Alloc();
+        if (slotHandle == 0)
+            return {};
+        const uint32_t id = slotHandle | LightStore::DirBit;
         SceneCommand cmd;
         cmd.type = SceneCommandType::AddDirectionalLight;
         cmd.handleId = id;
@@ -87,7 +98,9 @@ namespace Zero
 
     LightHandle Scene::AddPointLight(const PointLightDesc& desc)
     {
-        const uint32_t id = m_impl->nextHandleId.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t id = m_impl->lights.pointSlots.Alloc();
+        if (id == 0)
+            return {};
         SceneCommand cmd;
         cmd.type = SceneCommandType::AddPointLight;
         cmd.handleId = id;
@@ -98,6 +111,8 @@ namespace Zero
 
     void Scene::RemoveLight(LightHandle handle)
     {
+        if (!handle.IsValid())
+            return;
         SceneCommand cmd;
         cmd.type = SceneCommandType::RemoveLight;
         cmd.handleId = handle.id;
@@ -106,6 +121,8 @@ namespace Zero
 
     void Scene::UpdatePointLightPosition(LightHandle handle, const Vec3& position)
     {
+        if (!handle.IsValid() || (handle.id & LightStore::DirBit) != 0)
+            return;
         SceneCommand cmd;
         cmd.type = SceneCommandType::UpdatePointLightPosition;
         cmd.handleId = handle.id;
@@ -167,31 +184,25 @@ namespace Zero
                 break;
 
             case SceneCommandType::AddDirectionalLight:
-                impl.lights.AddDirectionalLight(cmd.handleId, cmd.dirLight);
-                impl.lightTypeMap[cmd.handleId] = true;
+                impl.lights.AddDirectionalLight(cmd.handleId & LightStore::TypeMask, cmd.dirLight);
                 break;
 
             case SceneCommandType::AddPointLight:
-                impl.lights.AddPointLight(cmd.handleId, cmd.pointLight);
-                impl.lightTypeMap[cmd.handleId] = false;
+                impl.lights.AddPointLight(cmd.handleId & LightStore::TypeMask, cmd.pointLight);
                 break;
 
             case SceneCommandType::RemoveLight:
             {
-                auto it = impl.lightTypeMap.find(cmd.handleId);
-                if (it != impl.lightTypeMap.end())
-                {
-                    if (it->second)
-                        impl.lights.RemoveDirectionalLight(cmd.handleId);
-                    else
-                        impl.lights.RemovePointLight(cmd.handleId);
-                    impl.lightTypeMap.erase(it);
-                }
+                if (cmd.handleId & LightStore::DirBit)
+                    impl.lights.RemoveDirectionalLight(cmd.handleId & LightStore::TypeMask);
+                else
+                    impl.lights.RemovePointLight(cmd.handleId & LightStore::TypeMask);
                 break;
             }
 
             case SceneCommandType::UpdatePointLightPosition:
-                impl.lights.UpdatePointLightPosition(cmd.handleId, cmd.updatePointLight.position);
+                if ((cmd.handleId & LightStore::DirBit) == 0)
+                    impl.lights.UpdatePointLightPosition(cmd.handleId & LightStore::TypeMask, cmd.updatePointLight.position);
                 break;
 
             case SceneCommandType::SetCamera:
