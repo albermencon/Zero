@@ -177,16 +177,17 @@ namespace Zero
     {
         // Swap under the lock, execute outside it — producers (any thread)
         // never block on command execution.
-        std::deque<std::function<void(EcsRegistry&)>> pending;
         {
             Zero::ScopedLock lock(m_ecsCommandMutex);
-            pending.swap(m_ecsCommands);
+            if (m_ecsCommands.empty())
+                return;
+            m_pendingEcsCommands.swap(m_ecsCommands);
         }
 
-        while (!pending.empty())
+        while (!m_pendingEcsCommands.empty())
         {
-            auto cmd = std::move(pending.front());
-            pending.pop_front();
+            auto cmd = std::move(m_pendingEcsCommands.front());
+            m_pendingEcsCommands.pop_front();
             cmd(reg);
         }
     }

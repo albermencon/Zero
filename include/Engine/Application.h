@@ -123,6 +123,7 @@ namespace Zero
         // pimpl for ecs (owns EcsCommandQueue, EcsRegistry, systems, and PhaseSchedule)
         std::unique_ptr<EcsState> m_ecsState;
         std::deque<std::function<void(EcsRegistry&)>> m_ecsCommands;
+        std::deque<std::function<void(EcsRegistry&)>> m_pendingEcsCommands;
         Zero::Mutex m_ecsCommandMutex;
     };
 
