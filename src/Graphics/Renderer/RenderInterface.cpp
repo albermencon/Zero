@@ -437,6 +437,18 @@ namespace Zero
         return b->GetDeviceAddress();
     }
 
+    RenderInterface::RenderGraphStats RenderInterface::GetRenderGraphStats() const noexcept
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        RenderGraphStats stats{};
+        stats.lastScopeCount = impl.rgLastScopeCount.load(std::memory_order_relaxed);
+        stats.lastBarrierCount = impl.rgLastBarrierCount.load(std::memory_order_relaxed);
+        stats.lastTransientBytes = impl.rgLastTransientBytes.load(std::memory_order_relaxed);
+        stats.peakTransientBytes = impl.rgPeakTransientBytes.load(std::memory_order_relaxed);
+        stats.fallbackCount = impl.rgFallbackCount.load(std::memory_order_relaxed);
+        return stats;
+    }
+
     bool RenderInterface::SupportsSceneDepthSampling() const noexcept
     {
         return RenderInterfaceImpl::Get().supportsSceneDepthSampling;

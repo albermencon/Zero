@@ -77,8 +77,18 @@ namespace Zero
         void ArmFrameCapture();
         bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
 
+        struct RenderGraphStats
+        {
+            uint32_t lastScopeCount = 0;
+            uint32_t lastBarrierCount = 0;
+            uint64_t lastTransientBytes = 0;
+            uint64_t peakTransientBytes = 0;
+            uint64_t fallbackCount = 0;
+        };
+
         // Texture resource instrumentation snapshot.
         [[nodiscard]] TextureResourceStats GetTextureResourceStats() const noexcept;
+        [[nodiscard]] RenderGraphStats GetRenderGraphStats() const noexcept;
         [[nodiscard]] bool SupportsSceneDepthSampling() const noexcept;
         [[nodiscard]] bool SupportsStorageImages() const noexcept;
 

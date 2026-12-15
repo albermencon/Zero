@@ -147,6 +147,8 @@ namespace Zero
         }
         m_gpuProfiler.Shutdown();
 #endif
+        for (auto& pool : m_graphTargets) for (auto& target : pool) DestroyTexture(target.texture);
+        for (auto& pool : m_graphBuffers) for (auto& entry : pool) DestroyBuffer(entry.buffer);
         m_uiRenderer.Shutdown();
         m_commandcontext.GetCommandPool().reset();
         m_bindlessDescriptorSet.clear();
@@ -496,6 +498,7 @@ namespace Zero
         initInfo.PipelineInfoMain.PipelineRenderingCreateInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
         initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
         initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &colorFormat;
+        initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.depthAttachmentFormat = static_cast<VkFormat>(m_depthFormat);
 
         ImGui_ImplVulkan_Init(&initInfo);
     }
@@ -522,7 +525,6 @@ namespace Zero
         ZERO_PROFILE_FUNCTION();
         try
         {
-            m_device.Get().resetFences(*m_syncobjects.GetInFlightFences()[currentFrame]);
             m_commandcontext.GetCommandBuffers()[currentFrame].reset();
             {
                 ZERO_PROFILE_SCOPE("RecordCommandBuffer");
@@ -541,8 +543,17 @@ namespace Zero
 
             {
                 ZERO_PROFILE_SCOPE("QueueSubmit");
+                m_device.Get().resetFences(*m_syncobjects.GetInFlightFences()[currentFrame]);
                 m_device.GetGraphicsQueue().submit(submitInfo,
                     *m_syncobjects.GetInFlightFences()[currentFrame]);
+                m_depthState = m_nextDepthState;
+                for (auto& [handle,state] : m_nextBufferStates) m_bufferStates[handle] = state;
+                m_nextBufferStates.clear();
+                for (auto& [handle,state] : m_nextTextureStates) m_textureStates[handle] = state;
+                m_nextTextureStates.clear();
+                for (auto& [tex, layout] : m_nextTextureLayouts) if (tex) tex->SetLayout(layout);
+                m_nextTextureLayouts.clear();
+                if (m_recordedCapture) { m_captureBuffer.ready = true; m_captureBuffer.armed = false; }
                 ++m_submittedEpoch;
                 m_frameEpochs[currentFrame] = m_submittedEpoch;
             }
@@ -624,460 +635,293 @@ namespace Zero
         createDepthResources();
     }
 
-    void VulkanDevice::recordCommandBuffer(uint32_t imageIndex, FrameData* frame)
+    void VulkanDevice::recordDrawList(vk::raii::CommandBuffer& commandBuffer, FrameData* frame,
+                                      RHI::RenderPass first, RHI::RenderPass last)
     {
-        std::vector<vk::raii::CommandBuffer>& commandBuffers = m_commandcontext.GetCommandBuffers();
-        vk::raii::CommandBuffer& commandBuffer = commandBuffers[currentFrame];
+        if (frame && !frame->drawPackets.empty())
+        {
+            auto& impl = RenderInterfaceImpl::Get();
 
-        vk::CommandBufferBeginInfo beginInfo{};
-        commandBuffer.begin(beginInfo);
+            auto getVkBuffer = [&impl](BufferHandle handle) -> vk::Buffer {
+                if (!handle.IsValid()) return nullptr;
+                Buffer* b = impl.bufferRegistry.GetBackendResource(handle);
+                if (!b) return nullptr;
+                return vk::Buffer(static_cast<VulkanBuffer*>(b)->GetHandle());
+            };
 
+            auto getVkBufferByIndex = [&impl](uint32_t index) -> vk::Buffer {
+                if (index == 0) return nullptr;
+                Buffer* b = impl.bufferRegistry.GetBackendResourceByIndex(index);
+                if (!b) return nullptr;
+                return vk::Buffer(static_cast<VulkanBuffer*>(b)->GetHandle());
+            };
+
+            auto getGraphicsPipeline = [&impl](uint16_t pipelineId) -> VulkanGraphicsPipeline* {
+                if (pipelineId == 0) return nullptr;
+                Pipeline* p = impl.pipelineRegistry.GetBackendResourceByIndex(pipelineId);
+                if (!p || p->IsCompute()) return nullptr;
+                return static_cast<VulkanGraphicsPipeline*>(p);
+            };
+
+            RHI::RenderPass currentPass = RHI::RenderPass::Opaque;
+            bool hasCurrentPass = false;
+            uint16_t currentPipelineId = 0;
+            VulkanGraphicsPipeline* currentPipeline = nullptr;
+            BufferHandle currentVb{};
+            BufferHandle currentIb{};
 #ifdef ZERO_ENABLE_PROFILING
-        m_gpuProfiler.BeginCommandBuffer(currentFrame, commandBuffer);
+            std::optional<VulkanGpuZoneScope> activePipelineZone;
 #endif
 
-        {
-            ZERO_VK_GPU_ZONE(gpuFrameZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "GPU::Frame");
-
-            if (!m_pendingStagingCopies.empty() || !m_pendingBufferCopies.empty() || !m_pendingImageUploads.empty())
+            auto packets = std::span(frame->drawPackets);
+            auto selector = [](const auto& p){ return RHI::GetRenderPassFromSortKey(p.sortKey); };
+            auto begin = std::ranges::lower_bound(packets, first, {}, selector);
+            auto end = std::ranges::upper_bound(packets, last, {}, selector);
+            for (const auto& packet : std::ranges::subrange(begin,end))
             {
-                ZERO_VK_GPU_ZONE(transfersZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "Transfers");
-                recordPendingTransfers(commandBuffer);
-            }
+                const RHI::RenderPass packetPass = RHI::GetRenderPassFromSortKey(packet.sortKey);
+                const uint16_t pipelineId = RHI::GetPipelineIdFromSortKey(packet.sortKey);
+                const bool pipelineChanged = (pipelineId != currentPipelineId);
+                const bool passChanged = (!hasCurrentPass || packetPass != currentPass);
 
-            const bool hasGpuDrivenReset = (frame && frame->gpuDriven.enabled && frame->gpuDriven.countBuffer.IsValid());
-            const bool hasPreCompute = (frame && !frame->preComputeDispatches.empty());
-            if (hasGpuDrivenReset || hasPreCompute)
-            {
-                ZERO_VK_GPU_ZONE(computePreZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "ComputePre");
-
-                if (hasGpuDrivenReset)
+                if (pipelineChanged)
                 {
-                    auto& impl = RenderInterfaceImpl::Get();
-                    Buffer* b = impl.bufferRegistry.GetBackendResourceByIndex(frame->gpuDriven.countBuffer.GetIndex());
-                    if (b)
+                    currentPipelineId = pipelineId;
+                    currentPipeline = getGraphicsPipeline(pipelineId);
+                    if (currentPipeline && *currentPipeline->GetPipeline())
                     {
-                        vk::Buffer countBuffer(static_cast<VulkanBuffer*>(b)->GetHandle());
-                        commandBuffer.fillBuffer(countBuffer, 0, sizeof(uint32_t), 0);
-
-                        vk::MemoryBarrier2 fillBarrier{};
-                        fillBarrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-                        fillBarrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-                        fillBarrier.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
-                        fillBarrier.dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite;
-
-                        vk::DependencyInfo depInfo{};
-                        depInfo.memoryBarrierCount = 1;
-                        depInfo.pMemoryBarriers = &fillBarrier;
-                        commandBuffer.pipelineBarrier2(depInfo);
+                        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *currentPipeline->GetPipeline());
+                        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                            *currentPipeline->GetPipelineLayout(), 0, *m_bindlessDescriptorSet, nullptr);
                     }
                 }
 
-                if (hasPreCompute)
+                if (passChanged || pipelineChanged)
                 {
-                    executeComputeDispatches(commandBuffer, frame->preComputeDispatches, "Pre");
-                }
-            }
-
-            {
-                ZERO_VK_GPU_ZONE(renderPassZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "MainRenderPass");
-
-                // All frames reuse this depth image. Discarding contents still requires
-                // ordering the transition after the previous frame's depth writes.
-                transition_depth_layout(
-                    vk::ImageLayout::eUndefined,
-                    vk::ImageLayout::eDepthAttachmentOptimal,
-                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                    vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                    vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
-                    vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
-                    commandBuffer
-                );
-
-                // Before starting rendering, transition the swapchain image to COLOR_ATTACHMENT_OPTIMAL
-                transition_image_layout(
-                    imageIndex,
-                    vk::ImageLayout::eUndefined,
-                    vk::ImageLayout::eColorAttachmentOptimal,
-                    {},                                                         // srcAccessMask (no need to wait for previous operations)
-                    vk::AccessFlagBits2::eColorAttachmentWrite,                 // dstAccessMask
-                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,         // srcStage
-                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,          // dstStage
-                    commandBuffer
-                );
-
-                vk::ClearValue clearColor = vk::ClearColorValue(0.45f, 0.68f, 0.95f, 1.0f);
-                vk::RenderingAttachmentInfo attachmentInfo = {};
-
-                attachmentInfo.imageView = *m_swapchain.GetImageViews()[imageIndex];
-                attachmentInfo.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-                attachmentInfo.loadOp = vk::AttachmentLoadOp::eClear;
-                attachmentInfo.storeOp = vk::AttachmentStoreOp::eStore;
-                attachmentInfo.clearValue = clearColor;
-
-                vk::ClearValue clearDepth = vk::ClearDepthStencilValue(1.0f, 0);
-                vk::RenderingAttachmentInfo depthAttachmentInfo{};
-                depthAttachmentInfo.imageView = *m_depthImageView;
-                depthAttachmentInfo.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal;
-                depthAttachmentInfo.loadOp = vk::AttachmentLoadOp::eClear;
-                depthAttachmentInfo.storeOp = vk::AttachmentStoreOp::eDontCare;
-                depthAttachmentInfo.clearValue = clearDepth;
-
-                vk::RenderingInfo renderingInfo = {};
-                renderingInfo.renderArea = { .offset = { 0, 0 }, .extent = m_swapchain.GetExtent()};
-                renderingInfo.layerCount = 1;
-                renderingInfo.colorAttachmentCount = 1;
-                renderingInfo.pColorAttachments = &attachmentInfo;
-                renderingInfo.pDepthAttachment = &depthAttachmentInfo;
-
-                commandBuffer.beginRendering(renderingInfo);
-
-                // Set dynamic data
-                commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, static_cast<float>(m_swapchain.GetExtent().width), static_cast<float>(m_swapchain.GetExtent().height), 0.0f, 1.0f));
-                commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), m_swapchain.GetExtent()));
-
-                if (frame && !frame->drawPackets.empty())
-                {
-                    auto& impl = RenderInterfaceImpl::Get();
-
-                    auto getVkBuffer = [&impl](BufferHandle handle) -> vk::Buffer {
-                        if (!handle.IsValid()) return nullptr;
-                        Buffer* b = impl.bufferRegistry.GetBackendResource(handle);
-                        if (!b) return nullptr;
-                        return vk::Buffer(static_cast<VulkanBuffer*>(b)->GetHandle());
-                    };
-
-                    auto getVkBufferByIndex = [&impl](uint32_t index) -> vk::Buffer {
-                        if (index == 0) return nullptr;
-                        Buffer* b = impl.bufferRegistry.GetBackendResourceByIndex(index);
-                        if (!b) return nullptr;
-                        return vk::Buffer(static_cast<VulkanBuffer*>(b)->GetHandle());
-                    };
-
-                    auto getGraphicsPipeline = [&impl](uint16_t pipelineId) -> VulkanGraphicsPipeline* {
-                        if (pipelineId == 0) return nullptr;
-                        Pipeline* p = impl.pipelineRegistry.GetBackendResourceByIndex(pipelineId);
-                        if (!p || p->IsCompute()) return nullptr;
-                        return static_cast<VulkanGraphicsPipeline*>(p);
-                    };
-
-                    RHI::RenderPass currentPass = RHI::RenderPass::Opaque;
-                    bool hasCurrentPass = false;
-                    uint16_t currentPipelineId = 0;
-                    VulkanGraphicsPipeline* currentPipeline = nullptr;
-                    BufferHandle currentVb{};
-                    BufferHandle currentIb{};
+                    currentPass = packetPass;
+                    hasCurrentPass = true;
 #ifdef ZERO_ENABLE_PROFILING
-                    std::optional<VulkanGpuZoneScope> activePipelineZone;
-#endif
-
-                    for (const auto& packet : frame->drawPackets)
+                    activePipelineZone.reset();
+                    if (currentPipeline && *currentPipeline->GetPipeline())
                     {
-                        const RHI::RenderPass packetPass = RHI::GetRenderPassFromSortKey(packet.sortKey);
-                        const uint16_t pipelineId = RHI::GetPipelineIdFromSortKey(packet.sortKey);
-                        const bool pipelineChanged = (pipelineId != currentPipelineId);
-                        const bool passChanged = (!hasCurrentPass || packetPass != currentPass);
-
-                        if (pipelineChanged)
-                        {
-                            currentPipelineId = pipelineId;
-                            currentPipeline = getGraphicsPipeline(pipelineId);
-                            if (currentPipeline && *currentPipeline->GetPipeline())
-                            {
-                                commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *currentPipeline->GetPipeline());
-                                commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
-                                    *currentPipeline->GetPipelineLayout(), 0, *m_bindlessDescriptorSet, nullptr);
-                            }
-                        }
-
-                        if (passChanged || pipelineChanged)
-                        {
-                            currentPass = packetPass;
-                            hasCurrentPass = true;
-#ifdef ZERO_ENABLE_PROFILING
-                            activePipelineZone.reset();
-                            if (currentPipeline && *currentPipeline->GetPipeline())
-                            {
-                                char zoneLabel[48]{};
-                                FormatPassPipelineLabel(zoneLabel, RenderPassPrefix(packetPass), currentPipeline->GetDebugName());
-                                activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
-                            }
+                        char zoneLabel[48]{};
+                        FormatPassPipelineLabel(zoneLabel, RenderPassPrefix(packetPass), currentPipeline->GetDebugName());
+                        activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
+                    }
 #endif
-                        }
+                }
 
-                        if (!currentPipeline || !*currentPipeline->GetPipeline())
+                if (!currentPipeline || !*currentPipeline->GetPipeline())
+                    continue;
+
+                if (packet.geometryId < frame->geometryTable.size())
+                {
+                    const auto& geom = frame->geometryTable[packet.geometryId];
+
+                    if (geom.vertexBuffer.IsValid())
+                    {
+                        vk::Buffer vb = getVkBuffer(geom.vertexBuffer);
+                        if (!vb)
                             continue;
 
-                        if (packet.geometryId < frame->geometryTable.size())
+                        if (geom.vertexBuffer != currentVb)
                         {
-                            const auto& geom = frame->geometryTable[packet.geometryId];
-
-                            if (geom.vertexBuffer.IsValid())
-                            {
-                                vk::Buffer vb = getVkBuffer(geom.vertexBuffer);
-                                if (!vb)
-                                    continue;
-
-                                if (geom.vertexBuffer != currentVb)
-                                {
-                                    commandBuffer.bindVertexBuffers(0, vb, { 0 });
-                                    currentVb = geom.vertexBuffer;
-                                }
-                            }
-
-                            if (geom.indexBuffer.IsValid())
-                            {
-                                vk::Buffer ib = getVkBuffer(geom.indexBuffer);
-                                if (!ib)
-                                    continue;
-
-                                if (geom.indexBuffer != currentIb)
-                                {
-                                    commandBuffer.bindIndexBuffer(ib, 0, vk::IndexType::eUint32);
-                                    currentIb = geom.indexBuffer;
-                                }
-                            }
+                            commandBuffer.bindVertexBuffers(0, vb, { 0 });
+                            currentVb = geom.vertexBuffer;
                         }
+                    }
 
-                        if (currentPipeline->GetPushConstantSize() > 0)
+                    if (geom.indexBuffer.IsValid())
+                    {
+                        vk::Buffer ib = getVkBuffer(geom.indexBuffer);
+                        if (!ib)
+                            continue;
+
+                        if (geom.indexBuffer != currentIb)
                         {
-                            struct PushConstants
-                            {
-                                Mat4 viewProj;
-                                Mat4 model;
-                            } push;
-                            push.viewProj = frame->viewProj;
-                            if (packet.transformIndex < frame->transform.size())
-                            {
-                                push.model = frame->transform[packet.transformIndex];
-                            }
-                            else
-                            {
-                                push.model = Mat4::Identity();
-                            }
-
-                            uint32_t pushSize = std::min(currentPipeline->GetPushConstantSize(), static_cast<uint32_t>(sizeof(push)));
-                            commandBuffer.pushConstants(
-                                *currentPipeline->GetPipelineLayout(),
-                                currentPipeline->GetPushConstantStages(),
-                                0,
-                                vk::ArrayProxy<const uint8_t>(pushSize, reinterpret_cast<const uint8_t*>(&push))
-                            );
-                        }
-
-                        switch (static_cast<RHI::DrawCmdType>(packet.cmdType))
-                        {
-                        case RHI::DrawCmdType::Arrays:
-                            commandBuffer.draw(packet.arrays.vertexCount, 1, packet.arrays.firstVertex, 0);
-                            break;
-
-                        case RHI::DrawCmdType::Indexed:
-                            commandBuffer.drawIndexed(packet.indexed.indexCount, 1, packet.indexed.firstIndex, packet.indexed.vertexOffset, 0);
-                            break;
-
-                        case RHI::DrawCmdType::Instanced:
-                            if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
-                            {
-                                commandBuffer.drawIndexed(packet.instanced.indexCount, packet.instanced.instanceCount, packet.instanced.firstIndex, packet.instanced.vertexOffset, packet.instanced.firstInstance);
-                            }
-                            else
-                            {
-                                commandBuffer.draw(packet.instanced.indexCount, packet.instanced.instanceCount, packet.instanced.firstIndex, packet.instanced.firstInstance);
-                            }
-                            break;
-
-                        case RHI::DrawCmdType::MultiDrawIndirect:
-                        {
-                            vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdi.indirectBufferId);
-                            if (indirectBuffer)
-                            {
-                                if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
-                                {
-                                    constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
-                                    commandBuffer.drawIndexedIndirect(indirectBuffer, packet.mdi.offset, packet.mdi.drawCount, stride);
-                                }
-                                else
-                                {
-                                    constexpr uint32_t stride = sizeof(VkDrawIndirectCommand);
-                                    commandBuffer.drawIndirect(indirectBuffer, packet.mdi.offset, packet.mdi.drawCount, stride);
-                                }
-                            }
-                            break;
-                        }
-
-                        case RHI::DrawCmdType::MultiDrawIndirectCount:
-                        {
-                            vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdiCount.indirectBufferId);
-                            vk::Buffer countBuffer = getVkBufferByIndex(packet.mdiCount.countBufferId);
-                            if (indirectBuffer && countBuffer)
-                            {
-                                if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
-                                {
-                                    constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
-                                    commandBuffer.drawIndexedIndirectCount(
-                                        indirectBuffer,
-                                        packet.mdiCount.indirectOffset,
-                                        countBuffer,
-                                        packet.mdiCount.countOffset,
-                                        packet.mdiCount.maxDrawCount,
-                                        stride
-                                    );
-                                }
-                                else
-                                {
-                                    constexpr uint32_t stride = sizeof(VkDrawIndirectCommand);
-                                    commandBuffer.drawIndirectCount(
-                                        indirectBuffer,
-                                        packet.mdiCount.indirectOffset,
-                                        countBuffer,
-                                        packet.mdiCount.countOffset,
-                                        packet.mdiCount.maxDrawCount,
-                                        stride
-                                    );
-                                }
-                            }
-                            break;
-                        }
+                            commandBuffer.bindIndexBuffer(ib, 0, vk::IndexType::eUint32);
+                            currentIb = geom.indexBuffer;
                         }
                     }
                 }
 
-                if (frame && !frame->ui.batches.empty())
+                if (currentPipeline->GetPushConstantSize() > 0)
                 {
-                    ZERO_VK_GPU_ZONE(uiZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "NativeUI");
-                    m_uiRenderer.Record(
-                        commandBuffer,
-                        currentFrame,
-                        m_swapchain.GetExtent(),
-                        m_swapchain.GetFormat(),
-                        m_depthFormat,
-                        frame->ui,
-                        m_completedEpoch,
-                        m_submittedEpoch + 1
+                    struct PushConstants
+                    {
+                        Mat4 viewProj;
+                        Mat4 model;
+                    } push;
+                    push.viewProj = frame->viewProj;
+                    if (packet.transformIndex < frame->transform.size())
+                    {
+                        push.model = frame->transform[packet.transformIndex];
+                    }
+                    else
+                    {
+                        push.model = Mat4::Identity();
+                    }
+
+                    uint32_t pushSize = std::min(currentPipeline->GetPushConstantSize(), static_cast<uint32_t>(sizeof(push)));
+                    commandBuffer.pushConstants(
+                        *currentPipeline->GetPipelineLayout(),
+                        currentPipeline->GetPushConstantStages(),
+                        0,
+                        vk::ArrayProxy<const uint8_t>(pushSize, reinterpret_cast<const uint8_t*>(&push))
                     );
                 }
 
-#ifdef ZERO_ENABLE_IMGUI_TOOLS
-                ImDrawData* drawData = frame ? frame->imguiFrame.GetNativeDrawData() : nullptr;
-                if (drawData)
+                switch (static_cast<RHI::DrawCmdType>(packet.cmdType))
                 {
-#ifdef ZERO_ENABLE_PROFILING
-                    std::optional<VulkanGpuZoneScope> imguiZone;
-                    if (drawData->CmdListsCount > 0)
+                case RHI::DrawCmdType::Arrays:
+                    commandBuffer.draw(packet.arrays.vertexCount, 1, packet.arrays.firstVertex, 0);
+                    break;
+
+                case RHI::DrawCmdType::Indexed:
+                    commandBuffer.drawIndexed(packet.indexed.indexCount, 1, packet.indexed.firstIndex, packet.indexed.vertexOffset, 0);
+                    break;
+
+                case RHI::DrawCmdType::Instanced:
+                    if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
                     {
-                        imguiZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, "ImGui", TracyLine, TracyFile, TracyFunction);
+                        commandBuffer.drawIndexed(packet.instanced.indexCount, packet.instanced.instanceCount, packet.instanced.firstIndex, packet.instanced.vertexOffset, packet.instanced.firstInstance);
                     }
-#endif
-                    ImGui_ImplVulkan_RenderDrawData(drawData, *commandBuffer);
-                }
-#endif
+                    else
+                    {
+                        commandBuffer.draw(packet.instanced.indexCount, packet.instanced.instanceCount, packet.instanced.firstIndex, packet.instanced.firstInstance);
+                    }
+                    break;
 
-                commandBuffer.endRendering();
-            }
-
-            if (frame && !frame->postComputeDispatches.empty())
-            {
-                ZERO_VK_GPU_ZONE(computePostZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "ComputePost");
-                executeComputeDispatches(commandBuffer, frame->postComputeDispatches, "Post");
-            }
-
-            bool didCaptureThisFrame = false;
-            if (m_captureBuffer.armed)
-            {
-                const vk::Extent2D ext = m_swapchain.GetExtent();
-                const uint64_t bytes = static_cast<uint64_t>(ext.width) * ext.height * 4;
-                if (ext.width > 0 && ext.height > 0 && bytes > 0)
+                case RHI::DrawCmdType::MultiDrawIndirect:
                 {
-                    if (m_captureBuffer.buffer != VK_NULL_HANDLE &&
-                        (m_captureBuffer.width != ext.width || m_captureBuffer.height != ext.height))
+                    vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdi.indirectBufferId);
+                    if (indirectBuffer)
                     {
-                        vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_captureBuffer.buffer, m_captureBuffer.allocation);
-                        m_captureBuffer.buffer = VK_NULL_HANDLE;
-                        m_captureBuffer.allocation = VK_NULL_HANDLE;
-                        m_captureBuffer.mapped = nullptr;
-                    }
-                    if (m_captureBuffer.buffer == VK_NULL_HANDLE)
-                    {
-                        VkBufferCreateInfo bufInfo{};
-                        bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-                        bufInfo.size = bytes;
-                        bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-                        VmaAllocationCreateInfo allocInfo{};
-                        allocInfo.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
-                        allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-                        VmaAllocationInfo vmaInfo{};
-                        if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &bufInfo, &allocInfo,
-                                            &m_captureBuffer.buffer, &m_captureBuffer.allocation, &vmaInfo) == VK_SUCCESS)
+                        if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
                         {
-                            m_captureBuffer.mapped = vmaInfo.pMappedData;
-                            m_captureBuffer.width = ext.width;
-                            m_captureBuffer.height = ext.height;
+                            constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
+                            commandBuffer.drawIndexedIndirect(indirectBuffer, packet.mdi.offset, packet.mdi.drawCount, stride);
+                        }
+                        else
+                        {
+                            constexpr uint32_t stride = sizeof(VkDrawIndirectCommand);
+                            commandBuffer.drawIndirect(indirectBuffer, packet.mdi.offset, packet.mdi.drawCount, stride);
                         }
                     }
-
-                    if (m_captureBuffer.buffer != VK_NULL_HANDLE)
-                    {
-                        transition_image_layout(
-                            imageIndex,
-                            vk::ImageLayout::eColorAttachmentOptimal,
-                            vk::ImageLayout::eTransferSrcOptimal,
-                            vk::AccessFlagBits2::eColorAttachmentWrite,
-                            vk::AccessFlagBits2::eTransferRead,
-                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                            vk::PipelineStageFlagBits2::eTransfer,
-                            commandBuffer
-                        );
-
-                        vk::BufferImageCopy copy{};
-                        copy.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
-                        copy.imageExtent = vk::Extent3D{ ext.width, ext.height, 1 };
-                        commandBuffer.copyImageToBuffer(m_swapchain.GetImages()[imageIndex], vk::ImageLayout::eTransferSrcOptimal, m_captureBuffer.buffer, copy);
-
-                        transition_image_layout(
-                            imageIndex,
-                            vk::ImageLayout::eTransferSrcOptimal,
-                            vk::ImageLayout::ePresentSrcKHR,
-                            vk::AccessFlagBits2::eTransferRead,
-                            {},
-                            vk::PipelineStageFlagBits2::eTransfer,
-                            vk::PipelineStageFlagBits2::eBottomOfPipe,
-                            commandBuffer
-                        );
-                        m_captureBuffer.format = m_swapchain.GetFormat();
-                        m_captureBuffer.armed = false;
-                        m_captureBuffer.ready = true;
-                        didCaptureThisFrame = true;
-                    }
+                    break;
                 }
-            }
 
-            if (!didCaptureThisFrame)
-            {
-                // After rendering, transition the swapchain image to PRESENT_SRC
-                transition_image_layout(
-                    imageIndex,
-                    vk::ImageLayout::eColorAttachmentOptimal,
-                    vk::ImageLayout::ePresentSrcKHR,
-                    vk::AccessFlagBits2::eColorAttachmentWrite,             // srcAccessMask
-                    {},                                                     // dstAccessMask
-                    vk::PipelineStageFlagBits2::eColorAttachmentOutput,     // srcStage
-                    vk::PipelineStageFlagBits2::eBottomOfPipe,               // dstStage
-                    commandBuffer
-                );
+                case RHI::DrawCmdType::MultiDrawIndirectCount:
+                {
+                    vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdiCount.indirectBufferId);
+                    vk::Buffer countBuffer = getVkBufferByIndex(packet.mdiCount.countBufferId);
+                    if (indirectBuffer && countBuffer)
+                    {
+                        if (packet.geometryId < frame->geometryTable.size() && frame->geometryTable[packet.geometryId].indexBuffer.IsValid())
+                        {
+                            constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
+                            commandBuffer.drawIndexedIndirectCount(
+                                indirectBuffer,
+                                packet.mdiCount.indirectOffset,
+                                countBuffer,
+                                packet.mdiCount.countOffset,
+                                packet.mdiCount.maxDrawCount,
+                                stride
+                            );
+                        }
+                        else
+                        {
+                            constexpr uint32_t stride = sizeof(VkDrawIndirectCommand);
+                            commandBuffer.drawIndirectCount(
+                                indirectBuffer,
+                                packet.mdiCount.indirectOffset,
+                                countBuffer,
+                                packet.mdiCount.countOffset,
+                                packet.mdiCount.maxDrawCount,
+                                stride
+                            );
+                        }
+                    }
+                    break;
+                }
+                }
             }
         }
 
-#ifdef ZERO_ENABLE_PROFILING
-        if (m_tracyVkCtx)
+    }
+
+    void VulkanDevice::recordUI(vk::raii::CommandBuffer& commandBuffer, FrameData* frame, RG::Op op)
+    {
+        if (op == RG::Op::NativeUI && frame && !frame->ui.batches.empty())
         {
-            TracyVkCollect(m_tracyVkCtx, *commandBuffer);
+            ZERO_VK_GPU_ZONE(uiZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "NativeUI");
+            m_uiRenderer.Record(
+                commandBuffer,
+                currentFrame,
+                m_swapchain.GetExtent(),
+                m_swapchain.GetFormat(),
+                m_depthFormat,
+                frame->ui,
+                m_completedEpoch,
+                m_submittedEpoch + 1
+            );
+        }
+
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+        ImDrawData* drawData = op == RG::Op::ImGui && frame ? frame->imguiFrame.GetNativeDrawData() : nullptr;
+        if (drawData)
+        {
+#ifdef ZERO_ENABLE_PROFILING
+            std::optional<VulkanGpuZoneScope> imguiZone;
+            if (drawData->CmdListsCount > 0)
+            {
+                imguiZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, "ImGui", TracyLine, TracyFile, TracyFunction);
+            }
+#endif
+            ImGui_ImplVulkan_RenderDrawData(drawData, *commandBuffer);
         }
 #endif
 
-        commandBuffer.end();
+    }
+
+    bool VulkanDevice::prepareCapture()
+    {
+        if (!m_captureBuffer.armed || !m_swapchain.canCapture()) return false;
+        const auto ext = m_swapchain.GetExtent();
+        const uint64_t bytes = uint64_t(ext.width) * ext.height * 4;
+        if (!bytes) return false;
+        if (m_captureBuffer.buffer != VK_NULL_HANDLE &&
+            (m_captureBuffer.width != ext.width || m_captureBuffer.height != ext.height))
+        {
+            vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_captureBuffer.buffer, m_captureBuffer.allocation);
+            m_captureBuffer.buffer = VK_NULL_HANDLE;
+            m_captureBuffer.allocation = VK_NULL_HANDLE;
+            m_captureBuffer.mapped = nullptr;
+        }
+        if (m_captureBuffer.buffer == VK_NULL_HANDLE)
+        {
+            VkBufferCreateInfo bufInfo{};
+            bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bufInfo.size = bytes;
+            bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+            VmaAllocationCreateInfo allocInfo{};
+            allocInfo.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+            allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+            VmaAllocationInfo vmaInfo{};
+            if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &bufInfo, &allocInfo,
+                                &m_captureBuffer.buffer, &m_captureBuffer.allocation, &vmaInfo) == VK_SUCCESS)
+            {
+                m_captureBuffer.mapped = vmaInfo.pMappedData;
+                m_captureBuffer.width = ext.width;
+                m_captureBuffer.height = ext.height;
+            }
+        }
+
+
+        return m_captureBuffer.buffer != VK_NULL_HANDLE;
     }
 
     void VulkanDevice::transition_image_layout(uint32_t imageIndex, vk::ImageLayout oldLayout, vk::ImageLayout newLayout, vk::AccessFlags2 srcAccessMask, vk::AccessFlags2 dstAccessMask, vk::PipelineStageFlags2 srcStageMask, vk::PipelineStageFlags2 dstStageMask, vk::raii::CommandBuffer& commandBuffer)
@@ -1712,15 +1556,17 @@ namespace Zero
     {
     }
 
-    void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer)
+    void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers)
     {
         if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
 
-        const bool hadBufferTransfers = !m_pendingStagingCopies.empty() || !m_pendingBufferCopies.empty();
+        bool hasUnsyncedBufferTransfers = false;
 
         for (const auto& copy : m_pendingStagingCopies)
         {
+            if (!graphSyncedBuffers.contains(copy.dstBuffer))
+                hasUnsyncedBufferTransfers = true;
             vk::BufferCopy region{};
             region.srcOffset = copy.srcOffset;
             region.dstOffset = copy.dstOffset;
@@ -1731,6 +1577,8 @@ namespace Zero
 
         for (const auto& copy : m_pendingBufferCopies)
         {
+            if (!graphSyncedBuffers.contains(copy.dstBuffer))
+                hasUnsyncedBufferTransfers = true;
             vk::BufferCopy region{};
             region.srcOffset = copy.srcOffset;
             region.dstOffset = copy.dstOffset;
@@ -1739,7 +1587,7 @@ namespace Zero
         }
         m_pendingBufferCopies.clear();
 
-        if (hadBufferTransfers)
+        if (hasUnsyncedBufferTransfers)
         {
             vk::MemoryBarrier2 barrier{};
             barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
@@ -1912,7 +1760,7 @@ namespace Zero
         commandBuffer.pipelineBarrier2(depInfo);
     }
 
-    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, const std::vector<RHI::ComputeDispatch>& dispatches, const char* passPrefix)
+    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix)
     {
         (void)passPrefix;
         if (dispatches.empty())
@@ -2068,6 +1916,7 @@ namespace Zero
         viewInfo.subresourceRange.layerCount = 1;
 
         m_depthImageView = vk::raii::ImageView(m_device.Get(), viewInfo);
+        m_depthState = {};
         publishDepth();
     }
 

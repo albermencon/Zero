@@ -111,6 +111,12 @@ namespace Zero
         std::atomic<uint32_t> retiredTexturesPendingFence{ 0 };
         std::atomic<uint32_t> failedTextureRequests{ 0 };
 
+        std::atomic<uint32_t> rgLastScopeCount{ 0 };
+        std::atomic<uint32_t> rgLastBarrierCount{ 0 };
+        std::atomic<uint64_t> rgLastTransientBytes{ 0 };
+        std::atomic<uint64_t> rgPeakTransientBytes{ 0 };
+        std::atomic<uint64_t> rgFallbackCount{ 0 };
+
         void Clear()
         {
             {
@@ -131,6 +137,11 @@ namespace Zero
             liveNativeTextures.store(0, std::memory_order_relaxed);
             supportsSceneDepthSampling = false;
             supportsStorageImages = false;
+            rgLastScopeCount.store(0, std::memory_order_relaxed);
+            rgLastBarrierCount.store(0, std::memory_order_relaxed);
+            rgLastTransientBytes.store(0, std::memory_order_relaxed);
+            rgPeakTransientBytes.store(0, std::memory_order_relaxed);
+            rgFallbackCount.store(0, std::memory_order_relaxed);
         }
     };
 }

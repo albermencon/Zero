@@ -1,5 +1,8 @@
 #pragma once
 #include <array>
+#include <span>
+#include <unordered_set>
+#include <Engine/Graphics/RenderGraph.h>
 #include <vector>
 #include <Engine/Graphics/RHITypes.h>
 #include "Graphics/core/GraphicsDevice.h"
@@ -94,8 +97,8 @@ namespace Zero
         void recreateSwapChain();
 
         void recordCommandBuffer(uint32_t imageIndex, class FrameData* frame);
-        void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer);
-        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, const std::vector<RHI::ComputeDispatch>& dispatches, const char* passPrefix);
+        void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers = {});
+        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix);
         void emitComputeBarrier(vk::raii::CommandBuffer& commandBuffer, RHI::ComputeBarrier barrier);
         void transition_image_layout(
             uint32_t imageIndex,
@@ -119,9 +122,29 @@ namespace Zero
     private:
         void publishDepth();
         bool m_depthSampleable = false;
+        RG::State m_depthState{}, m_nextDepthState{};
+        struct Target {
+            class VulkanTexture* texture = nullptr;
+            uint32_t usages = 0;
+            uint64_t lastUsedFrame = 0;
+        };
+        struct GraphBuffer {
+            class VulkanBuffer* buffer = nullptr;
+            uint64_t lastUsedFrame = 0;
+        };
+        std::vector<Target> m_graphTargets[MAX_FRAMES_IN_FLIGHT];
+        bool m_recordedCapture = false;
+        std::unordered_map<uint32_t,RG::State> m_bufferStates, m_nextBufferStates;
+        std::unordered_map<uint32_t,RG::State> m_textureStates, m_nextTextureStates;
+        std::vector<std::pair<class VulkanTexture*, vk::ImageLayout>> m_nextTextureLayouts;
+        std::vector<GraphBuffer> m_graphBuffers[MAX_FRAMES_IN_FLIGHT];
         uint32_t m_transientStoragePerSlot = 0;
         std::vector<uint32_t> m_freePersistentStorageSlots;
         std::unordered_map<const class VulkanTexture*, uint32_t> m_persistentStorageSlots;
+        uint64_t m_graphFrameCounter = 0;
+        void recordDrawList(vk::raii::CommandBuffer&, FrameData*, RHI::RenderPass first, RHI::RenderPass last);
+        void recordUI(vk::raii::CommandBuffer&, FrameData*, RG::Op);
+        bool prepareCapture();
         void createDepthResources();
         void destroyDepthResources();
 

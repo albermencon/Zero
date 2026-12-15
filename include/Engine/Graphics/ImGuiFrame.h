@@ -18,6 +18,7 @@ namespace Zero
 
         void CopyFrom(ImDrawData* src);
         void Reset();
+        bool hasDrawData() const noexcept { return m_DrawData.Valid && m_DrawData.CmdListsCount > 0; }
 
     private:
         friend class VulkanDevice;

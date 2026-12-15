@@ -1,0 +1,482 @@
+#include "pch.h"
+#include "VulkanDevice.h"
+#include "Buffer/VulkanBuffer.h"
+#include "Texture/VulkanTexture.h"
+#include "Graphics/Renderer/RenderInterfaceImpl.h"
+#include <Engine/Graphics/FrameData.h>
+#include <Engine/Log.h>
+#include <algorithm>
+
+namespace Zero
+{
+    namespace
+    {
+        using namespace RG;
+        using PS = vk::PipelineStageFlagBits2;
+        using VA = vk::AccessFlagBits2;
+        struct Masks { vk::PipelineStageFlags2 stages; vk::AccessFlags2 access; };
+        Masks masks(State s, bool isSrc) {
+            Masks m{};
+            if (s.stages & bit(Stage::Compute)) m.stages |= PS::eComputeShader;
+            if (s.stages & bit(Stage::Vertex)) m.stages |= PS::eVertexShader;
+            if (s.stages & bit(Stage::Fragment)) m.stages |= PS::eFragmentShader;
+            auto add=[&](Access a,vk::PipelineStageFlags2 stage,vk::AccessFlags2 access,bool write){
+                if(s.accesses & bit(a)) {
+                    m.stages |= stage;
+                    if (!isSrc || write) m.access |= access;
+                }
+            };
+            add(Access::Sample,{},VA::eShaderSampledRead,false);
+            add(Access::StorageRead,{},VA::eShaderStorageRead,false);
+            add(Access::StorageWrite,{},VA::eShaderStorageWrite,true);
+            add(Access::StorageReadWrite,{},isSrc ? vk::AccessFlags2(VA::eShaderStorageWrite) : (VA::eShaderStorageRead|VA::eShaderStorageWrite),true);
+            add(Access::Uniform,{},VA::eUniformRead,false);
+            add(Access::Color,PS::eColorAttachmentOutput,isSrc ? vk::AccessFlags2(VA::eColorAttachmentWrite) : (VA::eColorAttachmentRead|VA::eColorAttachmentWrite),true);
+            add(Access::DepthWrite,PS::eEarlyFragmentTests|PS::eLateFragmentTests,isSrc ? vk::AccessFlags2(VA::eDepthStencilAttachmentWrite) : (VA::eDepthStencilAttachmentRead|VA::eDepthStencilAttachmentWrite),true);
+            add(Access::DepthRead,PS::eEarlyFragmentTests|PS::eLateFragmentTests,VA::eDepthStencilAttachmentRead,false);
+            add(Access::Vertex,PS::eVertexInput,VA::eVertexAttributeRead,false);
+            add(Access::Index,PS::eVertexInput,VA::eIndexRead,false);
+            add(Access::Indirect,PS::eDrawIndirect,VA::eIndirectCommandRead,false);
+            add(Access::TransferSrc,PS::eTransfer,VA::eTransferRead,false);
+            add(Access::TransferDst,PS::eTransfer,VA::eTransferWrite,true);
+            add(Access::HostRead,PS::eHost,VA::eHostRead,false);
+            return m;
+        }
+        vk::ImageLayout imageLayout(Layout l) {
+            using L=vk::ImageLayout;
+            switch(l) {
+            case Layout::Undefined: return L::eUndefined;
+            case Layout::Color: return L::eColorAttachmentOptimal;
+            case Layout::Depth: return L::eDepthAttachmentOptimal;
+            case Layout::DepthReadOnly: return L::eDepthStencilReadOnlyOptimal;
+            case Layout::Sampled: return L::eShaderReadOnlyOptimal;
+            case Layout::General: return L::eGeneral;
+            case Layout::TransferSrc: return L::eTransferSrcOptimal;
+            case Layout::TransferDst: return L::eTransferDstOptimal;
+            case Layout::Present: return L::ePresentSrcKHR;
+            }
+            return L::eUndefined;
+        }
+        Layout fromVkLayout(vk::ImageLayout l) {
+            using L=vk::ImageLayout;
+            switch(l) {
+            case L::eColorAttachmentOptimal: return Layout::Color;
+            case L::eDepthAttachmentOptimal: return Layout::Depth;
+            case L::eDepthStencilReadOnlyOptimal: return Layout::DepthReadOnly;
+            case L::eShaderReadOnlyOptimal: return Layout::Sampled;
+            case L::eGeneral: return Layout::General;
+            case L::eTransferSrcOptimal: return Layout::TransferSrc;
+            case L::eTransferDstOptimal: return Layout::TransferDst;
+            case L::ePresentSrcKHR: return Layout::Present;
+            default: return Layout::Undefined;
+            }
+        }
+        struct Physical {
+            vk::Image image{}; vk::ImageView view{}; vk::Format format{};
+            VulkanBuffer* buffer = nullptr;
+            VulkanTexture* texture = nullptr;
+            uint32_t sampled = Invalid, storage = Invalid;
+        };
+        void finishGraph(FrameData& frame,bool capture) {
+            auto& g=frame.graph;
+            auto scene=frame.BeginSceneGraph();
+            if(!frame.preComputeDispatches.empty() || (frame.gpuDriven.enabled && frame.gpuDriven.countBuffer.IsValid())) {
+                auto pre=g.add("Precompute",{.op=Op::LegacyPre},true);
+                for(uint32_t i=0;i<pre.index;++i) g.after(g.passAt(i),pre);
+            }
+            auto tail=g.add("Transparent and UI packets",{.op=Op::DrawList,.first=RHI::RenderPass::Transparent});
+            auto color=g.write(tail,scene.color,Access::Color,Load::Preserve);
+            g.read(tail,scene.depth,Access::DepthRead);
+            auto appendUI=[&](const char* name,Op op) {
+                tail=g.add(name,{.op=op});
+                color=g.write(tail,color,Access::Color,Load::Preserve);
+                g.read(tail,scene.depth,Access::DepthRead);
+            };
+            if(!frame.ui.batches.empty()) appendUI("Native UI",Op::NativeUI);
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+            if(frame.imguiFrame.hasDrawData()) appendUI("ImGui",Op::ImGui);
+#endif
+            if(!frame.postComputeDispatches.empty()) {
+                auto post=g.add("Postcompute",{.op=Op::LegacyPost},true);
+                g.after(post,tail); tail=post;
+            }
+            if(capture) {
+                auto p=g.add("Capture",{.op=Op::Capture});
+                g.read(p,color,Access::TransferSrc);
+                g.after(p,tail);
+            }
+            g.present(color);
+        }
+        void barriers(vk::raii::CommandBuffer& cmd,const Step& step,const std::vector<Physical>& physical) {
+            std::vector<vk::ImageMemoryBarrier2> images;
+            std::vector<vk::BufferMemoryBarrier2> buffers;
+            for(const auto& b:step.barriers) {
+                auto& p=physical[b.resource]; auto src=masks(b.before, true), dst=masks(b.after, false);
+                if(p.image) {
+                    if(b.before.layout==Layout::Undefined && b.after.layout==Layout::Color) src.stages|=PS::eColorAttachmentOutput;
+                    vk::ImageMemoryBarrier2 barrier{src.stages,src.access,dst.stages,dst.access,
+                        imageLayout(b.before.layout),imageLayout(b.after.layout),VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,p.image,
+                        {p.format==vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,0,1,0,1}};
+                    images.push_back(barrier);
+                } else {
+                    buffers.emplace_back(src.stages,src.access,dst.stages,dst.access,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,
+                        p.buffer->GetHandle(),0,VK_WHOLE_SIZE);
+                }
+            }
+            if(!images.empty() || !buffers.empty()) {
+                vk::DependencyInfo info{}; info.setImageMemoryBarriers(images).setBufferMemoryBarriers(buffers);
+                cmd.pipelineBarrier2(info);
+            }
+        }
+        vk::RenderingAttachmentInfo makeAttachment(const Attachment& a,const std::vector<Physical>& resources,bool depth) {
+            vk::RenderingAttachmentInfo info{};
+            if(a.resource==Invalid) return info;
+            info.imageView=resources[a.resource].view;
+            info.imageLayout=imageLayout(depth?(a.readOnly?Layout::DepthReadOnly:Layout::Depth):Layout::Color);
+            info.loadOp=a.load==Load::Clear ? vk::AttachmentLoadOp::eClear : a.load==Load::Preserve ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eDontCare;
+            info.storeOp=a.readOnly ? vk::AttachmentStoreOp::eNone : a.store ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare;
+            info.clearValue=depth ? vk::ClearValue(vk::ClearDepthStencilValue(1,0)) : vk::ClearValue(vk::ClearColorValue(0.45f,0.68f,0.95f,1.f));
+            return info;
+        }
+        BufferUsage bufferUsage(uint32_t usages) {
+            BufferUsage flags=BufferUsage::None;
+            for(auto [a,f]:{std::pair{Access::TransferDst,BufferUsage::TransferDst},{Access::TransferSrc,BufferUsage::TransferSrc},
+                {Access::Indirect,BufferUsage::Indirect},{Access::Vertex,BufferUsage::Vertex},{Access::Index,BufferUsage::Index},
+                {Access::Uniform,BufferUsage::Uniform},{Access::StorageRead,BufferUsage::Storage},
+                {Access::StorageWrite,BufferUsage::Storage},{Access::StorageReadWrite,BufferUsage::Storage}})
+                if(usages & bit(a)) flags|=f;
+            return flags;
+        }
+    }
+
+    void VulkanDevice::recordCommandBuffer(uint32_t imageIndex,FrameData* input) {
+        using namespace RG;
+        ++m_graphFrameCounter;
+        m_nextBufferStates.clear();
+        m_nextTextureStates.clear();
+        m_nextTextureLayouts.clear();
+        FrameData empty;
+        auto* frame=input?input:&empty;
+        auto extent=m_swapchain.GetExtent();
+        finishGraph(*frame,prepareCapture());
+        auto& impl=RenderInterfaceImpl::Get();
+        if (m_bufferStates.size() > 64) {
+            for (auto it = m_bufferStates.begin(); it != m_bufferStates.end();) {
+                if (impl.bufferRegistry.GetState(BufferHandle{it->first}) != ResourceState::Ready)
+                    it = m_bufferStates.erase(it);
+                else ++it;
+            }
+        }
+        if (m_textureStates.size() > 64) {
+            for (auto it = m_textureStates.begin(); it != m_textureStates.end();) {
+                if (impl.textureRegistry.GetState(TextureHandle{it->first}) != ResourceState::Ready)
+                    it = m_textureStates.erase(it);
+                else ++it;
+            }
+        }
+        std::unordered_set<VkBuffer> uploadedBuffers;
+        for (const auto& c : m_pendingStagingCopies) uploadedBuffers.insert(c.dstBuffer);
+        for (const auto& c : m_pendingBufferCopies) uploadedBuffers.insert(c.dstBuffer);
+        std::unordered_set<VkBuffer> graphSyncedBuffers;
+
+        std::vector<Physical> physical;
+        std::vector<Command> commands;
+        Plan plan;
+        uint64_t transientBytes = 0;
+        auto& pool=m_graphTargets[currentFrame];
+        auto& bufferPool=m_graphBuffers[currentFrame];
+        // Only this slot's retired allocations may be changed after BeginFrame.
+        auto prepare=[&]() -> std::string {
+            graphSyncedBuffers.clear();
+            transientBytes = 0;
+            auto& g=frame->graph;
+            std::vector<State> initial(g.resources().size());
+            for(uint32_t r=0;r<initial.size();++r) {
+                auto& d=g.resources()[r].desc;
+                if(d.source==Source::SceneDepth) { initial[r]=m_depthState; initial[r].layout=Layout::Undefined; }
+                if(d.kind==Kind::Buffer && d.source==Source::External) {
+                    auto* b = static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
+                    if (b && uploadedBuffers.contains(b->GetHandle())) {
+                        initial[r] = { bit(Access::TransferDst), bit(Stage::Fixed), Layout::Undefined };
+                    } else if (auto it=m_bufferStates.find(d.handle); it!=m_bufferStates.end()) {
+                        initial[r]=it->second;
+                    }
+                }
+                if(d.kind==Kind::Image && d.source==Source::External) {
+                    if (auto it=m_textureStates.find(d.handle); it!=m_textureStates.end()) {
+                        initial[r]=it->second;
+                    } else if (auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}))) {
+                        initial[r].layout = fromVkLayout(tex->GetLayout());
+                    }
+                }
+            }
+            plan=g.compile(extent.width,extent.height,initial);
+            if(!plan) return plan.error;
+            physical.assign(initial.size(),{});
+            commands.clear();
+            for(auto& n:g.nodes()) commands.push_back(n.command);
+            uint32_t targets=0,buffers=0;
+            uint64_t bytes=0;
+            const uint32_t perSlot=m_transientStoragePerSlot;
+            for(uint32_t r=0;r<initial.size();++r) {
+                auto& p=physical[r]; auto& d=g.resources()[r].desc; auto& life=plan.lifetimes[r];
+                if(life.first==Invalid) continue;
+                if(d.kind==Kind::Buffer) {
+                    auto usage=bufferUsage(life.usages);
+                    if(d.source==Source::External) {
+                        p.buffer=static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
+                        if (p.buffer && uploadedBuffers.contains(p.buffer->GetHandle()))
+                            graphSyncedBuffers.insert(p.buffer->GetHandle());
+                    } else {
+                        if(d.bytes>256ull*1024*1024-bytes) return "transient memory budget exceeded";
+                        bytes+=d.bytes;
+                        if(bufferPool.size()==buffers) bufferPool.emplace_back();
+                        auto& entry=bufferPool[buffers++];
+                        usage|=BufferUsage::ShaderDeviceAddress;
+                        if(entry.buffer && (entry.buffer->GetSize()!=d.bytes || entry.buffer->GetUsage()!=usage)) {DestroyBuffer(entry.buffer); entry.buffer=nullptr;}
+                        if(!entry.buffer) entry.buffer=static_cast<VulkanBuffer*>(CreateBuffer({.size=d.bytes,.usage=usage}));
+                        entry.lastUsedFrame = m_graphFrameCounter;
+                        p.buffer=entry.buffer;
+                    }
+                    if(!p.buffer || (p.buffer->GetUsage() & usage)!=usage || (d.bytes && p.buffer->GetSize()!=d.bytes))
+                        return g.resources()[r].name + ": unavailable or incompatible buffer";
+                } else if(d.source==Source::Swapchain) {
+                    p.image=m_swapchain.GetImages()[imageIndex]; p.view=*m_swapchain.GetImageViews()[imageIndex]; p.format=m_swapchain.GetFormat();
+                } else if(d.source==Source::SceneDepth) {
+                    if((life.usages & bit(Access::Sample)) && !m_depthSampleable) return "scene depth sampling unavailable";
+                    p.image=m_depthImage; p.view=*m_depthImageView; p.format=m_depthFormat; p.sampled=m_bindlessCapacity-1;
+                } else if(d.source==Source::External) {
+                    auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}));
+                    if (!tex || tex->GetWidth() != life.width || tex->GetHeight() != life.height)
+                        return g.resources()[r].name + ": unavailable or incompatible external texture";
+                    p.texture = tex;
+                    p.image = tex->GetHandle();
+                    p.view = tex->GetImageView();
+                    p.format = tex->GetVkFormat();
+                    p.sampled = TextureHandle{d.handle}.GetIndex();
+                    if (auto it = m_persistentStorageSlots.find(tex); it != m_persistentStorageSlots.end())
+                        p.storage = it->second;
+                    const uint32_t storageMask = bit(Access::StorageRead) | bit(Access::StorageWrite) | bit(Access::StorageReadWrite);
+                    if ((life.usages & storageMask) && p.storage == Invalid)
+                        return g.resources()[r].name + ": persistent storage descriptor unavailable";
+                } else if(d.source==Source::Transient) {
+                    if(targets>=perSlot || d.format!=Format::RGBA16F) return "transient image format or descriptor capacity unavailable";
+                    uint64_t pixels=uint64_t(life.width)*life.height;
+                    if(pixels>(256ull*1024*1024-bytes)/8) return "transient memory budget exceeded";
+                    bytes+=pixels*8;
+                    if(pool.size()==targets) pool.emplace_back();
+                    auto& target=pool[targets];
+                    if(target.texture && (target.texture->GetWidth()!=life.width || target.texture->GetHeight()!=life.height || target.usages!=life.usages)) {
+                        DestroyTexture(target.texture); target.texture=nullptr;
+                    }
+                    uint32_t slot=currentFrame*perSlot+targets++;
+                    p.storage=slot; p.sampled=GetBindlessCapacity()+slot;
+                    if(!target.texture) {
+                        auto desc=ImageDesc::StorageTarget(life.width,life.height);
+                        auto features=m_physicaldevice.Get().getFormatProperties(vk::Format::eR16G16B16A16Sfloat).optimalTilingFeatures;
+                        auto required=vk::FormatFeatureFlagBits::eStorageImage|vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+                        if(life.usages & bit(Access::Color)) {
+                            desc.usage=desc.usage | ImageUsage::ColorAttachment;
+                            required |= vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend;
+                        }
+                        if(life.usages & bit(Access::TransferSrc)) desc.usage=desc.usage | ImageUsage::CopySrc;
+                        if((features & required)!=required) return "RGBA16F filtered storage unavailable";
+                        target.texture=static_cast<VulkanTexture*>(CreateTexture(desc));
+                        if(!target.texture) return "transient image allocation failed";
+                        target.usages=life.usages;
+                        vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
+                        vk::WriteDescriptorSet writes[]={
+                            {*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image},
+                            {*m_bindlessDescriptorSet,3,p.storage,1,vk::DescriptorType::eStorageImage,&image}};
+                        m_device.Get().updateDescriptorSets(writes,nullptr);
+                    }
+                    target.lastUsedFrame = m_graphFrameCounter;
+                    p.texture=target.texture; p.image=target.texture->GetHandle(); p.view=target.texture->GetImageView(); p.format=target.texture->GetVkFormat();
+                } else return "unsupported image import";
+            }
+            transientBytes = bytes;
+            constexpr uint64_t kIdleTrimFrames = 8;
+            while(pool.size()>targets && m_graphFrameCounter > pool.back().lastUsedFrame + kIdleTrimFrames) {
+                DestroyTexture(pool.back().texture); pool.pop_back();
+            }
+            while(bufferPool.size()>buffers && m_graphFrameCounter > bufferPool.back().lastUsedFrame + kIdleTrimFrames) {
+                DestroyBuffer(bufferPool.back().buffer); bufferPool.pop_back();
+            }
+            for(const auto& step:plan.steps) for(auto id:step.passes) {
+                const auto& node=g.nodes()[id]; auto& c=commands[id];
+                auto compatible=[&](VulkanGraphicsPipeline* pipe){
+                    return pipe->compatible(step.color.resource==Invalid ? vk::Format::eUndefined : physical[step.color.resource].format,
+                        step.depth.resource==Invalid ? vk::Format::eUndefined : physical[step.depth.resource].format,step.depth.readOnly);
+                };
+                if(c.op==Op::DrawList) {
+                    for(auto& packet:frame->drawPackets) {
+                        auto list=RHI::GetRenderPassFromSortKey(packet.sortKey);
+                        if(list<c.first || list>c.last) continue;
+                        auto* pipe=impl.pipelineRegistry.GetBackendResourceByIndex(RHI::GetPipelineIdFromSortKey(packet.sortKey));
+                        if(pipe && !pipe->IsCompute() && !compatible(static_cast<VulkanGraphicsPipeline*>(pipe))) return "incompatible draw pipeline in " + node.name;
+                    }
+                }
+                if(c.op==Op::FullscreenTriangle || c.op==Op::Dispatch) {
+                    auto* pipe=impl.pipelineRegistry.GetBackendResource(c.pipeline);
+                    if(!pipe || pipe->IsCompute()!=(c.op==Op::Dispatch)) return node.name + ": unavailable pipeline";
+                    if(pipe->IsCompute()) {
+                        if(static_cast<VulkanComputePipeline*>(pipe)->GetPushConstantSize()<c.constantSize) return node.name + ": compute layout mismatch";
+                    } else {
+                        auto* gp=static_cast<VulkanGraphicsPipeline*>(pipe);
+                        if(!compatible(gp) || gp->GetPushConstantSize()<c.constantSize) return node.name + ": graphics layout mismatch";
+                        for(auto& patch:node.patches) {
+                            auto stage=patch.stage==Stage::Vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment;
+                            if(!(gp->GetPushConstantStages() & stage)) return node.name + ": unavailable push constant stage";
+                        }
+                    }
+                    for(auto& patch:node.patches) {
+                        auto& p=physical[patch.value.resource]; auto& l=plan.lifetimes[patch.value.resource];
+                        uint32_t value=0;
+                        switch(patch.binding) {
+                        case Binding::Address: {
+                            auto addr=p.buffer->GetDeviceAddress();
+                            if(!addr) return node.name + ": missing device address";
+                            std::memcpy(c.constants.data()+patch.offset,&addr,sizeof(addr)); continue;
+                        }
+                        case Binding::SampledIndex: value=p.sampled; break;
+                        case Binding::StorageIndex: value=p.storage; break;
+                        case Binding::Width: value=l.width; break;
+                        case Binding::Height: value=l.height; break;
+                        }
+                        if(value==Invalid) return node.name + ": missing descriptor";
+                        std::memcpy(c.constants.data()+patch.offset,&value,sizeof(value));
+                    }
+                    if(c.covering.resource!=Invalid) {
+                        auto& life=plan.lifetimes[c.covering.resource];
+                        c.groups={1+(life.width-1)/c.localSize[0],1+(life.height-1)/c.localSize[1],1};
+                    }
+                }
+                if(c.op==Op::FillBuffer && (node.uses.size()!=1 || node.uses[0].access!=Access::TransferDst ||
+                    !physical[node.uses[0].value.resource].buffer)) return node.name + ": invalid fill";
+                if(c.op==Op::Copy) {
+                    if(node.uses.size()!=2 || node.uses[0].access!=Access::TransferSrc || node.uses[1].access!=Access::TransferDst) return node.name + ": invalid copy";
+                    auto* src=physical[node.uses[0].value.resource].buffer; auto* dst=physical[node.uses[1].value.resource].buffer;
+                    if(!src || !dst || src->GetSize()!=dst->GetSize()) return node.name + ": incompatible copy";
+                }
+            }
+            return {};
+        };
+        if(auto error=prepare();!error.empty()) {
+            ZERO_CORE_ERROR("Render graph rejected: {}",error);
+            impl.rgFallbackCount.fetch_add(1, std::memory_order_relaxed);
+            empty.Clear(); frame=&empty;
+            finishGraph(empty,false);
+            if(auto fallback=prepare();!fallback.empty()) throw std::runtime_error(fallback);
+        }
+        uint32_t totalScopes = 0, totalBarriers = 0;
+        for (const auto& s : plan.steps) {
+            if (s.rendering) ++totalScopes;
+            totalBarriers += static_cast<uint32_t>(s.barriers.size());
+        }
+        impl.rgLastScopeCount.store(totalScopes, std::memory_order_relaxed);
+        impl.rgLastBarrierCount.store(totalBarriers, std::memory_order_relaxed);
+        impl.rgLastTransientBytes.store(transientBytes, std::memory_order_relaxed);
+        uint64_t peak = impl.rgPeakTransientBytes.load(std::memory_order_relaxed);
+        while (transientBytes > peak && !impl.rgPeakTransientBytes.compare_exchange_weak(peak, transientBytes, std::memory_order_relaxed)) {}
+
+        m_recordedCapture=false;
+        auto& cmd=m_commandcontext.GetCommandBuffers()[currentFrame];
+        cmd.begin(vk::CommandBufferBeginInfo{});
+#ifdef ZERO_ENABLE_PROFILING
+        m_gpuProfiler.BeginCommandBuffer(currentFrame,cmd);
+        m_gpuProfiler.BeginZone(currentFrame,cmd,"GPU::Frame");
+#endif
+        recordPendingTransfers(cmd, graphSyncedBuffers);
+        auto& graph=frame->graph;
+        uint32_t scopeIndex = 0;
+        for(auto& step:plan.steps) {
+            barriers(cmd,step,physical);
+            if(step.rendering) {
+                auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true);
+                const auto& size=plan.lifetimes[step.color.resource!=Invalid ? step.color.resource : step.depth.resource];
+                vk::Rect2D rect{{0,0},{size.width,size.height}};
+                vk::RenderingInfo info{}; info.renderArea=rect; info.layerCount=1;
+                if(color.imageView) info.setColorAttachments(color);
+                if(depth.imageView) info.pDepthAttachment=&depth;
+#ifdef ZERO_ENABLE_PROFILING
+                const char* scopeName = totalScopes <= 1 ? "MainRenderPass"
+                    : (scopeIndex == 0 ? "GraphicsPassA" : (scopeIndex == 1 ? "GraphicsPassB" : "GraphicsPassN"));
+                m_gpuProfiler.BeginZone(currentFrame,cmd,scopeName);
+#endif
+                ++scopeIndex;
+                cmd.beginRendering(info);
+                cmd.setViewport(0,vk::Viewport(0,0,float(size.width),float(size.height),0,1));
+                cmd.setScissor(0,rect);
+            }
+            for(auto id:step.passes) {
+                const auto& c=commands[id]; const auto& n=graph.nodes()[id];
+                switch(c.op) {
+                case Op::DrawList: recordDrawList(cmd,frame,c.first,c.last); break;
+                case Op::NativeUI: case Op::ImGui: recordUI(cmd,frame,c.op); break;
+                case Op::FullscreenTriangle: {
+                    auto* p=static_cast<VulkanGraphicsPipeline*>(impl.pipelineRegistry.GetBackendResource(c.pipeline));
+                    cmd.bindPipeline(vk::PipelineBindPoint::eGraphics,*p->GetPipeline());
+                    cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*p->GetPipelineLayout(),0,*m_bindlessDescriptorSet,nullptr);
+                    if(c.constantSize) cmd.pushConstants(*p->GetPipelineLayout(),p->GetPushConstantStages(),0,vk::ArrayProxy<const uint8_t>(c.constantSize,c.constants.data()));
+                    cmd.draw(3,1,0,0); break;
+                }
+                case Op::Dispatch: {
+                    RHI::ComputeDispatch dispatch{}; dispatch.pipeline=c.pipeline;
+                    dispatch.groupCountX=c.groups[0]; dispatch.groupCountY=c.groups[1]; dispatch.groupCountZ=c.groups[2];
+                    dispatch.pushConstantSize=c.constantSize; std::memcpy(dispatch.pushConstants,c.constants.data(),c.constantSize);
+                    executeComputeDispatches(cmd,{&dispatch,1},n.name.c_str()); break;
+                }
+                case Op::FillBuffer: cmd.fillBuffer(physical[n.uses[0].value.resource].buffer->GetHandle(),0,VK_WHOLE_SIZE,c.fillValue); break;
+                case Op::Copy: {
+                    auto* src=physical[n.uses[0].value.resource].buffer; auto* dst=physical[n.uses[1].value.resource].buffer;
+                    cmd.copyBuffer(src->GetHandle(),dst->GetHandle(),vk::BufferCopy(0,0,src->GetSize())); break;
+                }
+                case Op::LegacyPre: {
+                    if(frame->gpuDriven.enabled && frame->gpuDriven.countBuffer.IsValid()) {
+                        auto* b=static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(frame->gpuDriven.countBuffer));
+                        if(b) {
+                            cmd.fillBuffer(b->GetHandle(),0,sizeof(uint32_t),0);
+                            vk::MemoryBarrier2 fill{PS::eTransfer,VA::eTransferWrite,PS::eComputeShader,VA::eShaderStorageRead|VA::eShaderStorageWrite};
+                            cmd.pipelineBarrier2(vk::DependencyInfo{}.setMemoryBarriers(fill));
+                        }
+                    }
+                    executeComputeDispatches(cmd,frame->preComputeDispatches,"Pre"); break;
+                }
+                case Op::LegacyPost: executeComputeDispatches(cmd,frame->postComputeDispatches,"Post"); break;
+                case Op::Capture: {
+                    vk::BufferImageCopy copy{};
+                    copy.imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1};
+                    copy.imageExtent=vk::Extent3D(extent.width,extent.height,1);
+                    cmd.copyImageToBuffer(m_swapchain.GetImages()[imageIndex],vk::ImageLayout::eTransferSrcOptimal,m_captureBuffer.buffer,copy);
+                    vk::MemoryBarrier2 host{PS::eTransfer,VA::eTransferWrite,PS::eHost,VA::eHostRead};
+                    cmd.pipelineBarrier2(vk::DependencyInfo{}.setMemoryBarriers(host));
+                    m_captureBuffer.format=m_swapchain.GetFormat(); m_recordedCapture=true; break;
+                }
+                case Op::Present: case Op::Export: break;
+                }
+            }
+            if(step.rendering) {
+                cmd.endRendering();
+#ifdef ZERO_ENABLE_PROFILING
+                m_gpuProfiler.EndZone(currentFrame,cmd);
+#endif
+            }
+        }
+#ifdef ZERO_ENABLE_PROFILING
+        m_gpuProfiler.EndZone(currentFrame,cmd);
+        if(m_tracyVkCtx) TracyVkCollect(m_tracyVkCtx,*cmd);
+#endif
+        cmd.end();
+        for(uint32_t r=0;r<physical.size();++r) {
+            auto& d=graph.resources()[r].desc;
+            if(d.source==Source::SceneDepth) m_nextDepthState=plan.finalStates[r];
+            if(d.kind==Kind::Buffer && d.source==Source::External && plan.lifetimes[r].first!=Invalid)
+                m_nextBufferStates[d.handle]=plan.finalStates[r];
+            if(d.kind==Kind::Image && d.source==Source::External && plan.lifetimes[r].first!=Invalid) {
+                m_nextTextureStates[d.handle]=plan.finalStates[r];
+                if(physical[r].texture)
+                    m_nextTextureLayouts.emplace_back(physical[r].texture, imageLayout(plan.finalStates[r].layout));
+            }
+        }
+    }
+}
