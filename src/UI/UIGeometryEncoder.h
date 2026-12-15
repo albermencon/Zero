@@ -2,6 +2,7 @@
 #include <Engine/UI/UIFrame.h>
 #include <Engine/UI/UITypes.h>
 #include <Engine/UI/UIBuilder.h>
+#include "UI/UIFontSystem.h"
 #include "clay.h"
 #include <vector>
 
@@ -27,6 +28,8 @@ namespace Zero
                            float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
         void AddLine(UIVec2 a, UIVec2 b, float thickness, UIColor color);
 
+        [[nodiscard]] size_t GlyphRunScratchCapacity() const noexcept { return m_glyphRunScratch.quads.capacity(); }
+
     private:
         void PushScissor(const Clay_BoundingBox& bb, bool clipH, bool clipV);
         void PopScissor();
@@ -46,5 +49,6 @@ namespace Zero
         std::vector<UIScissorRect> m_clipStack;
         std::vector<UIVec2> m_scratchOuter;
         std::vector<UIVec2> m_scratchInner;
+        UIGlyphRun m_glyphRunScratch;
     };
 }

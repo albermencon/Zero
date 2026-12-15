@@ -39,6 +39,8 @@ namespace Zero
         uint64_t glyphCacheMisses = 0;
         uint32_t atlasEvictions = 0;
         uint32_t atlasExhaustions = 0;
+        size_t logicalMetricCacheCount = 0;
+        size_t atlasGlyphCacheCount = 0;
     };
 
     class UIFontSystem

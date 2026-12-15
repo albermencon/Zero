@@ -143,6 +143,7 @@ namespace Zero
         struct LogicalGlyphMetric
         {
             float advance = 0.0f;
+            uint64_t lastUsedTick = 0;
         };
 
         struct GlyphCacheKey
@@ -174,7 +175,7 @@ namespace Zero
         struct AtlasGlyphEntry
         {
             GlyphCacheKey key{};
-            uint32_t pageIndex = 0;
+            uint32_t pageIndex = UINT32_MAX;
             TextureHandle texture{};
             float u0 = 0.0f;
             float v0 = 0.0f;
@@ -184,6 +185,8 @@ namespace Zero
             float heightLogical = 0.0f;
             float bearingXLogical = 0.0f;
             float bearingYLogical = 0.0f;
+            uint64_t lastUsedTick = 0;
+            uint64_t lastUsedGeneration = 0;
             bool hasBitmap = false;
         };
 
@@ -211,6 +214,9 @@ namespace Zero
 
     struct UIFontSystem::Impl
     {
+        static constexpr size_t kMaxLogicalMetrics = 4096;
+        static constexpr size_t kMaxEmptyGlyphEntries = 2048;
+
         FT_Library ftLibrary = nullptr;
         uint32_t atlasPageWidth = 512;
         uint32_t atlasPageHeight = 512;
@@ -219,12 +225,17 @@ namespace Zero
         uint16_t rasterScaleQ100 = 100;
         uint64_t currentGeneration = 0;
         uint64_t fontStateRevision = 1;
+        uint64_t metricAccessTick = 0;
+        uint64_t glyphAccessTick = 0;
+        size_t emptyGlyphCount = 0;
         bool defaultPrewarmed = false;
 
         std::vector<FontFaceRecord> faces;
         std::unordered_map<LogicalMetricKey, LogicalGlyphMetric, LogicalMetricKeyHash> logicalMetrics;
         std::unordered_map<GlyphCacheKey, AtlasGlyphEntry, GlyphCacheKeyHash> atlasGlyphs;
         std::vector<AtlasPage> atlasPages;
+        std::vector<uint64_t> scratchEvictTicks;
+        std::vector<uint8_t> scratchRgba;
 
         UIFontSystemStats stats{};
 
@@ -259,6 +270,9 @@ namespace Zero
             atlasPages.clear();
             atlasGlyphs.clear();
             logicalMetrics.clear();
+            scratchEvictTicks.clear();
+            scratchRgba.clear();
+            emptyGlyphCount = 0;
 
             for (FontFaceRecord& f : faces)
             {
@@ -373,11 +387,78 @@ namespace Zero
                 outLineHeight = static_cast<float>(logicalPx);
         }
 
+        void EvictStaleLogicalMetrics()
+        {
+            if (logicalMetrics.empty())
+                return;
+
+            scratchEvictTicks.clear();
+            scratchEvictTicks.reserve(logicalMetrics.size());
+            for (const auto& [k, v] : logicalMetrics)
+                scratchEvictTicks.push_back(v.lastUsedTick);
+
+            const size_t mid = scratchEvictTicks.size() / 2;
+            std::nth_element(scratchEvictTicks.begin(),
+                             scratchEvictTicks.begin() + static_cast<ptrdiff_t>(mid),
+                             scratchEvictTicks.end());
+            const uint64_t cutoffTick = scratchEvictTicks[mid];
+
+            for (auto it = logicalMetrics.begin(); it != logicalMetrics.end(); )
+            {
+                if (it->second.lastUsedTick <= cutoffTick)
+                    it = logicalMetrics.erase(it);
+                else
+                    ++it;
+            }
+        }
+
+        void EvictOldestEmptyGlyphs()
+        {
+            if (emptyGlyphCount == 0)
+                return;
+
+            scratchEvictTicks.clear();
+            scratchEvictTicks.reserve(emptyGlyphCount);
+            for (const auto& [k, v] : atlasGlyphs)
+            {
+                if (!v.hasBitmap)
+                    scratchEvictTicks.push_back(v.lastUsedTick);
+            }
+            if (scratchEvictTicks.empty())
+            {
+                emptyGlyphCount = 0;
+                return;
+            }
+
+            const size_t mid = scratchEvictTicks.size() / 2;
+            std::nth_element(scratchEvictTicks.begin(),
+                             scratchEvictTicks.begin() + static_cast<ptrdiff_t>(mid),
+                             scratchEvictTicks.end());
+            const uint64_t cutoffTick = scratchEvictTicks[mid];
+
+            for (auto it = atlasGlyphs.begin(); it != atlasGlyphs.end(); )
+            {
+                if (!it->second.hasBitmap && it->second.lastUsedTick <= cutoffTick)
+                {
+                    it = atlasGlyphs.erase(it);
+                    if (emptyGlyphCount > 0)
+                        --emptyGlyphCount;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+
         float GetLogicalAdvance(const ResolvedGlyph& g, uint16_t fontSize)
         {
             const LogicalMetricKey key{ g.fontId, g.faceVersion, g.glyphIndex, fontSize };
             if (auto it = logicalMetrics.find(key); it != logicalMetrics.end())
+            {
+                it->second.lastUsedTick = ++metricAccessTick;
                 return it->second.advance;
+            }
 
             FT_Set_Pixel_Sizes(g.ftFace, 0, std::max<uint32_t>(1u, fontSize));
             float adv = 0.0f;
@@ -385,7 +466,9 @@ namespace Zero
             {
                 adv = static_cast<float>(g.ftFace->glyph->linearHoriAdvance) / 65536.0f;
             }
-            logicalMetrics.emplace(key, LogicalGlyphMetric{ adv });
+            if (logicalMetrics.size() >= kMaxLogicalMetrics)
+                EvictStaleLogicalMetrics();
+            logicalMetrics.emplace(key, LogicalGlyphMetric{ adv, ++metricAccessTick });
             return adv;
         }
 
@@ -427,12 +510,24 @@ namespace Zero
                 return false;
 
             AtlasPage& victim = atlasPages[oldestIdx];
+            const bool pruneOldEmpty = currentGeneration > MAX_FRAMES_IN_FLIGHT;
+            const uint64_t staleGenCutoff = pruneOldEmpty ? (currentGeneration - MAX_FRAMES_IN_FLIGHT) : 0;
             for (auto it = atlasGlyphs.begin(); it != atlasGlyphs.end(); )
             {
-                if (it->second.pageIndex == oldestIdx)
+                if (it->second.hasBitmap && it->second.pageIndex == oldestIdx)
+                {
                     it = atlasGlyphs.erase(it);
+                }
+                else if (!it->second.hasBitmap && pruneOldEmpty && it->second.lastUsedGeneration < staleGenCutoff)
+                {
+                    it = atlasGlyphs.erase(it);
+                    if (emptyGlyphCount > 0)
+                        --emptyGlyphCount;
+                }
                 else
+                {
                     ++it;
+                }
             }
 
             if (victim.handle.IsValid())
@@ -478,17 +573,17 @@ namespace Zero
             }
 
             // Clear page deterministically to white RGB + zero alpha so linear-sampled gutters are clean
-            std::vector<uint8_t> clearBytes(static_cast<size_t>(pageBytes), 0);
-            for (size_t i = 0; i < clearBytes.size(); i += 4)
+            scratchRgba.resize(static_cast<size_t>(pageBytes));
+            for (size_t i = 0; i < scratchRgba.size(); i += 4)
             {
-                clearBytes[i + 0] = 255;
-                clearBytes[i + 1] = 255;
-                clearBytes[i + 2] = 255;
-                clearBytes[i + 3] = 0;
+                scratchRgba[i + 0] = 255;
+                scratchRgba[i + 1] = 255;
+                scratchRgba[i + 2] = 255;
+                scratchRgba[i + 3] = 0;
             }
             TextureUpdate clearUpd{};
-            clearUpd.data = clearBytes.data();
-            clearUpd.dataSize = clearBytes.size();
+            clearUpd.data = scratchRgba.data();
+            clearUpd.dataSize = scratchRgba.size();
             clearUpd.width = atlasPageWidth;
             clearUpd.height = atlasPageHeight;
             RenderInterface::Get().UpdateTexture(tex, clearUpd);
@@ -575,6 +670,8 @@ namespace Zero
 
             if (auto it = atlasGlyphs.find(key); it != atlasGlyphs.end())
             {
+                it->second.lastUsedTick = ++glyphAccessTick;
+                it->second.lastUsedGeneration = currentGeneration;
                 if (it->second.hasBitmap && it->second.pageIndex < atlasPages.size())
                     atlasPages[it->second.pageIndex].lastUsedGeneration = currentGeneration;
                 ++stats.glyphCacheHits;
@@ -607,7 +704,8 @@ namespace Zero
 
                 AtlasPage& page = atlasPages[pageIdx];
 
-                std::vector<uint8_t> rgba(static_cast<size_t>(bmp.width) * bmp.rows * 4, 255);
+                const size_t rgbaSize = static_cast<size_t>(bmp.width) * bmp.rows * 4;
+                scratchRgba.assign(rgbaSize, 255);
                 const int absPitch = std::abs(bmp.pitch);
                 for (uint32_t row = 0; row < bmp.rows; ++row)
                 {
@@ -625,13 +723,13 @@ namespace Zero
                         {
                             cov = ((srcRow[col >> 3] >> (7 - (col & 7))) & 1u) ? 255 : 0;
                         }
-                        rgba[(static_cast<size_t>(row) * bmp.width + col) * 4 + 3] = cov;
+                        scratchRgba[(static_cast<size_t>(row) * bmp.width + col) * 4 + 3] = cov;
                     }
                 }
 
                 TextureUpdate upd{};
-                upd.data = rgba.data();
-                upd.dataSize = rgba.size();
+                upd.data = scratchRgba.data();
+                upd.dataSize = rgbaSize;
                 upd.dstX = dstX;
                 upd.dstY = dstY;
                 upd.width = bmp.width;
@@ -646,7 +744,17 @@ namespace Zero
                 entry.u1 = static_cast<float>(dstX + bmp.width) / static_cast<float>(page.width);
                 entry.v1 = static_cast<float>(dstY + bmp.rows) / static_cast<float>(page.height);
             }
+            else
+            {
+                entry.hasBitmap = false;
+                entry.pageIndex = UINT32_MAX;
+                if (emptyGlyphCount >= kMaxEmptyGlyphEntries)
+                    EvictOldestEmptyGlyphs();
+                ++emptyGlyphCount;
+            }
 
+            entry.lastUsedTick = ++glyphAccessTick;
+            entry.lastUsedGeneration = currentGeneration;
             auto [insertedIt, _] = atlasGlyphs.emplace(key, entry);
             return &insertedIt->second;
         }
@@ -833,6 +941,8 @@ namespace Zero
         }
         s.atlasPageCount = livePages;
         s.atlasMemoryBytes = liveBytes;
+        s.logicalMetricCacheCount = m_impl->logicalMetrics.size();
+        s.atlasGlyphCacheCount = m_impl->atlasGlyphs.size();
         return s;
     }
 

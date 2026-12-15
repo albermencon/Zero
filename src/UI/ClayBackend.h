@@ -18,9 +18,15 @@ namespace Zero
     {
     public:
         static constexpr size_t SlabSize = 16 * 1024;
+        static constexpr size_t MaxRetainedSlabs = 4;
 
         void Reset() noexcept
         {
+            if (m_slabs.size() > MaxRetainedSlabs)
+            {
+                m_slabs.resize(MaxRetainedSlabs);
+                m_slabCapacities.resize(MaxRetainedSlabs);
+            }
             m_slabIndex = 0;
             m_offset = 0;
         }
@@ -30,25 +36,41 @@ namespace Zero
             if (size == 0)
                 return nullptr;
 
+            if (alignment == 0)
+                alignment = 1;
             const size_t alignMask = alignment - 1;
             if (m_slabs.empty())
                 AddSlab(std::max(SlabSize, size + alignment));
 
-            size_t aligned = (m_offset + alignMask) & ~alignMask;
+            auto alignOffsetInSlab = [&](size_t slabIdx, size_t rawOffset) noexcept -> size_t {
+                const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(m_slabs[slabIdx].get());
+                const uintptr_t alignedAddr = (baseAddr + rawOffset + alignMask) & ~alignMask;
+                return static_cast<size_t>(alignedAddr - baseAddr);
+            };
+
+            size_t aligned = alignOffsetInSlab(m_slabIndex, m_offset);
             if (aligned + size > m_slabCapacities[m_slabIndex])
             {
-                if (m_slabIndex + 1 < m_slabs.size() && size + alignment <= m_slabCapacities[m_slabIndex + 1])
+                bool reused = false;
+                for (size_t next = m_slabIndex + 1; next < m_slabs.size(); ++next)
                 {
-                    ++m_slabIndex;
-                    m_offset = 0;
-                    aligned = 0;
+                    const size_t nextAligned = alignOffsetInSlab(next, 0);
+                    if (nextAligned + size <= m_slabCapacities[next])
+                    {
+                        m_slabIndex = next;
+                        m_offset = 0;
+                        aligned = nextAligned;
+                        reused = true;
+                        break;
+                    }
                 }
-                else
+
+                if (!reused)
                 {
                     AddSlab(std::max(SlabSize, size + alignment));
                     m_slabIndex = m_slabs.size() - 1;
                     m_offset = 0;
-                    aligned = 0;
+                    aligned = alignOffsetInSlab(m_slabIndex, 0);
                 }
             }
 
@@ -56,6 +78,8 @@ namespace Zero
             m_offset = aligned + size;
             return ptr;
         }
+
+        [[nodiscard]] size_t SlabCount() const noexcept { return m_slabs.size(); }
 
         Clay_String StoreString(std::string_view sv)
         {

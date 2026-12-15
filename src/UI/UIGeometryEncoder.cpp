@@ -684,11 +684,10 @@ namespace Zero
         style.letterSpacing = text.letterSpacing;
         style.lineHeight = text.lineHeight;
 
-        UIGlyphRun run;
         const std::string_view slice(text.stringContents.chars, static_cast<size_t>(text.stringContents.length));
-        fontSystem->BuildGlyphRun(slice, style, true, run);
+        fontSystem->BuildGlyphRun(slice, style, true, m_glyphRunScratch);
 
-        for (const UIGlyphQuad& q : run.quads)
+        for (const UIGlyphQuad& q : m_glyphRunScratch.quads)
         {
             if (q.width <= 0.0f || q.height <= 0.0f || !q.atlasTexture.IsValid())
                 continue;
