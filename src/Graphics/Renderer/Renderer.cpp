@@ -324,6 +324,7 @@ namespace Zero
 			m_backend->SwapBuffers();
 #endif
 
+            if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
 			AdvanceRetiredTextureSubmits(true);
 			Thread::Yield();
 			m_queue.FrameConsumed();

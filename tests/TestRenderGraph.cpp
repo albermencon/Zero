@@ -1,0 +1,381 @@
+#include <doctest.h>
+#include <Engine/Graphics/FrameData.h>
+#include <algorithm>
+#include <string>
+
+using namespace Zero::RG;
+
+TEST_CASE("RenderGraph - sort keys preserve Sky pass and ordering") {
+    using namespace Zero::RHI;
+    const RenderPass passes[] = {
+        RenderPass::DepthPrepass, RenderPass::Opaque, RenderPass::Sky,
+        RenderPass::Transparent, RenderPass::UI
+    };
+    DrawSortKey prev = 0;
+    bool hasPrev = false;
+    for (auto pass : passes) {
+        const uint16_t pipeId = 0x123u;
+        const DrawSortKey key = CreateSortKey(pass, 1u, pipeId, 7u, 0.25f);
+        CHECK(GetRenderPassFromSortKey(key) == pass);
+        CHECK(GetPipelineIdFromSortKey(key) == pipeId);
+        if (hasPrev) CHECK(prev < key);
+        prev = key;
+        hasPrev = true;
+    }
+    // Transparent sorts back-to-front (farther depth has smaller key)
+    const DrawSortKey nearKey = CreateSortKey(RenderPass::Transparent, 0u, 1u, 0u, 0.2f);
+    const DrawSortKey farKey  = CreateSortKey(RenderPass::Transparent, 0u, 1u, 0u, 0.8f);
+    CHECK(farKey < nearKey);
+    // Sky uses opaque-style ascending depth encoding
+    const DrawSortKey skyNear = CreateSortKey(RenderPass::Sky, 0u, 1u, 0u, 0.2f);
+    const DrawSortKey skyFar  = CreateSortKey(RenderPass::Sky, 0u, 1u, 0u, 0.8f);
+    CHECK(skyNear < skyFar);
+}
+
+TEST_CASE("RenderGraph - clear, split, cull and compose independent depth effects") {
+    Zero::FrameData frame;
+    auto& g = frame.graph;
+    auto scene = frame.BeginSceneGraph();
+    auto color = scene.color;
+    unsigned effects = 0;
+    SUBCASE("baseline") {}
+    SUBCASE("two effects") { effects = 2; }
+    for (unsigned i = 0; i < effects + 1; ++i) {
+        auto mask = g.image("Mask", {.extent = {.divisor = 2}});
+        auto ray = g.add("Read depth", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 4});
+        g.read(ray, scene.depth, Access::Sample, Stage::Compute);
+        mask = g.write(ray, mask, Access::StorageWrite, Load::Discard, Stage::Compute);
+        g.patch(ray, mask, Binding::StorageIndex, 0, Stage::Compute);
+        g.dispatchCovering(ray, mask, {8, 8, 1});
+        if (i == effects) continue;
+        auto blend = g.add("Blend", {.op = Op::FullscreenTriangle, .pipeline = {1}});
+        g.read(blend, mask, Access::Sample, Stage::Fragment);
+        g.read(blend, scene.depth, Access::DepthRead);
+        color = g.write(blend, color, Access::Color, Load::Preserve);
+    }
+    auto ui = g.add("UI", {.op = Op::NativeUI});
+    color = g.write(ui, color, Access::Color, Load::Preserve);
+    g.read(ui, scene.depth, Access::DepthRead);
+    g.present(color);
+    auto plan = g.compile(101, 65);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+    CHECK(plan.lifetimes.back().first == Invalid);
+    CHECK(std::ranges::count_if(plan.steps, [](auto& s) { return s.rendering; }) == (effects ? 2 : 1));
+    CHECK(plan.steps.front().depth.store == bool(effects));
+    CHECK(plan.steps.front().color.store);
+    CHECK(plan.steps.front().color.load == Load::Clear);
+    CHECK(g.dump(plan).find("culled Read depth") != std::string::npos);
+    if (effects) {
+        CHECK(plan.lifetimes[2].width == 51);
+        CHECK(plan.lifetimes[2].height == 33);
+        auto& suffix = plan.steps[plan.steps.size() - 2];
+        CHECK(suffix.depth.readOnly);
+        CHECK(suffix.color.load == Load::Preserve);
+        CHECK(suffix.passes.size() == 3);
+    }
+}
+
+TEST_CASE("RenderGraph - fragment-only depth sampling splits without empty dispatch and hoists across B") {
+    Zero::FrameData frame;
+    auto& g = frame.graph;
+    auto scene = frame.BeginSceneGraph();
+    auto color = scene.color;
+
+    SUBCASE("fragment-only soft particles") {
+        auto soft = g.add("Soft particles", {.op = Op::FullscreenTriangle, .pipeline = {2}});
+        g.read(soft, scene.depth, Access::Sample, Stage::Fragment);
+        g.read(soft, scene.depth, Access::DepthRead);
+        color = g.write(soft, color, Access::Color, Load::Preserve);
+        g.present(color);
+
+        auto plan = g.compile(128, 64);
+        REQUIRE_MESSAGE(bool(plan), plan.error);
+        CHECK(std::ranges::count_if(plan.steps, [](auto& s) { return s.rendering; }) == 2);
+        CHECK(std::ranges::count_if(plan.steps, [&](auto& s) {
+            return !s.rendering && !s.passes.empty() && g.nodes()[s.passes[0]].command.op == Op::Dispatch;
+        }) == 0);
+        CHECK(plan.steps[0].depth.store);
+        CHECK(plan.steps[1].depth.readOnly);
+        bool sawDepthTransition = false;
+        for (const auto& b : plan.steps[1].barriers) {
+            if (b.resource == scene.depth.resource) {
+                sawDepthTransition = true;
+                CHECK(b.before.layout == Layout::Depth);
+                CHECK(b.after.layout == Layout::DepthReadOnly);
+                CHECK((b.after.stages & bit(Stage::Fragment)) != 0);
+                CHECK((b.after.accesses & bit(Access::Sample)) != 0);
+                CHECK((b.after.accesses & bit(Access::DepthRead)) != 0);
+            }
+        }
+        CHECK(sawDepthTransition);
+    }
+
+    SUBCASE("cloud compute + cloud blend + fragment depth-sampling soft particles share one B scope") {
+        auto clouds = g.image("Clouds", {.extent = {.divisor = 2}});
+        auto ray = g.add("Cloud raymarch", {.op = Op::Dispatch, .pipeline = {1}});
+        g.read(ray, scene.depth, Access::Sample, Stage::Compute);
+        clouds = g.write(ray, clouds, Access::StorageWrite, Load::Discard, Stage::Compute);
+        g.dispatchCovering(ray, clouds, {8, 8, 1});
+
+        auto blend = g.add("Cloud blend", {.op = Op::FullscreenTriangle, .pipeline = {2}});
+        g.read(blend, clouds, Access::Sample, Stage::Fragment);
+        g.read(blend, scene.depth, Access::DepthRead);
+        color = g.write(blend, color, Access::Color, Load::Preserve);
+
+        auto soft = g.add("Soft particles", {.op = Op::FullscreenTriangle, .pipeline = {3}});
+        g.read(soft, scene.depth, Access::Sample, Stage::Fragment);
+        g.read(soft, scene.depth, Access::DepthRead);
+        color = g.write(soft, color, Access::Color, Load::Preserve);
+        g.present(color);
+
+        auto plan = g.compile(128, 64);
+        REQUIRE_MESSAGE(bool(plan), plan.error);
+        // Scope A (opaque) -> Cloud compute -> Scope B (cloud blend + soft particles merged) -> Present
+        CHECK(std::ranges::count_if(plan.steps, [](auto& s) { return s.rendering; }) == 2);
+        auto& scopeB = plan.steps[plan.steps.size() - 2];
+        CHECK(scopeB.rendering);
+        CHECK(scopeB.depth.readOnly);
+        CHECK(scopeB.passes.size() == 2);
+        CHECK(scopeB.passes[0] == blend.index);
+        CHECK(scopeB.passes[1] == soft.index);
+        // The single Depth -> DepthReadOnly transition barrier coalesces Compute, Fragment, and DepthRead.
+        int depthTransitions = 0;
+        bool sawAllDepthConsumers = false;
+        for (const auto& s : plan.steps) {
+            for (const auto& b : s.barriers) {
+                if (b.resource == scene.depth.resource && b.after.layout == Layout::DepthReadOnly) {
+                    ++depthTransitions;
+                    if ((b.after.stages & bit(Stage::Compute)) &&
+                        (b.after.stages & bit(Stage::Fragment)) &&
+                        (b.after.accesses & bit(Access::DepthRead)))
+                        sawAllDepthConsumers = true;
+                }
+            }
+        }
+        CHECK(depthTransitions == 1);
+        CHECK(sawAllDepthConsumers);
+    }
+}
+
+TEST_CASE("RenderGraph - default frame after split frame synchronizes prior depth readers") {
+    // Frame 1: split frame with compute and fragment depth sampling
+    Graph split;
+    auto c1 = split.image("Backbuffer", {.source = Source::Swapchain, .format = Format::Surface});
+    auto d1 = split.image("Scene depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+    auto op1 = split.add("Opaque", {.op = Op::DrawList});
+    c1 = split.write(op1, c1, Access::Color, Load::Clear);
+    d1 = split.write(op1, d1, Access::DepthWrite, Load::Clear);
+    auto comp = split.add("Depth compute", {.op = Op::Dispatch, .pipeline = {1}});
+    split.read(comp, d1, Access::Sample, Stage::Compute);
+    auto tmp = split.write(comp, split.image("Tmp", {}), Access::StorageWrite, Load::Discard, Stage::Compute);
+    auto post = split.add("Post", {.op = Op::FullscreenTriangle, .pipeline = {2}});
+    split.read(post, tmp, Access::Sample, Stage::Fragment);
+    split.read(post, d1, Access::Sample, Stage::Fragment);
+    split.read(post, d1, Access::DepthRead);
+    c1 = split.write(post, c1, Access::Color, Load::Preserve);
+    split.present(c1);
+    auto splitPlan = split.compile(64, 64);
+    REQUIRE_MESSAGE(bool(splitPlan), splitPlan.error);
+
+    // Frame 2: default unsplit frame receiving Frame 1's final depth state (layout Undefined for clear)
+    Graph def;
+    auto c2 = def.image("Backbuffer", {.source = Source::Swapchain, .format = Format::Surface});
+    auto d2 = def.image("Scene depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+    auto op2 = def.add("Opaque", {.op = Op::DrawList});
+    c2 = def.write(op2, c2, Access::Color, Load::Clear);
+    d2 = def.write(op2, d2, Access::DepthWrite, Load::Clear);
+    def.present(c2);
+
+    std::vector<State> initial(def.resources().size());
+    initial[d2.resource] = splitPlan.finalStates[d1.resource];
+    initial[d2.resource].layout = Layout::Undefined;
+    auto defPlan = def.compile(64, 64, initial);
+    REQUIRE_MESSAGE(bool(defPlan), defPlan.error);
+    CHECK(std::ranges::count_if(defPlan.steps, [](auto& s) { return s.rendering; }) == 1);
+    CHECK_FALSE(defPlan.steps[0].depth.store);
+
+    bool foundDepthBarrier = false;
+    for (const auto& b : defPlan.steps[0].barriers) {
+        if (b.resource == d2.resource) {
+            foundDepthBarrier = true;
+            CHECK(b.before.layout == Layout::Undefined);
+            CHECK(b.after.layout == Layout::Depth);
+            CHECK((b.before.stages & bit(Stage::Compute)) != 0);
+            CHECK((b.before.stages & bit(Stage::Fragment)) != 0);
+            CHECK((b.before.accesses & bit(Access::DepthWrite)) != 0);
+            CHECK((b.before.accesses & bit(Access::DepthRead)) != 0);
+        }
+    }
+    CHECK(foundDepthBarrier);
+}
+
+TEST_CASE("RenderGraph - UI-only frame, capture ordering, diamond dependencies and multi-view") {
+    SUBCASE("UI-only with capture before present") {
+        Graph g;
+        auto color = g.image("Backbuffer", {.source = Source::Swapchain, .format = Format::Surface});
+        auto ui = g.add("Native UI", {.op = Op::NativeUI});
+        color = g.write(ui, color, Access::Color, Load::Clear);
+        auto cap = g.add("Capture", {.op = Op::Capture});
+        g.read(cap, color, Access::TransferSrc);
+        g.present(color);
+
+        auto plan = g.compile(64, 64);
+        REQUIRE_MESSAGE(bool(plan), plan.error);
+        REQUIRE(plan.steps.size() == 3);
+        CHECK(plan.steps[0].rendering);
+        CHECK(plan.steps[0].color.load == Load::Clear);
+        CHECK(plan.steps[0].color.store);
+        CHECK(plan.steps[1].passes[0] == cap.index);
+        CHECK(g.nodes()[plan.steps[2].passes[0]].command.op == Op::Present);
+        // TransferSrc -> Present transition on final step
+        REQUIRE(plan.steps[2].barriers.size() == 1);
+        CHECK(plan.steps[2].barriers[0].before.layout == Layout::TransferSrc);
+        CHECK(plan.steps[2].barriers[0].after.layout == Layout::Present);
+    }
+
+    SUBCASE("diamond dependency and export keep both branches live") {
+        Graph g;
+        auto src = g.buffer("Src", {.bytes = 64});
+        auto a = g.add("Produce", {.op = Op::FillBuffer});
+        src = g.write(a, src, Access::TransferDst, Load::Discard);
+
+        auto bOut = g.buffer("Left", {.bytes = 64});
+        auto b = g.add("Left branch", {.op = Op::Dispatch, .pipeline = {1}});
+        g.read(b, src, Access::StorageRead, Stage::Compute);
+        bOut = g.write(b, bOut, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        auto cOut = g.buffer("Right", {.bytes = 64});
+        auto c = g.add("Right branch", {.op = Op::Dispatch, .pipeline = {1}});
+        g.read(c, src, Access::StorageRead, Stage::Compute);
+        cOut = g.write(c, cOut, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        auto dOut = g.buffer("Join", {.bytes = 64});
+        auto d = g.add("Join", {.op = Op::Dispatch, .pipeline = {2}});
+        g.read(d, bOut, Access::StorageRead, Stage::Compute);
+        g.read(d, cOut, Access::StorageRead, Stage::Compute);
+        dOut = g.write(d, dOut, Access::StorageWrite, Load::Discard, Stage::Compute);
+        g.exportBuffer(dOut);
+
+        auto plan = g.compile(16, 16);
+        REQUIRE_MESSAGE(bool(plan), plan.error);
+        CHECK(plan.live[a.index]);
+        CHECK(plan.live[b.index]);
+        CHECK(plan.live[c.index]);
+        CHECK(plan.live[d.index]);
+        // Export does not introduce a synthetic barrier on Join output
+        CHECK(plan.steps.back().barriers.empty());
+        CHECK((plan.finalStates[dOut.resource].accesses & bit(Access::StorageWrite)) != 0);
+    }
+
+    SUBCASE("multiple views with independent depth targets") {
+        Graph g;
+        auto cA = g.image("ViewA color", {.format = Format::RGBA16F, .extent = {64, 64, 1}});
+        auto dA = g.image("ViewA depth", {.format = Format::Depth32, .extent = {64, 64, 1}});
+        auto cB = g.image("ViewB color", {.source = Source::Swapchain, .format = Format::Surface});
+        auto dB = g.image("ViewB depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+
+        auto viewA = g.add("ViewA", {.op = Op::DrawList});
+        cA = g.write(viewA, cA, Access::Color, Load::Clear);
+        dA = g.write(viewA, dA, Access::DepthWrite, Load::Clear);
+
+        auto viewB = g.add("ViewB", {.op = Op::DrawList});
+        g.read(viewB, cA, Access::Sample, Stage::Fragment);
+        cB = g.write(viewB, cB, Access::Color, Load::Clear);
+        dB = g.write(viewB, dB, Access::DepthWrite, Load::Clear);
+        g.present(cB);
+
+        auto plan = g.compile(128, 72);
+        REQUIRE_MESSAGE(bool(plan), plan.error);
+        CHECK(std::ranges::count_if(plan.steps, [](auto& s) { return s.rendering; }) == 2);
+        CHECK(plan.steps[0].color.resource == cA.resource);
+        CHECK(plan.steps[0].color.store);
+        CHECK_FALSE(plan.steps[0].depth.store);
+        CHECK(plan.steps[1].color.resource == cB.resource);
+        CHECK(plan.steps[1].depth.resource == dB.resource);
+        CHECK_FALSE(plan.steps[1].depth.store);
+    }
+}
+
+TEST_CASE("RenderGraph - physical hazards do not retain discarded versions") {
+    Graph g;
+    auto b = g.importBuffer({123});
+    CHECK(b == g.importBuffer({123}));
+    auto dead = g.add("dead", {.op = Op::FillBuffer});
+    auto v1 = g.write(dead, b, Access::TransferDst, Load::Discard);
+    auto fill = g.add("fill", {.op = Op::FillBuffer});
+    auto v2 = g.write(fill, v1, Access::TransferDst, Load::Discard);
+    auto overwrite = g.add("overwrite", {.op = Op::FillBuffer}, true);
+    g.write(overwrite, v2, Access::TransferDst, Load::Discard);
+    for (auto stage : {Stage::Compute, Stage::Fragment}) {
+        auto reader = g.add("reader", {.op = Op::Export});
+        g.read(reader, v2, Access::StorageRead, stage);
+    }
+    auto p = g.compile(1, 1);
+    REQUIRE_MESSAGE(bool(p), p.error);
+    CHECK_FALSE(p.live[dead.index]);
+    CHECK(p.steps.back().passes.front() == overwrite.index);
+    REQUIRE(p.steps.back().barriers.size() == 1);
+    CHECK((p.steps.back().barriers[0].before.stages & bit(Stage::Compute)) != 0);
+    CHECK((p.steps.back().barriers[0].before.stages & bit(Stage::Fragment)) != 0);
+}
+
+TEST_CASE("RenderGraph - invalid graph diagnostics") {
+    Graph g;
+    auto b = g.buffer("scratch", {.bytes = 64});
+    auto p = g.add("consumer", {.op = Op::Export});
+    SUBCASE("undefined read") { g.read(p, b, Access::HostRead); }
+    SUBCASE("partial write on uninitialized") { g.write(p, b, Access::StorageReadWrite, Load::Preserve, Stage::Compute); }
+    SUBCASE("read-write discard") {
+        auto init = g.importBuffer({7});
+        g.write(g.add("rw", {.op = Op::Dispatch, .pipeline = {1}}, true), init, Access::StorageReadWrite, Load::Discard, Stage::Compute);
+    }
+    SUBCASE("stale handle") { g.clear(); g.read(g.add("new", {.op = Op::Export}), b, Access::HostRead); }
+    SUBCASE("inconsistent repeated import") {
+        g.importBuffer({55}, 64, true);
+        g.importBuffer({55}, 128, true);
+    }
+    SUBCASE("two successors") { g.write(p, b, Access::TransferDst, Load::Discard); g.write(p, b, Access::TransferDst, Load::Discard); }
+    SUBCASE("cycle diagnostics include names and reason") {
+        auto q = g.add("producer", {.op = Op::FillBuffer});
+        g.after(p, q);
+        g.after(q, p);
+        auto plan = g.compile(32, 32);
+        CHECK_FALSE(bool(plan));
+        CHECK(plan.error.find("cycle") != std::string::npos);
+        CHECK(plan.error.find("consumer") != std::string::npos);
+        CHECK(plan.error.find("producer") != std::string::npos);
+        return;
+    }
+    SUBCASE("self dependency") { g.after(p, p); }
+    SUBCASE("missing declaration for patch") { g.patch(p, b, Binding::Address, 0, Stage::Compute); }
+    SUBCASE("overlapping patches") {
+        auto init = g.importBuffer({9});
+        auto c = g.add("comp", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 16}, true);
+        g.read(c, init, Access::StorageRead, Stage::Compute);
+        g.patch(c, init, Binding::Address, 0, Stage::Compute);
+        g.patch(c, init, Binding::Address, 0, Stage::Compute);
+    }
+    SUBCASE("misaligned patch") {
+        auto init = g.importBuffer({9});
+        auto c = g.add("comp", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 16}, true);
+        g.read(c, init, Access::StorageRead, Stage::Compute);
+        g.patch(c, init, Binding::Address, 4, Stage::Compute);
+    }
+    SUBCASE("incompatible transient format") {
+        g.image("bad", {.source = Source::Transient, .format = Format::Surface});
+    }
+    SUBCASE("sample swapchain forbidden") {
+        auto sw = g.image("sw", {.source = Source::Swapchain, .format = Format::Surface});
+        auto c = g.add("bad", {.op = Op::FullscreenTriangle, .pipeline = {1}}, true);
+        g.read(c, sw, Access::Sample, Stage::Fragment);
+    }
+    SUBCASE("simultaneous depth write and depth sample forbidden") {
+        auto d = g.image("depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+        auto a = g.add("A", {.op = Op::DrawList});
+        d = g.write(a, d, Access::DepthWrite, Load::Clear);
+        auto bad = g.add("Bad", {.op = Op::FullscreenTriangle, .pipeline = {1}}, true);
+        g.read(bad, d, Access::Sample, Stage::Fragment);
+        g.write(bad, d, Access::DepthWrite, Load::Preserve);
+    }
+    CHECK_FALSE(bool(g.compile(32, 32)));
+}

@@ -1,0 +1,142 @@
+#pragma once
+
+#include <Engine/Graphics/RHITypes.h>
+#include <array>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace Zero::RG
+{
+    constexpr uint32_t Invalid = UINT32_MAX;
+    enum class Kind { Image, Buffer };
+    enum class Format { Surface, Depth32, RGBA16F, RGBA8 };
+    enum class Source { Transient, Swapchain, SceneDepth, External };
+    enum class Access : uint8_t {
+        Sample, StorageRead, StorageWrite, StorageReadWrite, Color, DepthRead,
+        DepthWrite, Indirect, Vertex, Index, Uniform, TransferSrc, TransferDst,
+        HostRead, Present, External
+    };
+    enum class Stage : uint8_t { Fixed, Vertex, Fragment, Compute };
+    enum class Load { Preserve, Clear, Discard };
+    enum class Op { DrawList, FullscreenTriangle, Dispatch, FillBuffer, Copy,
+                    NativeUI, ImGui, Capture, Present, Export, LegacyPre, LegacyPost };
+    enum class Binding { SampledIndex, StorageIndex, Address, Width, Height };
+
+    struct Version {
+        uint64_t generation = 0;
+        uint32_t resource = Invalid, number = 0;
+        bool operator==(const Version&) const = default;
+    };
+    struct Image : Version {};
+    struct Buffer : Version {};
+    struct Pass { uint64_t generation = 0; uint32_t index = Invalid; };
+    struct Extent {
+        // Zero width and height resolve to ceil(view / divisor).
+        uint32_t width = 0, height = 0, divisor = 1;
+        bool operator==(const Extent&) const = default;
+    };
+    struct Desc {
+        Kind kind = Kind::Image;
+        Source source = Source::Transient;
+        Format format = Format::RGBA16F;
+        Extent extent{};
+        uint64_t bytes = 0;
+        uint32_t handle = 0;
+        bool initialized = false;
+        bool operator==(const Desc&) const = default;
+    };
+    struct Use {
+        Version value;
+        Access access;
+        Stage stage;
+        bool write;
+        Load load;
+    };
+    struct Patch { Version value; Binding binding; uint32_t offset; Stage stage; };
+    struct Command {
+        Op op = Op::DrawList;
+        PipelineHandle pipeline{};
+        RHI::RenderPass first = RHI::RenderPass::DepthPrepass, last = RHI::RenderPass::UI;
+        std::array<uint32_t, 3> groups{1,1,1}, localSize{1,1,1};
+        Image covering{};
+        uint32_t constantSize = 0, fillValue = 0;
+        std::array<uint8_t, 128> constants{};
+    };
+    struct Node {
+        std::string name;
+        Command command;
+        bool sideEffect;
+        std::vector<Use> uses;
+        std::vector<Pass> after;
+        std::vector<Patch> patches;
+    };
+    struct Resource { std::string name; Desc desc; uint32_t versions = 1; };
+    struct Lifetime { uint32_t first = Invalid, last = 0, usages = 0, width = 0, height = 0; };
+    enum class Layout { Undefined, Color, Depth, DepthReadOnly, Sampled, General, TransferSrc, TransferDst, Present };
+    struct State { uint32_t accesses = 0, stages = 0; Layout layout = Layout::Undefined; };
+    constexpr uint32_t bit(Access a) { return 1u << static_cast<unsigned>(a); }
+    constexpr uint32_t bit(Stage s) { return 1u << static_cast<unsigned>(s); }
+    struct Barrier { uint32_t resource; State before, after; };
+    struct Attachment {
+        uint32_t resource = Invalid;
+        Load load = Load::Discard;
+        bool store = false, readOnly = false;
+    };
+    struct Step {
+        std::vector<Barrier> barriers;
+        Attachment color, depth;
+        std::vector<uint32_t> passes;
+        bool rendering = false;
+    };
+    struct Edge { uint32_t from, to; Version value; const char* reason; };
+    struct Plan {
+        std::vector<Lifetime> lifetimes;
+        std::vector<State> finalStates;
+        std::vector<Step> steps;
+        std::vector<Edge> edges;
+        std::vector<bool> live;
+        std::string error;
+        explicit operator bool() const { return error.empty(); }
+    };
+
+    class ZERO_API Graph {
+    public:
+        Graph();
+        Graph(const Graph&) = delete;
+        Graph& operator=(const Graph&) = delete;
+        Graph(Graph&&);
+        Graph& operator=(Graph&&);
+        void clear();
+        Image image(std::string name, Desc desc);
+        Buffer buffer(std::string name, Desc desc);
+        Image importTexture(TextureHandle handle, Format format = Format::RGBA16F, Extent extent = {}, bool initialized = true);
+        Buffer importBuffer(BufferHandle handle, uint64_t bytes = 0, bool initialized = true);
+        Pass add(std::string name, Command command, bool sideEffect = false);
+        Pass passAt(uint32_t index) const { return {generation_, index}; }
+        void after(Pass pass, Pass predecessor);
+        void read(Pass pass, Image value, Access access, Stage stage = Stage::Fixed);
+        void read(Pass pass, Buffer value, Access access, Stage stage = Stage::Fixed);
+        Image write(Pass pass, Image old, Access access, Load load, Stage stage = Stage::Fixed);
+        Buffer write(Pass pass, Buffer old, Access access, Load load, Stage stage = Stage::Fixed);
+        void patch(Pass pass, Version value, Binding binding, uint32_t offset, Stage stage);
+        void dispatchCovering(Pass pass, Image output, std::array<uint32_t,3> localSize);
+        void exportImage(Image value);
+        void exportBuffer(Buffer value);
+        void present(Image color);
+        Plan compile(uint32_t viewWidth, uint32_t viewHeight, std::span<const State> initial = {}) const;
+        std::string dump(const Plan&) const;
+        const auto& nodes() const { return nodes_; }
+        const auto& resources() const { return resources_; }
+    private:
+        Version declare(std::string name, Desc desc);
+        Version use(Pass, Version, Kind, Access, Stage, bool write, Load);
+        bool check(Pass);
+        uint64_t generation_;
+        std::string error_;
+        std::vector<Resource> resources_;
+        std::vector<Node> nodes_;
+        std::unordered_map<uint64_t, uint32_t> imports_;
+    };
+}

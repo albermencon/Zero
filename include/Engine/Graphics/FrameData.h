@@ -11,6 +11,7 @@
 #include <Engine/Graphics/ImGuiFrame.h>
 #endif
 #include <Engine/Graphics/RHITypes.h>
+#include <Engine/Graphics/RenderGraph.h>
 #include <Engine/UI/UIFrame.h>
 
 namespace Zero
@@ -59,6 +60,23 @@ namespace Zero
         GPUDrivenBatch                    gpuDriven;   // compute culled, indirect draw
         std::vector<RHI::ComputeDispatch> preComputeDispatches;
         std::vector<RHI::ComputeDispatch> postComputeDispatches;
+        RG::Graph graph;
+        struct SceneGraph {
+            RG::Pass opaque{};
+            RG::Image color{}, depth{};
+        } sceneGraph;
+
+        // Effects replace color with their composite output. Resource declarations
+        // for sorted opaque packets attach to the same stable pass.
+        SceneGraph& BeginSceneGraph() {
+            if (sceneGraph.opaque.index != RG::Invalid) return sceneGraph;
+            auto color = graph.image("Backbuffer", {.source=RG::Source::Swapchain, .format=RG::Format::Surface});
+            auto depth = graph.image("Scene depth", {.source=RG::Source::SceneDepth, .format=RG::Format::Depth32});
+            auto opaque = graph.add("Opaque and sky", {.op=RG::Op::DrawList, .last=RHI::RenderPass::Sky});
+            sceneGraph = {opaque, graph.write(opaque,color,RG::Access::Color,RG::Load::Clear),
+                                  graph.write(opaque,depth,RG::Access::DepthWrite,RG::Load::Clear)};
+            return sceneGraph;
+        }
 
         std::vector<DirectionalLightData> dirLights;
         std::vector<PointLightData> pointLights;
@@ -79,6 +97,8 @@ namespace Zero
 
         void Clear()
         {
+            graph.clear();
+            sceneGraph = {};
             drawPackets.clear();
             geometryTable.clear();
             transform.clear();
