@@ -51,6 +51,7 @@ namespace Zero
         
     private:
         friend class Application;
+        friend struct FileWatcherTestAccess;
         FileWatcher();
         ~FileWatcher();
 
@@ -60,6 +61,11 @@ namespace Zero
         void Poll();
         void WatchLoop();
         void ProcessPendingCommands();
+
+        WatchHandle WatchPathInternal(const std::filesystem::path& path, bool isDirectory, FileCallback callback, void* userData);
+        size_t DebugCallbackCount() const;
+        size_t DebugActiveWatchCount() const;
+        WatchHandle DebugEnqueueUncheckedWatch(const std::filesystem::path& path, bool isDirectory, FileCallback callback, void* userData);
 
         struct Impl;
         std::unique_ptr<Impl> m_Impl;

@@ -21,6 +21,7 @@ namespace Zero
     {
         struct WatchInfo
         {
+            Impl* impl = nullptr;
             std::filesystem::path watchPath;
             uv_fs_event_t handle;
             int refCount = 0;
@@ -57,6 +58,7 @@ namespace Zero
         };
 
         moodycamel::ConcurrentQueue<FileEvent> m_eventBuffer;
+        moodycamel::ConsumerToken m_eventConsumerToken{ m_eventBuffer };
         
         uv_loop_t m_loop;
         uv_async_t m_wakeup;
@@ -67,6 +69,7 @@ namespace Zero
         std::vector<Command> m_pendingCommands;
 
         std::unordered_map<std::string, std::unique_ptr<WatchInfo>> m_activeWatches;
+        std::atomic<size_t> m_activeWatchCount{ 0 };
 
         Zero::Mutex m_registryMutex;
         WatchHandle m_nextHandle = 1;
@@ -108,6 +111,12 @@ namespace Zero
 
     void FileWatcher::Init()
     {
+        if (!m_Impl)
+            m_Impl = std::make_unique<Impl>();
+
+        if (m_Impl->m_running.load(std::memory_order_acquire))
+            return;
+
         m_Impl->m_running.store(true, std::memory_order_release);
 
         int rc = uv_loop_init(&m_Impl->m_loop);
@@ -125,7 +134,7 @@ namespace Zero
 
     void FileWatcher::Shutdown()
     {
-        if (!m_Impl->m_running.load(std::memory_order_acquire))
+        if (!m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
             return;
 
         m_Impl->m_running.store(false, std::memory_order_release);
@@ -149,9 +158,12 @@ namespace Zero
         if (m_Impl) Shutdown();
     }
 
-    WatchHandle FileWatcher::WatchDirectory(const std::filesystem::path& path, FileCallback callback, void* userData)
+    WatchHandle FileWatcher::WatchPathInternal(const std::filesystem::path& path, bool isDirectory, FileCallback callback, void* userData)
     {
         ZERO_PROFILE_FUNCTION();
+        if (!m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
+            return InvalidWatchHandle;
+
         std::error_code ec;
         std::filesystem::path resolved = FileSystem::Resolve(path.generic_string());
         std::filesystem::path normPath = std::filesystem::canonical(resolved, ec);
@@ -162,7 +174,7 @@ namespace Zero
         {
             Zero::ScopedLock lock(m_Impl->m_registryMutex);
             handle = m_Impl->m_nextHandle++;
-            m_Impl->m_callbacks[handle] = { callback, userData, true, normPath };
+            m_Impl->m_callbacks[handle] = { callback, userData, isDirectory, normPath };
         }
 
         {
@@ -174,27 +186,46 @@ namespace Zero
         return handle;
     }
 
+    WatchHandle FileWatcher::WatchDirectory(const std::filesystem::path& path, FileCallback callback, void* userData)
+    {
+        return WatchPathInternal(path, true, callback, userData);
+    }
+
     WatchHandle FileWatcher::WatchFile(const std::filesystem::path& path, FileCallback callback, void* userData)
     {
-        ZERO_PROFILE_FUNCTION();
-        std::error_code ec;
-        std::filesystem::path resolved = FileSystem::Resolve(path.generic_string());
-        std::filesystem::path normPath = std::filesystem::canonical(resolved, ec);
-        if (ec) return InvalidWatchHandle;
+        return WatchPathInternal(path, false, callback, userData);
+    }
+
+    size_t FileWatcher::DebugCallbackCount() const
+    {
+        if (!m_Impl)
+            return 0;
+        Zero::ScopedLock lock(m_Impl->m_registryMutex);
+        return m_Impl->m_callbacks.size();
+    }
+
+    size_t FileWatcher::DebugActiveWatchCount() const
+    {
+        if (!m_Impl)
+            return 0;
+        return m_Impl->m_activeWatchCount.load(std::memory_order_acquire);
+    }
+
+    WatchHandle FileWatcher::DebugEnqueueUncheckedWatch(const std::filesystem::path& path, bool isDirectory, FileCallback callback, void* userData)
+    {
+        if (!m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
+            return InvalidWatchHandle;
 
         WatchHandle handle = 0;
-
         {
             Zero::ScopedLock lock(m_Impl->m_registryMutex);
             handle = m_Impl->m_nextHandle++;
-            m_Impl->m_callbacks[handle] = { callback, userData, false, normPath };
+            m_Impl->m_callbacks[handle] = { callback, userData, isDirectory, path };
         }
-
         {
             Zero::ScopedLock lock(m_Impl->m_commandMutex);
-            m_Impl->m_pendingCommands.push_back({ Impl::CommandType::Watch, normPath, handle });
+            m_Impl->m_pendingCommands.push_back({ Impl::CommandType::Watch, path, handle });
         }
-
         uv_async_send(&m_Impl->m_wakeup);
         return handle;
     }
@@ -202,7 +233,8 @@ namespace Zero
     void FileWatcher::UnWatch(WatchHandle handle)
     {
         ZERO_PROFILE_FUNCTION();
-        if (handle == InvalidWatchHandle) return;
+        if (handle == InvalidWatchHandle || !m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
+            return;
 
         std::filesystem::path watchedPath;
         {
@@ -227,6 +259,8 @@ namespace Zero
     void FileWatcher::UnWatchAll()
     {
         ZERO_PROFILE_FUNCTION();
+        if (!m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
+            return;
 
         {
             ZERO_PROFILE_SCOPE("Mutex registry");
@@ -246,13 +280,14 @@ namespace Zero
     void FileWatcher::Poll()
     {
         ZERO_PROFILE_FUNCTION()
+        if (!m_Impl || !m_Impl->m_running.load(std::memory_order_acquire))
+            return;
 
         m_Impl->m_coalescedEvents.clear();
         m_Impl->m_dispatches.clear();
 
         FileEvent ev;
-        static thread_local moodycamel::ConsumerToken token(m_Impl->m_eventBuffer);
-        while (m_Impl->m_eventBuffer.try_dequeue(token, ev))
+        while (m_Impl->m_eventBuffer.try_dequeue(m_Impl->m_eventConsumerToken, ev))
         {
             if (ev.type == FileEventType::Renamed)
             {
@@ -287,34 +322,43 @@ namespace Zero
             }
         }
 
-        if (m_Impl->m_coalescedEvents.empty()) return;
-
+        if (!m_Impl->m_coalescedEvents.empty())
         {
-            ZERO_PROFILE_SCOPE("Mutex registry")
-            Zero::ScopedLock lock(m_Impl->m_registryMutex);
-            for (const auto& [pathStr, netEvent] : m_Impl->m_coalescedEvents)
             {
-                for (const auto& [handle, cbEntry] : m_Impl->m_callbacks)
+                ZERO_PROFILE_SCOPE("Mutex registry")
+                Zero::ScopedLock lock(m_Impl->m_registryMutex);
+                for (const auto& [pathStr, netEvent] : m_Impl->m_coalescedEvents)
                 {
-                    if (cbEntry.isDirectory)
+                    for (const auto& [handle, cbEntry] : m_Impl->m_callbacks)
                     {
-                        if (IsSubpathNormalized(netEvent.path, cbEntry.path))
-                            m_Impl->m_dispatches.push_back({ cbEntry.callback, cbEntry.userData, netEvent });
-                    }
-                    else
-                    {
-                        if (netEvent.path == cbEntry.path)
-                            m_Impl->m_dispatches.push_back({ cbEntry.callback, cbEntry.userData, netEvent });
+                        if (cbEntry.isDirectory)
+                        {
+                            if (IsSubpathNormalized(netEvent.path, cbEntry.path))
+                                m_Impl->m_dispatches.push_back({ cbEntry.callback, cbEntry.userData, netEvent });
+                        }
+                        else
+                        {
+                            if (netEvent.path == cbEntry.path)
+                                m_Impl->m_dispatches.push_back({ cbEntry.callback, cbEntry.userData, netEvent });
+                        }
                     }
                 }
             }
+
+            for (const auto& dispatch : m_Impl->m_dispatches)
+            {
+                if (dispatch.callback)
+                    dispatch.callback(dispatch.event, dispatch.userData);
+            }
         }
 
-        for (const auto& dispatch : m_Impl->m_dispatches)
-        {
-            if (dispatch.callback)
-                dispatch.callback(dispatch.event, dispatch.userData);
-        }
+        m_Impl->m_coalescedEvents.clear();
+        if (m_Impl->m_coalescedEvents.bucket_count() > 256)
+            std::unordered_map<std::string, FileEvent>{}.swap(m_Impl->m_coalescedEvents);
+
+        m_Impl->m_dispatches.clear();
+        if (m_Impl->m_dispatches.capacity() > 256)
+            std::vector<Impl::DispatchEntry>{}.swap(m_Impl->m_dispatches);
     }
 
     void FileWatcher::WatchLoop()
@@ -346,6 +390,7 @@ namespace Zero
                     });
                 }
                 m_Impl->m_activeWatches.clear();
+                m_Impl->m_activeWatchCount.store(0, std::memory_order_release);
 
                 uv_close(reinterpret_cast<uv_handle_t*>(&m_Impl->m_wakeup), nullptr);
                 return;
@@ -355,6 +400,11 @@ namespace Zero
 
             if (cmd.type == Impl::CommandType::Watch)
             {
+                auto eraseFailedCallback = [&](WatchHandle handle) {
+                    Zero::ScopedLock lock(m_Impl->m_registryMutex);
+                    m_Impl->m_callbacks.erase(handle);
+                };
+
                 auto it = m_Impl->m_activeWatches.find(pathStr);
                 if (it != m_Impl->m_activeWatches.end())
                 {
@@ -363,6 +413,7 @@ namespace Zero
                 }
 
                 auto* info = new Impl::WatchInfo();
+                info->impl = m_Impl.get();
                 info->watchPath = cmd.path;
                 info->refCount = 1;
 
@@ -370,6 +421,7 @@ namespace Zero
                 if (rc != 0)
                 {
                     delete info;
+                    eraseFailedCallback(cmd.handle);
                     continue;
                 }
 
@@ -380,7 +432,7 @@ namespace Zero
                     if (status < 0) return;
 
                     auto* info = static_cast<Impl::WatchInfo*>(handle->data);
-                    if (!info) return;
+                    if (!info || !info->impl) return;
 
                     std::filesystem::path fullPath = info->watchPath;
                     if (filename)
@@ -400,7 +452,7 @@ namespace Zero
 
                     ev.timeSinceEpoch = Zero::Time::GetTimeMs();
 
-                    FileWatcher::Get().m_Impl->m_eventBuffer.enqueue(ev);
+                    info->impl->m_eventBuffer.enqueue(ev);
                 }, pathStr.c_str(), UV_FS_EVENT_RECURSIVE);
 
                 if (rc != 0)
@@ -408,10 +460,12 @@ namespace Zero
                     uv_close(reinterpret_cast<uv_handle_t*>(&info->handle), [](uv_handle_t* h) {
                         delete static_cast<Impl::WatchInfo*>(h->data);
                     });
+                    eraseFailedCallback(cmd.handle);
                     continue;
                 }
 
                 m_Impl->m_activeWatches[pathStr] = std::unique_ptr<Impl::WatchInfo>(info);
+                m_Impl->m_activeWatchCount.store(m_Impl->m_activeWatches.size(), std::memory_order_release);
             }
             else if (cmd.type == Impl::CommandType::UnWatch)
             {
@@ -426,6 +480,7 @@ namespace Zero
                             delete static_cast<Impl::WatchInfo*>(h->data);
                         });
                         m_Impl->m_activeWatches.erase(it);
+                        m_Impl->m_activeWatchCount.store(m_Impl->m_activeWatches.size(), std::memory_order_release);
                     }
                 }
             }
@@ -439,6 +494,7 @@ namespace Zero
                     });
                 }
                 m_Impl->m_activeWatches.clear();
+                m_Impl->m_activeWatchCount.store(0, std::memory_order_release);
             }
         }
     }
