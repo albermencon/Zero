@@ -46,8 +46,8 @@ namespace Zero
 		{
 			WorkerDesc* desc = new WorkerDesc{ this, i };
 
-			// 256KB of stack size
-			m_threads[i] = Thread(256 * 1024, [desc]() 
+			// 1MB stack reservation (SIMD/Debug worker frames exceed 256KB)
+			m_threads[i] = Thread(1024 * 1024, [desc]() 
 			{
 				char name[32];
 				snprintf(name, sizeof(name), "Worker {%u}", desc->id);
