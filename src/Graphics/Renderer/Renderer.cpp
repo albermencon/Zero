@@ -91,6 +91,13 @@ namespace Zero
 
 			m_retiredTextures.clear();
 			m_carriedTextureOps.clear();
+			m_scratchRenderCommands.clear();
+			m_scratchBufferCreates.clear();
+			m_scratchBufferUpdates.clear();
+			m_scratchPipelineCreates.clear();
+			m_scratchComputePipelineCreates.clear();
+			m_scratchResourceDestroys.clear();
+			m_scratchTextureOps.clear();
 			impl.Clear();
 			m_deferredDestroys.clear();
 		}
@@ -142,15 +149,16 @@ namespace Zero
 
 	void Renderer::ExecuteRenderCommands()
 	{
-		std::vector<std::move_only_function<void()>> localCommands;
+		m_scratchRenderCommands.clear();
 		{
 			Zero::ScopedLock lock(m_CommandMutex);
-			localCommands.swap(m_RenderCommands);
+			m_scratchRenderCommands.swap(m_RenderCommands);
 		}
-		for (auto& cmd : localCommands)
+		for (auto& cmd : m_scratchRenderCommands)
 		{
 			cmd();
 		}
+		m_scratchRenderCommands.clear();
 	}
 
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
@@ -346,23 +354,23 @@ namespace Zero
 	{
 		auto& impl = RenderInterfaceImpl::Get();
 
-		static std::vector<BufferCreateRequest> localBuffers;
-		static std::vector<BufferUpdateRequest> localBufferUpdates;
-		static std::vector<PipelineCreateRequest> localPipelines;
-		static std::vector<ComputePipelineCreateRequest> localComputePipelines;
-		static std::vector<ResourceDestroyRequest> localDestroys;
+		m_scratchBufferCreates.clear();
+		m_scratchBufferUpdates.clear();
+		m_scratchPipelineCreates.clear();
+		m_scratchComputePipelineCreates.clear();
+		m_scratchResourceDestroys.clear();
 
 		{
 			Zero::ScopedLock lock(impl.queueMutex);
-			localBuffers.swap(impl.pendingBuffers);
-			localBufferUpdates.swap(impl.pendingBufferUpdates);
-			localPipelines.swap(impl.pendingPipelines);
-			localComputePipelines.swap(impl.pendingComputePipelines);
-			localDestroys.swap(impl.pendingDestroys);
+			m_scratchBufferCreates.swap(impl.pendingBuffers);
+			m_scratchBufferUpdates.swap(impl.pendingBufferUpdates);
+			m_scratchPipelineCreates.swap(impl.pendingPipelines);
+			m_scratchComputePipelineCreates.swap(impl.pendingComputePipelines);
+			m_scratchResourceDestroys.swap(impl.pendingDestroys);
 		}
 
 		// Process Buffer Creations
-		for (auto& req : localBuffers)
+		for (auto& req : m_scratchBufferCreates)
 		{
 			if (!req.ownedInitialData.empty())
 			{
@@ -382,7 +390,7 @@ namespace Zero
 		}
 
 		// Process Buffer Updates
-		for (const auto& req : localBufferUpdates)
+		for (const auto& req : m_scratchBufferUpdates)
 		{
 			Buffer* buffer = impl.bufferRegistry.GetBackendResource(req.handle);
 			if (buffer)
@@ -396,7 +404,7 @@ namespace Zero
 		ReclaimRetiredTextures(false);
 
 		// Process Graphics Pipeline Creations
-		for (auto& req : localPipelines)
+		for (auto& req : m_scratchPipelineCreates)
 		{
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
 			req.desc.debugName = req.ownedDebugName.empty() ? nullptr : req.ownedDebugName.c_str();
@@ -415,7 +423,7 @@ namespace Zero
 		}
 
 		// Process Compute Pipeline Creations
-		for (auto& req : localComputePipelines)
+		for (auto& req : m_scratchComputePipelineCreates)
 		{
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
 			req.desc.debugName = req.ownedDebugName.empty() ? nullptr : req.ownedDebugName.c_str();
@@ -433,7 +441,7 @@ namespace Zero
 			}
 		}
 
-		for (const auto& req : localDestroys)
+		for (const auto& req : m_scratchResourceDestroys)
 		{
 			m_deferredDestroys.push_back({ req.handleValue, static_cast<uint32_t>(req.type), MAX_FRAMES_IN_FLIGHT });
 		}
@@ -476,25 +484,25 @@ namespace Zero
 			it = m_deferredDestroys.erase(it);
 		}
 
-		localBuffers.clear();
-		localBufferUpdates.clear();
-		localPipelines.clear();
-		localComputePipelines.clear();
-		localDestroys.clear();
+		m_scratchBufferCreates.clear();
+		m_scratchBufferUpdates.clear();
+		m_scratchPipelineCreates.clear();
+		m_scratchComputePipelineCreates.clear();
+		m_scratchResourceDestroys.clear();
 	}
 
 	void Renderer::ProcessTextureRequests(bool canStageUploads)
 	{
 		auto& impl = RenderInterfaceImpl::Get();
-		std::vector<TextureOpRequest> localOps;
-		localOps.swap(m_carriedTextureOps);
+		m_scratchTextureOps.clear();
+		m_scratchTextureOps.swap(m_carriedTextureOps);
 
 		{
 			Zero::ScopedLock lock(impl.queueMutex);
 			if (!impl.pendingTextureOps.empty())
 			{
-				localOps.insert(
-					localOps.end(),
+				m_scratchTextureOps.insert(
+					m_scratchTextureOps.end(),
 					std::make_move_iterator(impl.pendingTextureOps.begin()),
 					std::make_move_iterator(impl.pendingTextureOps.end())
 				);
@@ -502,7 +510,7 @@ namespace Zero
 			}
 		}
 
-		for (auto& op : localOps)
+		for (auto& op : m_scratchTextureOps)
 		{
 			switch (op.type)
 			{
@@ -610,6 +618,8 @@ namespace Zero
 			}
 			}
 		}
+
+		m_scratchTextureOps.clear();
 	}
 
 	void Renderer::AdvanceRetiredTextureSubmits(bool wasSubmitted)

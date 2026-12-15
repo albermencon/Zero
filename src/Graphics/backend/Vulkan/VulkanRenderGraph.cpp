@@ -71,12 +71,6 @@ namespace Zero
             default: return Layout::Undefined;
             }
         }
-        struct Physical {
-            vk::Image image{}; vk::ImageView view{}; vk::Format format{};
-            VulkanBuffer* buffer = nullptr;
-            VulkanTexture* texture = nullptr;
-            uint32_t sampled = Invalid, storage = Invalid;
-        };
         void finishGraph(FrameData& frame,bool capture) {
             auto& g=frame.graph;
             auto scene=frame.BeginSceneGraph();
@@ -107,28 +101,7 @@ namespace Zero
             }
             g.present(color);
         }
-        void barriers(vk::raii::CommandBuffer& cmd,const Step& step,const std::vector<Physical>& physical) {
-            std::vector<vk::ImageMemoryBarrier2> images;
-            std::vector<vk::BufferMemoryBarrier2> buffers;
-            for(const auto& b:step.barriers) {
-                auto& p=physical[b.resource]; auto src=masks(b.before, true), dst=masks(b.after, false);
-                if(p.image) {
-                    if(b.before.layout==Layout::Undefined && b.after.layout==Layout::Color) src.stages|=PS::eColorAttachmentOutput;
-                    vk::ImageMemoryBarrier2 barrier{src.stages,src.access,dst.stages,dst.access,
-                        imageLayout(b.before.layout),imageLayout(b.after.layout),VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,p.image,
-                        {p.format==vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,0,1,0,1}};
-                    images.push_back(barrier);
-                } else {
-                    buffers.emplace_back(src.stages,src.access,dst.stages,dst.access,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,
-                        p.buffer->GetHandle(),0,VK_WHOLE_SIZE);
-                }
-            }
-            if(!images.empty() || !buffers.empty()) {
-                vk::DependencyInfo info{}; info.setImageMemoryBarriers(images).setBufferMemoryBarriers(buffers);
-                cmd.pipelineBarrier2(info);
-            }
-        }
-        vk::RenderingAttachmentInfo makeAttachment(const Attachment& a,const std::vector<Physical>& resources,bool depth) {
+        vk::RenderingAttachmentInfo makeAttachment(const Attachment& a,const std::vector<VulkanDevice::RGPhysical>& resources,bool depth) {
             vk::RenderingAttachmentInfo info{};
             if(a.resource==Invalid) return info;
             info.imageView=resources[a.resource].view;
@@ -146,6 +119,37 @@ namespace Zero
                 {Access::StorageWrite,BufferUsage::Storage},{Access::StorageReadWrite,BufferUsage::Storage}})
                 if(usages & bit(a)) flags|=f;
             return flags;
+        }
+    }
+
+    void VulkanDevice::recordGraphBarriers(vk::raii::CommandBuffer& cmd, const RG::Step& step) {
+        using namespace RG;
+        m_rgScratchImageBarriers.clear();
+        m_rgScratchBufferBarriers.clear();
+        for (const auto& b : step.barriers) {
+            auto& p = m_rgScratchPhysical[b.resource];
+            auto src = masks(b.before, true), dst = masks(b.after, false);
+            if (p.image) {
+                if (b.before.layout == Layout::Undefined && b.after.layout == Layout::Color)
+                    src.stages |= PS::eColorAttachmentOutput;
+                m_rgScratchImageBarriers.push_back(vk::ImageMemoryBarrier2{
+                    src.stages, src.access, dst.stages, dst.access,
+                    imageLayout(b.before.layout), imageLayout(b.after.layout),
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, p.image,
+                    {p.format == vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}
+                });
+            } else {
+                m_rgScratchBufferBarriers.emplace_back(
+                    src.stages, src.access, dst.stages, dst.access,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                    p.buffer->GetHandle(), 0, VK_WHOLE_SIZE
+                );
+            }
+        }
+        if (!m_rgScratchImageBarriers.empty() || !m_rgScratchBufferBarriers.empty()) {
+            vk::DependencyInfo info{};
+            info.setImageMemoryBarriers(m_rgScratchImageBarriers).setBufferMemoryBarriers(m_rgScratchBufferBarriers);
+            cmd.pipelineBarrier2(info);
         }
     }
 
@@ -176,7 +180,8 @@ namespace Zero
             m_nextBufferStates[copy.srcBuffer].accesses |= bit(Access::TransferSrc);
             m_nextBufferStates[copy.dstBuffer].accesses |= bit(Access::TransferDst);
         }
-        std::vector<vk::BufferMemoryBarrier2> beforeTransfers;
+        auto& beforeTransfers = m_rgScratchBeforeTransfers;
+        beforeTransfers.clear();
         for (auto& [buffer, transfer] : m_nextBufferStates) {
             transfer.stages = bit(Stage::Fixed);
             auto prior = m_bufferStates.find(buffer);
@@ -195,12 +200,14 @@ namespace Zero
                 transfer.visibleReads = previous.visibleReads;
             }
         }
-        std::unordered_set<VkBuffer> graphSyncedBuffers;
-        std::unordered_set<VulkanTexture*> uploadedImages;
+        auto& graphSyncedBuffers = m_rgScratchSyncedBuffers;
+        auto& uploadedImages = m_rgScratchUploadedImages;
+        uploadedImages.clear();
         for (const auto& upload : m_pendingImageUploads) uploadedImages.insert(upload.texture);
 
-        std::vector<Physical> physical;
-        std::vector<Command> commands;
+        auto& physical = m_rgScratchPhysical;
+        auto& commands = m_rgScratchCommands;
+        auto& initial = m_rgScratchInitialStates;
         Plan plan;
         uint64_t transientBytes = 0;
         auto& pool=m_graphTargets[currentFrame];
@@ -210,7 +217,7 @@ namespace Zero
             graphSyncedBuffers.clear();
             transientBytes = 0;
             auto& g=frame->graph;
-            std::vector<State> initial(g.resources().size());
+            initial.assign(g.resources().size(), {});
             for(uint32_t r=0;r<initial.size();++r) {
                 auto& d=g.resources()[r].desc;
                 if(d.source==Source::SceneDepth) { initial[r]=m_depthState; initial[r].layout=Layout::Undefined; }
@@ -326,11 +333,26 @@ namespace Zero
             }
             transientBytes = bytes;
             constexpr uint64_t kIdleTrimFrames = 8;
-            while(pool.size()>targets && m_graphFrameCounter > pool.back().lastUsedFrame + kIdleTrimFrames) {
-                DestroyTexture(pool.back().texture); pool.pop_back();
+            for (size_t i = targets; i < pool.size(); ++i) {
+                if (pool[i].texture && m_graphFrameCounter > pool[i].lastUsedFrame + kIdleTrimFrames) {
+                    DestroyTexture(pool[i].texture);
+                    pool[i].texture = nullptr;
+                    pool[i].usages = 0;
+                }
             }
-            while(bufferPool.size()>buffers && m_graphFrameCounter > bufferPool.back().lastUsedFrame + kIdleTrimFrames) {
-                DestroyBuffer(bufferPool.back().buffer); bufferPool.pop_back();
+            while (pool.size() > targets && pool.back().texture == nullptr) {
+                pool.pop_back();
+            }
+            for (size_t i = buffers; i < bufferPool.size(); ) {
+                if (m_graphFrameCounter > bufferPool[i].lastUsedFrame + kIdleTrimFrames) {
+                    if (bufferPool[i].buffer)
+                        DestroyBuffer(bufferPool[i].buffer);
+                    if (i + 1 < bufferPool.size())
+                        bufferPool[i] = bufferPool.back();
+                    bufferPool.pop_back();
+                } else {
+                    ++i;
+                }
             }
             for(const auto& step:plan.steps) for(auto id:step.passes) {
                 const auto& node=g.nodes()[id]; auto& c=commands[id];
@@ -426,7 +448,7 @@ namespace Zero
         auto& graph=frame->graph;
         uint32_t scopeIndex = 0;
         for(auto& step:plan.steps) {
-            barriers(cmd,step,physical);
+            recordGraphBarriers(cmd,step);
             if(step.rendering) {
                 auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true);
                 const auto& size=plan.lifetimes[step.color.resource!=Invalid ? step.color.resource : step.depth.resource];

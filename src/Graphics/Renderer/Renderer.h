@@ -9,13 +9,12 @@
 #include <vector>
 #include <Engine/Window.h>
 #include <Engine/Graphics/RHITypes.h>
+#include "Graphics/Renderer/RenderInterfaceImpl.h"
 
 namespace Zero
 {
 	class GraphicsDevice;
-	class Buffer;
 	class Texture;
-	struct TextureOpRequest;
 
 	class Renderer
 	{
@@ -64,8 +63,6 @@ namespace Zero
 		void AdvanceRetiredTextureSubmits(bool wasSubmitted);
 		void ExecuteRenderCommands();
 
-		void CreateStagingBuffer();
-
 	private:
 		Zero::Mutex m_CommandMutex;
 		std::vector<std::move_only_function<void()>> m_RenderCommands;
@@ -77,10 +74,6 @@ namespace Zero
 		Thread m_renderThread;
 		std::atomic<bool> m_running{false};
 		std::atomic<bool> m_initialized{ false };
-
-		// Staging buffer for updates
-		Buffer* m_stagingBuffer = nullptr;
-		size_t m_stagingBufferOffset = 0;
 
 		struct DeferredDestroy {
 			uint32_t handleValue;
@@ -97,6 +90,13 @@ namespace Zero
 		};
 		std::vector<RetiredTexture> m_retiredTextures;
 		std::vector<TextureOpRequest> m_carriedTextureOps;
+		std::vector<std::move_only_function<void()>> m_scratchRenderCommands;
+		std::vector<BufferCreateRequest> m_scratchBufferCreates;
+		std::vector<BufferUpdateRequest> m_scratchBufferUpdates;
+		std::vector<PipelineCreateRequest> m_scratchPipelineCreates;
+		std::vector<ComputePipelineCreateRequest> m_scratchComputePipelineCreates;
+		std::vector<ResourceDestroyRequest> m_scratchResourceDestroys;
+		std::vector<TextureOpRequest> m_scratchTextureOps;
 
 #ifdef ZERO_ENABLE_PROFILING
 		mutable Zero::Mutex m_timingsMutex;

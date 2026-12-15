@@ -270,9 +270,10 @@ namespace Zero::RG
             for (auto p:nodes_[i].after) edge(p.index,i,{},"order");
             if(i!=present) edge(i,present,{},"terminal");
         }
+        std::vector<uint32_t> readers;
         for (uint32_t r=0;r<values.size();++r) {
             uint32_t writer=Invalid;
-            std::vector<uint32_t> readers;
+            readers.clear();
             for(uint32_t j=0;j<values[r].size();++j) {
                 const auto& value=values[r][j];
                 Version v{generation_,r,j};
@@ -332,12 +333,13 @@ namespace Zero::RG
                 (plan.lifetimes[r].usages & storageMask);
         }
         auto combine=[](State& into,State s){into.accesses|=s.accesses; into.stages|=s.stages;};
+        struct Demand { State state{}; bool write=false, local=false; };
+        std::vector<std::pair<uint32_t,Demand>> demands;
         std::vector<uint32_t> demandIndex(resources_.size(), Invalid);
         for(auto id:order) {
             const auto& node=nodes_[id];
             Step step; step.rendering=graphics(node.command.op);
-            struct Demand { State state{}; bool write=false, local=false; };
-            std::vector<std::pair<uint32_t,Demand>> demands;
+            demands.clear();
             demands.reserve(node.uses.size());
             for (const auto& u : node.uses) accesses[u.value.resource] |= bit(u.access);
             for(const auto& u:node.uses) {

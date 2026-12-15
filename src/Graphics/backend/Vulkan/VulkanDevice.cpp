@@ -276,18 +276,6 @@ namespace Zero
         m_memoryAllocator.Initialize(*m_instance.Get(), *m_physicaldevice.Get(), *m_device.Get());
         createDepthResources();
 
-        // ImGui
-        vk::DescriptorPoolSize poolSize{
-            vk::DescriptorType::eCombinedImageSampler, 1
-        };
-        
-        vk::DescriptorPoolCreateInfo poolInfo{
-            vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-            1,          // maxSets
-            1,          // poolSizeCount
-            &poolSize
-        };
-
         ZERO_CORE_INFO("Memory allocator succesfully initialized");
 
         VkBufferCreateInfo stagingBufferInfo{};

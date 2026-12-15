@@ -38,6 +38,16 @@ namespace Zero
     class VulkanDevice : public GraphicsDevice
     {
     public:
+        struct RGPhysical {
+            vk::Image image{};
+            vk::ImageView view{};
+            vk::Format format{};
+            class VulkanBuffer* buffer = nullptr;
+            class VulkanTexture* texture = nullptr;
+            uint32_t sampled = RG::Invalid;
+            uint32_t storage = RG::Invalid;
+        };
+
         VulkanDevice(Window* window);
         ~VulkanDevice();
 
@@ -152,6 +162,15 @@ namespace Zero
         uint64_t m_graphFrameCounter = 0;
         void recordDrawList(vk::raii::CommandBuffer&, FrameData*, RHI::RenderPass first, RHI::RenderPass last);
         void recordUI(vk::raii::CommandBuffer&, FrameData*, RG::Op);
+        void recordGraphBarriers(vk::raii::CommandBuffer& cmd, const RG::Step& step);
+        std::vector<vk::BufferMemoryBarrier2> m_rgScratchBeforeTransfers;
+        std::unordered_set<VkBuffer> m_rgScratchSyncedBuffers;
+        std::unordered_set<class VulkanTexture*> m_rgScratchUploadedImages;
+        std::vector<RGPhysical> m_rgScratchPhysical;
+        std::vector<RG::Command> m_rgScratchCommands;
+        std::vector<RG::State> m_rgScratchInitialStates;
+        std::vector<vk::ImageMemoryBarrier2> m_rgScratchImageBarriers;
+        std::vector<vk::BufferMemoryBarrier2> m_rgScratchBufferBarriers;
         bool prepareCapture();
         void createDepthResources();
         void destroyDepthResources();
