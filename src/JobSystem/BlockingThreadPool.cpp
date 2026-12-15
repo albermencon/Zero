@@ -11,12 +11,6 @@ namespace Zero
 {
 	inline std::atomic<bool> initialized{ false };
 
-	struct WorkerDesc
-	{
-		BlockingThreadPool* pool;
-		uint32_t id;
-	};
-
 	BlockingThreadPool::BlockingThreadPool()
 	{
 	}
@@ -44,19 +38,22 @@ namespace Zero
 
 		for (uint32_t i = 0; i < threadCount; ++i)
 		{
-			WorkerDesc* desc = new WorkerDesc{ this, i };
-
 			// 1MB stack reservation (SIMD/Debug worker frames exceed 256KB)
-			m_threads[i] = Thread(1024 * 1024, [desc]() 
+			m_threads[i] = Thread(1024 * 1024, [this, i]()
 			{
 				char name[32];
-				snprintf(name, sizeof(name), "Worker {%u}", desc->id);
+				snprintf(name, sizeof(name), "Worker {%u}", i);
 				ZERO_PROFILE_THREAD(name);
 
-				desc->pool->worker_loop(desc->id);
-				delete desc; // Safe cleanup
+				worker_loop(i);
 			});
-			
+
+			if (!m_threads[i].Joinable())
+			{
+				ZERO_CORE_ERROR("BlockingThreadPool: failed to spawn worker thread {}", i);
+				continue;
+			}
+
 			char name[32];
 			snprintf(name, sizeof(name), "Worker {%u}", i);
 			m_threads[i].SetName(name);

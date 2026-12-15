@@ -7,6 +7,7 @@
 #include <utility>
 #include <type_traits>
 #include <functional>
+#include <memory>
 
 #ifdef Yield
 #undef Yield
@@ -35,14 +36,18 @@ namespace Zero
                 std::invoke(f, std::forward<Args>(args)...);
             };
             using TaskType = decltype(task);
-            TaskType* targetTask = new TaskType(std::move(task));
+            std::unique_ptr<TaskType> targetTask = std::make_unique<TaskType>(std::move(task));
 
             Start(stackSize, [](void* param) -> void* {
-                TaskType* t = static_cast<TaskType*>(param);
+                std::unique_ptr<TaskType> t(static_cast<TaskType*>(param));
                 (*t)();
-                delete t;
                 return nullptr;
-            }, targetTask);
+            }, targetTask.get());
+
+            if (Joinable())
+            {
+                targetTask.release();
+            }
         }
 
         ~Thread();
