@@ -53,6 +53,7 @@ if (ZERO_IPO_SUPPORTED)
 endif()
 target_include_directories(ZeroTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/moodycamel
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
 
