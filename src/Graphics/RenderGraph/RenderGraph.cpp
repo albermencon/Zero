@@ -315,6 +315,7 @@ namespace Zero::RG
             Layout layout = Layout::Undefined;
             bool sampleInGeneral = false;
             uint32_t step = Invalid, lastWriteStep = Invalid;
+            uint32_t readBarrierStep = Invalid, readBarrierIndex = Invalid;
         };
         std::vector<History> history(resources_.size());
         if (!initial.empty() && initial.size()!=resources_.size()) return fail("invalid initial states");
@@ -332,8 +333,7 @@ namespace Zero::RG
         }
         auto combine=[](State& into,State s){into.accesses|=s.accesses; into.stages|=s.stages;};
         std::vector<uint32_t> demandIndex(resources_.size(), Invalid);
-        for(size_t oi=0; oi<order.size(); ++oi) {
-            const auto id=order[oi];
+        for(auto id:order) {
             const auto& node=nodes_[id];
             Step step; step.rendering=graphics(node.command.op);
             struct Demand { State state{}; bool write=false, local=false; };
@@ -389,36 +389,33 @@ namespace Zero::RG
                 auto& h=history[r];
                 bool local=merge && d.local && h.step==index;
                 bool layoutChange=h.layout!=d.state.layout;
-                bool needsVisibility=h.lastWrite.accesses && (readScopes(d.state) & ~h.visible);
-                if(!local && (layoutChange || needsVisibility || (d.write && (h.readers.accesses || h.lastWrite.accesses)))) {
-                    State src=h.lastWrite;
-                    if(layoutChange || d.write) combine(src,h.readers);
-                    src.layout=h.layout;
-                    State dst=d.state;
-                    if(!d.write) {
-                        for(size_t oj=oi+1; oj<order.size(); ++oj) {
-                            const auto& fn=nodes_[order[oj]];
-                            bool fWrite=false, fMismatch=false, fSamples=false;
-                            for(const auto& fu:fn.uses)
-                                if(fu.value.resource==r && fu.access==Access::Sample) fSamples=true;
-                            State fRead{};
-                            for(const auto& fu:fn.uses) {
-                                if(fu.value.resource!=r || fu.access==Access::External) continue;
-                                if(fu.write) { fWrite=true; break; }
-                                const bool fro = fSamples || dst.layout==Layout::DepthReadOnly;
-                                const auto fl = layoutFor(resources_[r].desc, fu.access, h.sampleInGeneral, fro);
-                                if(fl!=dst.layout) { fMismatch=true; break; }
-                                fRead.accesses |= bit(fu.access);
-                                fRead.stages |= bit(fu.stage);
-                            }
-                            if(fWrite || fMismatch) break;
-                            combine(dst, fRead);
-                        }
-                    }
-                    current.barriers.push_back({r,src,dst});
-                    h.visible |= readScopes(dst);
+                // A transition ends the current run of compatible readers. A later
+                // return to this layout must synchronize with the new transition.
+                if(layoutChange || d.write) {
+                    h.readBarrierStep=Invalid;
+                    h.visible=0;
                 }
-                if(d.write) {h.lastWrite=d.state; h.readers={}; h.visible={}; h.lastWriteStep=index;}
+                // A previous frame can transition an externally initialized
+                // image without a graph writer. Chain new stages to those reads.
+                bool needsVisibility=(h.lastWrite.accesses || h.visible) && (readScopes(d.state) & ~h.visible);
+                if(h.readBarrierStep!=Invalid) {
+                    // The plan is still mutable. Extend the first barrier in place,
+                    // using stable indices even if either vector reallocates.
+                    auto& dst=plan.steps[h.readBarrierStep].barriers[h.readBarrierIndex].after;
+                    combine(dst,d.state);
+                    h.visible |= readScopes(dst);
+                } else if(!local && (layoutChange || needsVisibility || (d.write && (h.readers.accesses || h.lastWrite.accesses)))) {
+                    State src=h.lastWrite;
+                    if(layoutChange || d.write || !src.accesses) combine(src,h.readers);
+                    src.layout=h.layout;
+                    if(!d.write) {
+                        h.readBarrierStep=index;
+                        h.readBarrierIndex=static_cast<uint32_t>(current.barriers.size());
+                        h.visible |= readScopes(d.state);
+                    }
+                    current.barriers.push_back({r,src,d.state});
+                }
+                if(d.write) {h.lastWrite=d.state; h.readers={}; h.lastWriteStep=index;}
                 else combine(h.readers,d.state);
                 h.layout=d.state.layout; h.step=index;
             }

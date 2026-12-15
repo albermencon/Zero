@@ -16,6 +16,7 @@
 #include <Engine/Window.h>
 #include <Engine/Graphics/RenderResources.h>
 #include <GLFW/glfw3.h>
+#include <chrono>
 #include <limits>
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <imgui.h>
@@ -228,6 +229,9 @@ namespace Zero
         m_freePersistentStorageSlots.clear();
         m_persistentStorageSlots.clear();
         const uint32_t persistentStart = m_transientStoragePerSlot * MAX_FRAMES_IN_FLIGHT;
+        auto& stats = RenderInterfaceImpl::Get();
+        stats.rgTransientStoragePerSlot.store(m_transientStoragePerSlot, std::memory_order_relaxed);
+        stats.rgPersistentStorageCapacity.store(totalStorage - persistentStart, std::memory_order_relaxed);
         for (uint32_t s = totalStorage; s > persistentStart; --s)
             m_freePersistentStorageSlots.push_back(s - 1u);
     }
@@ -394,7 +398,12 @@ namespace Zero
             return false;
         }
 
-        // Wait for the previus frame to complete
+        // Keep fence time separate from swapchain acquisition and query collection.
+#ifdef ZERO_ENABLE_PROFILING
+        using Clock = std::chrono::steady_clock;
+        using Milliseconds = std::chrono::duration<float, std::milli>;
+        const auto frameWait = Clock::now();
+#endif
         vk::Result fenceResult = vk::Result::eSuccess;
         {
             ZERO_PROFILE_SCOPE("WaitForFence");
@@ -405,6 +414,7 @@ namespace Zero
         m_completedEpoch = std::max(m_completedEpoch, m_frameEpochs[currentFrame]);
 
 #ifdef ZERO_ENABLE_PROFILING
+        m_lastFrameTimings.cpuFenceWaitMs = Milliseconds(Clock::now() - frameWait).count();
         m_gpuProfiler.Collect(currentFrame, m_lastFrameTimings);
         m_gpuProfiler.ResetFrameState(currentFrame);
 #endif
@@ -443,7 +453,13 @@ namespace Zero
         {
             if (imagesInFlight[imageIndex] != VK_NULL_HANDLE)
             {
+#ifdef ZERO_ENABLE_PROFILING
+                const auto imageWait = Clock::now();
+#endif
                 (void)m_device.Get().waitForFences(imagesInFlight[imageIndex], vk::True, UINT64_MAX);
+#ifdef ZERO_ENABLE_PROFILING
+                m_lastFrameTimings.cpuFenceWaitMs += Milliseconds(Clock::now() - imageWait).count();
+#endif
             }
             imagesInFlight[imageIndex] = *m_syncobjects.GetInFlightFences()[currentFrame];
         }

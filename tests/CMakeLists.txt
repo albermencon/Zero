@@ -25,7 +25,6 @@ foreach(array_mode IN ITEMS 0 1)
 endforeach()
 
 # Compile RenderGraph GPU test shaders (Option B storage images + depth sampling + composites)
-set(_rg_shader_src "${CMAKE_CURRENT_SOURCE_DIR}/RenderGraphShaders.slang")
 set(_rg_shader_specs
     "RgSceneVert|sceneVert|vertex|RG_SCENE_VERT"
     "RgSceneFrag|sceneFrag|fragment|RG_SCENE_FRAG"
@@ -40,20 +39,7 @@ set(_rg_shader_specs
 )
 foreach(_spec IN LISTS _rg_shader_specs)
     string(REPLACE "|" ";" _parts "${_spec}")
-    list(GET _parts 0 _name)
-    list(GET _parts 1 _entry)
-    list(GET _parts 2 _stage)
-    list(GET _parts 3 _define)
-    set(_out "${CMAKE_CURRENT_BINARY_DIR}/${_name}.spv")
-    add_custom_command(
-        OUTPUT "${_out}.h"
-        COMMAND "${ZERO_SLANGC_EXE}" "${_rg_shader_src}" -target spirv -profile sm_6_6
-                -entry "${_entry}" -stage "${_stage}" "-D${_define}=1"
-                -source-embed-style u32 -source-embed-name "k${_name}" -o "${_out}"
-        DEPENDS "${_rg_shader_src}" ${ZERO_SLANGC_DEPENDS}
-        VERBATIM
-    )
-    target_sources(ZeroTests PRIVATE "${_out}.h")
+    zero_graph_shader(ZeroTests ${_parts})
 endforeach()
 target_include_directories(ZeroTests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 

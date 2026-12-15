@@ -312,6 +312,7 @@ namespace Zero
                         if((features & required)!=required) return "RGBA16F filtered storage unavailable";
                         target.texture=static_cast<VulkanTexture*>(CreateTexture(desc));
                         if(!target.texture) return "transient image allocation failed";
+                        impl.rgTransientImageAllocations.fetch_add(1, std::memory_order_relaxed);
                         target.usages=life.usages;
                         vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
                         vk::WriteDescriptorSet writes[]={

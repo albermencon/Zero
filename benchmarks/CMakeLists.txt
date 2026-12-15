@@ -35,6 +35,13 @@ file(GLOB_RECURSE BENCHMARK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DI
 add_executable(ZeroBenchmarks
     ${BENCHMARK_SOURCES}
 )
+zero_graph_shader(ZeroBenchmarks RgHistoryComp historyComp compute RG_HISTORY_COMP)
+
+# Isolate the allocation probe's replacement operator new from timed benchmarks.
+if(NOT BUILD_SHARED)
+    add_executable(ZeroGraphAllocations EXCLUDE_FROM_ALL GraphAllocations.cc)
+    target_link_libraries(ZeroGraphAllocations PRIVATE Zero)
+endif()
 
 # Link against the engine (Zero) and Google Benchmark
 target_link_libraries(ZeroBenchmarks PRIVATE
@@ -45,6 +52,7 @@ target_link_libraries(ZeroBenchmarks PRIVATE
 )
 
 target_include_directories(ZeroBenchmarks PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/moodycamel
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/highway

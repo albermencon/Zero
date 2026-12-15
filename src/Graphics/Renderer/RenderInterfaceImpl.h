@@ -116,6 +116,9 @@ namespace Zero
         std::atomic<uint64_t> rgLastTransientBytes{ 0 };
         std::atomic<uint64_t> rgPeakTransientBytes{ 0 };
         std::atomic<uint64_t> rgFallbackCount{ 0 };
+        std::atomic<uint32_t> rgTransientStoragePerSlot{ 0 };
+        std::atomic<uint32_t> rgPersistentStorageCapacity{ 0 };
+        std::atomic<uint64_t> rgTransientImageAllocations{ 0 };
 
         void Clear()
         {
@@ -142,6 +145,9 @@ namespace Zero
             rgLastTransientBytes.store(0, std::memory_order_relaxed);
             rgPeakTransientBytes.store(0, std::memory_order_relaxed);
             rgFallbackCount.store(0, std::memory_order_relaxed);
+            rgTransientStoragePerSlot.store(0, std::memory_order_relaxed);
+            rgPersistentStorageCapacity.store(0, std::memory_order_relaxed);
+            rgTransientImageAllocations.store(0, std::memory_order_relaxed);
         }
     };
 }

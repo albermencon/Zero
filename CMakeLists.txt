@@ -248,6 +248,21 @@ if(WIN32)
     add_subdirectory(tools/CrashHandler)
 endif()
 
+# Tests and benchmarks can be built independently, each with its own shader headers.
+function(zero_graph_shader target name entry stage define)
+    set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/RenderGraphShaders.slang")
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv")
+    add_custom_command(
+        OUTPUT "${out}.h"
+        COMMAND "${ZERO_SLANGC_EXE}" "${src}" -target spirv -profile sm_6_6
+                -entry "${entry}" -stage "${stage}" "-D${define}=1"
+                -source-embed-style u32 -source-embed-name "k${name}" -o "${out}"
+        DEPENDS "${src}" ${ZERO_SLANGC_DEPENDS}
+        VERBATIM
+    )
+    target_sources(${target} PRIVATE "${out}.h")
+endfunction()
+
 # Testing
 option(ZERO_BUILD_TESTS "Build and include the testing suite" ON)
 if(ZERO_BUILD_TESTS)

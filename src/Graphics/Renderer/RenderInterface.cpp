@@ -446,6 +446,9 @@ namespace Zero
         stats.lastTransientBytes = impl.rgLastTransientBytes.load(std::memory_order_relaxed);
         stats.peakTransientBytes = impl.rgPeakTransientBytes.load(std::memory_order_relaxed);
         stats.fallbackCount = impl.rgFallbackCount.load(std::memory_order_relaxed);
+        stats.transientStoragePerSlot = impl.rgTransientStoragePerSlot.load(std::memory_order_relaxed);
+        stats.persistentStorageCapacity = impl.rgPersistentStorageCapacity.load(std::memory_order_relaxed);
+        stats.transientImageAllocations = impl.rgTransientImageAllocations.load(std::memory_order_relaxed);
         return stats;
     }
 

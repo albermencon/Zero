@@ -194,6 +194,7 @@ namespace Zero::RHI
 		uint64_t frameIndex = 0;
 
 		float cpuBeginFrameMs = 0.0f;
+		float cpuFenceWaitMs = 0.0f;
 		float cpuTransfersMs = 0.0f;
 		float cpuRenderRecordMs = 0.0f;
 		float cpuSwapPresentMs = 0.0f;
