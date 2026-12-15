@@ -15,8 +15,9 @@ namespace Zero::RHI
 	{
         DepthPrepass = 0,
         Opaque       = 1,
-        Transparent  = 2,
-        UI           = 3
+        Sky          = 2,
+        Transparent  = 3,
+        UI           = 4
     };
 
 	enum class DrawCmdType : uint8_t 

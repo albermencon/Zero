@@ -49,6 +49,7 @@ namespace Zero
             switch (pass)
             {
             case RHI::RenderPass::DepthPrepass: return "Depth";
+            case RHI::RenderPass::Sky:          return "Sky";
             case RHI::RenderPass::Opaque:       return "Opaque";
             case RHI::RenderPass::Transparent:  return "Transparent";
             case RHI::RenderPass::UI:           return "UI";
