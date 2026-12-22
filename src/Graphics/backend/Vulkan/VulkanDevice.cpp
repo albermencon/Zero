@@ -1238,6 +1238,10 @@ namespace Zero
             return false;
 
         const size_t alignedSize = static_cast<size_t>((uploadBytes + 15ull) & ~15ull);
+        if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE && m_slabCursor > 0)
+        {
+            flushStagingSlab();
+        }
         if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE)
         {
             ZERO_CORE_ERROR("Staging slab exhausted for texture upload ({} bytes needed, {} available)",
@@ -1529,25 +1533,31 @@ namespace Zero
         {
             if (m_stagingMappedPtr)
             {
-                const size_t alignedSize = (sizeBytes + 15) & ~size_t(15);
-                if (m_slabCursor + alignedSize <= STAGING_SLAB_SIZE)
+                const uint8_t* srcBytes = static_cast<const uint8_t*>(data);
+                size_t srcOff = 0;
+                size_t remaining = sizeBytes;
+                while (remaining > 0)
                 {
+                    const size_t chunkSize = (std::min)(remaining, STAGING_SLAB_SIZE);
+                    const size_t alignedSize = (chunkSize + 15) & ~size_t(15);
+                    if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE)
+                    {
+                        flushStagingSlab();
+                    }
+
                     const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_slabCursor;
-                    memcpy(m_stagingMappedPtr + slabOffset, data, sizeBytes);
+                    memcpy(m_stagingMappedPtr + slabOffset, srcBytes + srcOff, chunkSize);
                     vmaFlushAllocation(m_memoryAllocator.GetAllocator(), m_stagingAllocation, slabOffset, alignedSize);
 
                     m_pendingStagingCopies.push_back({
                         vkDst->GetHandle(),
                         static_cast<VkDeviceSize>(slabOffset),
-                        static_cast<VkDeviceSize>(dstOffset),
-                        static_cast<VkDeviceSize>(sizeBytes)
+                        static_cast<VkDeviceSize>(dstOffset + srcOff),
+                        static_cast<VkDeviceSize>(chunkSize)
                     });
                     m_slabCursor += alignedSize;
-                }
-                else
-                {
-                    ZERO_CORE_ERROR("Staging slab exhausted: required {0} bytes, available {1} bytes",
-                                    alignedSize, STAGING_SLAB_SIZE - m_slabCursor);
+                    srcOff += chunkSize;
+                    remaining -= chunkSize;
                 }
             }
             else
@@ -1578,6 +1588,36 @@ namespace Zero
 
     void VulkanDevice::FlushTransfers()
     {
+    }
+
+    void VulkanDevice::flushStagingSlab()
+    {
+        if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
+        {
+            m_slabCursor = 0;
+            return;
+        }
+
+        vk::CommandBufferAllocateInfo cmdAlloc{};
+        cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
+        cmdAlloc.level = vk::CommandBufferLevel::ePrimary;
+        cmdAlloc.commandBufferCount = 1;
+        vk::raii::CommandBuffers cmds(m_device.Get(), cmdAlloc);
+        vk::raii::CommandBuffer& cmd = cmds[0];
+
+        cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+        static const std::unordered_set<VkBuffer> kEmptySynced;
+        recordPendingTransfers(cmd, kEmptySynced);
+        cmd.end();
+
+        vk::raii::Fence fence(m_device.Get(), vk::FenceCreateInfo{});
+        vk::SubmitInfo submit{};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &*cmd;
+        m_device.GetGraphicsQueue().submit(submit, *fence);
+        (void)m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX);
+
+        m_slabCursor = 0;
     }
 
     void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers)
