@@ -1510,9 +1510,6 @@ namespace Zero
         if (desc.memory != MemoryDomain::GPU)
         {
             allocInfo.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        }
-        if (desc.memory == MemoryDomain::GPUtoCPU)
-        {
             allocInfo.requiredFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
 

@@ -35,6 +35,32 @@ namespace Zero
             }
         }
 
+        [[nodiscard]] void* AcquireMappedBuffer(BufferHandle handle, uint64_t byteSize, uint64_t offset, uint8_t requiredAccess) noexcept
+        {
+            if (!handle.IsValid() || byteSize == 0)
+                return nullptr;
+
+            auto& impl = RenderInterfaceImpl::Get();
+            const uint32_t idx = handle.GetIndex();
+            if (idx == 0 || idx >= impl.bufferMeta.size())
+                return nullptr;
+
+            if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+                return nullptr;
+
+            const auto& meta = impl.bufferMeta[idx];
+            void* ptr = meta.mappedPtr.load(std::memory_order_acquire);
+            const uint64_t capacity = meta.byteSize.load(std::memory_order_acquire);
+            const uint8_t access = meta.hostAccess.load(std::memory_order_acquire);
+            if (!ptr || (access & requiredAccess) == 0 || offset > capacity || byteSize > capacity - offset)
+                return nullptr;
+
+            if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+                return nullptr;
+
+            return static_cast<uint8_t*>(ptr) + offset;
+        }
+
         template <typename RequestT, typename DescT, typename QueueT>
         PipelineHandle EnqueuePipelineRequest(RenderInterfaceImpl& impl, QueueT& queue, const DescT& desc)
         {
@@ -489,27 +515,23 @@ namespace Zero
 
     bool RenderInterface::ReadMappedBuffer(BufferHandle handle, void* outData, uint64_t byteSize, uint64_t offset) const noexcept
     {
-        if (!handle.IsValid() || !outData || byteSize == 0)
+        if (!outData)
             return false;
-
-        auto& impl = RenderInterfaceImpl::Get();
-        const uint32_t idx = handle.GetIndex();
-        if (idx == 0 || idx >= impl.bufferMeta.size())
+        const void* src = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostRead);
+        if (!src)
             return false;
+        std::memcpy(outData, src, static_cast<size_t>(byteSize));
+        return true;
+    }
 
-        if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+    bool RenderInterface::WriteMappedBuffer(BufferHandle handle, const void* data, uint64_t byteSize, uint64_t offset) const noexcept
+    {
+        if (!data)
             return false;
-
-        const auto& meta = impl.bufferMeta[idx];
-        void* ptr = meta.mappedPtr.load(std::memory_order_acquire);
-        const uint64_t capacity = meta.byteSize.load(std::memory_order_acquire);
-        if (!ptr || offset > capacity || byteSize > capacity - offset)
+        void* dst = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostWrite);
+        if (!dst)
             return false;
-
-        if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
-            return false;
-
-        std::memcpy(outData, static_cast<const uint8_t*>(ptr) + offset, static_cast<size_t>(byteSize));
+        std::memcpy(dst, data, static_cast<size_t>(byteSize));
         return true;
     }
 

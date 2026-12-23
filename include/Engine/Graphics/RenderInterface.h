@@ -132,6 +132,9 @@ namespace Zero
         // Lock-free host copy from a persistently mapped GPUtoCPU buffer.
         [[nodiscard]] bool ReadMappedBuffer(BufferHandle handle, void* outData, uint64_t byteSize, uint64_t offset = 0) const noexcept;
 
+        // Lock-free host copy into a persistently mapped coherent CPUtoGPU buffer.
+        [[nodiscard]] bool WriteMappedBuffer(BufferHandle handle, const void* data, uint64_t byteSize, uint64_t offset = 0) const noexcept;
+
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
 
     private:

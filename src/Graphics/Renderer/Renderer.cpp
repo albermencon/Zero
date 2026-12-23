@@ -384,14 +384,21 @@ namespace Zero
 				const uint32_t idx = req.handle.GetIndex();
 				if (idx > 0 && idx < impl.bufferMeta.size())
 				{
-					void* ptr = (req.desc.memory == MemoryDomain::GPUtoCPU) ? buffer->GetMappedPtr() : nullptr;
+					uint8_t access = 0;
+					if (req.desc.memory == MemoryDomain::GPUtoCPU)
+						access = kBufferHostRead;
+					else if (req.desc.memory == MemoryDomain::CPUtoGPU || req.desc.memory == MemoryDomain::CPUtoGPU_Coherent)
+						access = kBufferHostWrite;
+					void* ptr = access ? buffer->GetMappedPtr() : nullptr;
 					impl.bufferMeta[idx].mappedPtr.store(ptr, std::memory_order_release);
 					impl.bufferMeta[idx].byteSize.store(ptr ? static_cast<uint64_t>(buffer->GetSize()) : 0u, std::memory_order_release);
+					impl.bufferMeta[idx].hostAccess.store(ptr ? access : 0u, std::memory_order_release);
 				}
 				if (!impl.bufferRegistry.MarkReady(req.handle, buffer))
 				{
 					if (idx > 0 && idx < impl.bufferMeta.size())
 					{
+						impl.bufferMeta[idx].hostAccess.store(0u, std::memory_order_release);
 						impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
 						impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
 					}
@@ -479,6 +486,7 @@ namespace Zero
 				const uint32_t idx = handle.GetIndex();
 				if (idx > 0 && idx < impl.bufferMeta.size())
 				{
+					impl.bufferMeta[idx].hostAccess.store(0u, std::memory_order_release);
 					impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
 					impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
 				}

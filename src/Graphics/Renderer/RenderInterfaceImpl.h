@@ -41,15 +41,20 @@ namespace Zero
         std::vector<uint8_t> data;
     };
 
+    inline constexpr uint8_t kBufferHostRead  = 1u << 0;
+    inline constexpr uint8_t kBufferHostWrite = 1u << 1;
+
     struct BufferMetadata
     {
         std::atomic<void*> mappedPtr{ nullptr };
         std::atomic<uint64_t> byteSize{ 0 };
+        std::atomic<uint8_t> hostAccess{ 0 };
 
         void Reset() noexcept
         {
             mappedPtr.store(nullptr, std::memory_order_relaxed);
             byteSize.store(0, std::memory_order_relaxed);
+            hostAccess.store(0, std::memory_order_relaxed);
         }
     };
 
