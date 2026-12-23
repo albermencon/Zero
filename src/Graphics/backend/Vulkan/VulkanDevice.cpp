@@ -1288,11 +1288,13 @@ namespace Zero
             return false;
 
         VulkanTexture* vkTex = static_cast<VulkanTexture*>(dst);
-        if (update.mipLevel != 0 || update.arrayLayer >= vkTex->GetArrayLayers())
+        if (update.mipLevel >= vkTex->GetMipLevels() || update.arrayLayer >= vkTex->GetArrayLayers())
             return false;
-        if (update.dstX > vkTex->GetWidth() || update.dstY > vkTex->GetHeight() ||
-            update.width > vkTex->GetWidth() - update.dstX ||
-            update.height > vkTex->GetHeight() - update.dstY)
+        const uint32_t mipWidth = std::max(1u, vkTex->GetWidth() >> update.mipLevel);
+        const uint32_t mipHeight = std::max(1u, vkTex->GetHeight() >> update.mipLevel);
+        if (update.dstX > mipWidth || update.dstY > mipHeight ||
+            update.width > mipWidth - update.dstX ||
+            update.height > mipHeight - update.dstY)
         {
             ZERO_CORE_ERROR("UpdateTexture region out of bounds");
             return false;
@@ -1305,6 +1307,9 @@ namespace Zero
         const uint64_t rowBytes = static_cast<uint64_t>(update.width) * bpp;
         const uint64_t srcPitch = update.srcRowPitch == 0 ? rowBytes : static_cast<uint64_t>(update.srcRowPitch);
         if (srcPitch < rowBytes)
+            return false;
+
+        if (update.height > 1 && static_cast<uint64_t>(update.height - 1) > (std::numeric_limits<uint64_t>::max() - rowBytes) / srcPitch)
             return false;
 
         const uint64_t requiredInputBytes = update.height > 1

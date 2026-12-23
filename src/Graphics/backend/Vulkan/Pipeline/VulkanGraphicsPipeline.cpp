@@ -128,7 +128,7 @@ namespace Zero
 
         vk::PipelineRenderingCreateInfo pipelineRenderingCreateInfo{};
         pipelineRenderingCreateInfo.colorAttachmentCount = static_cast<uint32_t>(colorFormats.size());
-        pipelineRenderingCreateInfo.pColorAttachmentFormats = colorFormats.data();
+        pipelineRenderingCreateInfo.pColorAttachmentFormats = colorFormats.empty() ? nullptr : colorFormats.data();
         if (desc.renderTargetLayout.depthStencilFormat != PixelFormat::Undefined)
         {
             pipelineRenderingCreateInfo.depthAttachmentFormat = Vulkan::toVkFormat(desc.renderTargetLayout.depthStencilFormat);
@@ -230,7 +230,7 @@ namespace Zero
         colorBlending.logicOpEnable = desc.blendState.logicOpEnable ? vk::True : vk::False;
         colorBlending.logicOp = Vulkan::toVkLogicOp(desc.blendState.logicOp);
         colorBlending.attachmentCount = static_cast<uint32_t>(colorBlendAttachments.size());
-        colorBlending.pAttachments = colorBlendAttachments.data();
+        colorBlending.pAttachments = colorBlendAttachments.empty() ? nullptr : colorBlendAttachments.data();
         std::memcpy(colorBlending.blendConstants.data(), desc.blendState.blendConstants, sizeof(float) * 4);
 
         vk::GraphicsPipelineCreateInfo pipelineInfo{};

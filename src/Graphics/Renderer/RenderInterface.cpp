@@ -219,8 +219,7 @@ namespace Zero
     {
         auto& impl = RenderInterfaceImpl::Get();
         if (!handle.IsValid() || !update.data || update.dataSize == 0 ||
-            update.width == 0 || update.height == 0 ||
-            update.mipLevel != 0)
+            update.width == 0 || update.height == 0)
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture invalid parameters");
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
@@ -251,6 +250,15 @@ namespace Zero
             return;
         }
 
+        const uint32_t mipCount = meta.mipLevels.load(std::memory_order_acquire);
+        if (update.mipLevel >= mipCount)
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture mipLevel {} out of bounds (mipLevels={})",
+                            update.mipLevel, mipCount);
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
         if (update.arrayLayer >= meta.arrayLayers)
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture arrayLayer {} out of bounds (arrayLayers={})",
@@ -259,12 +267,14 @@ namespace Zero
             return;
         }
 
-        if (update.dstX > meta.width || update.dstY > meta.height ||
-            update.width > meta.width - update.dstX ||
-            update.height > meta.height - update.dstY)
+        const uint32_t mipWidth = std::max(1u, meta.width >> update.mipLevel);
+        const uint32_t mipHeight = std::max(1u, meta.height >> update.mipLevel);
+        if (update.dstX > mipWidth || update.dstY > mipHeight ||
+            update.width > mipWidth - update.dstX ||
+            update.height > mipHeight - update.dstY)
         {
-            ZERO_CORE_ERROR("RenderInterface::UpdateTexture rect out of bounds ({},{} {}x{} in {}x{})",
-                            update.dstX, update.dstY, update.width, update.height, meta.width, meta.height);
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture rect out of bounds ({},{} {}x{} in mip {} {}x{})",
+                            update.dstX, update.dstY, update.width, update.height, update.mipLevel, mipWidth, mipHeight);
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return;
         }
