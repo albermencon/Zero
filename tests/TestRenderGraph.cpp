@@ -586,3 +586,31 @@ TEST_CASE("RenderGraph - R32F Hi-Z mip chain frame 0 and frame 1+ WAR ordering")
         CHECK(p1.finalStates[hizRes1].layout == Layout::General);
     }
 }
+
+TEST_CASE("RenderGraph - Op::Copy buffer to buffer emits TransferDst to HostRead barrier") {
+    Graph g;
+    auto src = g.importBuffer({10}, 16, true);
+    auto dst = g.importBuffer({20}, 16, false);
+    auto copy = g.add("Copy count", {.op = Op::Copy});
+    g.read(copy, src, Access::TransferSrc);
+    dst = g.write(copy, dst, Access::TransferDst, Load::Discard);
+    g.read(g.add("Readback", {.op = Op::Export}), dst, Access::HostRead);
+
+    auto plan = g.compile(1, 1);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+    REQUIRE(plan.live.size() == 2);
+    CHECK(plan.live[0]);
+    CHECK(plan.live[1]);
+
+    bool sawHostReadBarrier = false;
+    for (const auto& step : plan.steps) {
+        for (const auto& b : step.barriers) {
+            if (b.resource == dst.resource &&
+                (b.before.accesses & bit(Access::TransferDst)) &&
+                (b.after.accesses & bit(Access::HostRead))) {
+                sawHostReadBarrier = true;
+            }
+        }
+    }
+    CHECK(sawHostReadBarrier);
+}

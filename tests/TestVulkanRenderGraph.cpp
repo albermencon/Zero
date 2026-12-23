@@ -479,15 +479,71 @@ TEST_CASE("Vulkan RenderGraph - upload after an in-flight graph reader")
     if (source.memory == MemoryDomain::GPU)
         CHECK(ri.GetRenderGraphStats().lastBarrierCount == firstBarriers + 1);
     for (auto [handle, expected] : {std::pair{before, first}, std::pair{after, second}}) {
-        auto* buffer = RenderInterfaceImpl::Get().bufferRegistry.GetBackendResource(handle);
-        REQUIRE(buffer);
-        auto* value = static_cast<const uint32_t*>(buffer->Map());
-        REQUIRE(value);
-        CHECK(*value == expected);
-        buffer->Unmap();
+        uint32_t value = 0;
+        REQUIRE(ri.ReadMappedBuffer(handle, &value, sizeof(value)));
+        CHECK(value == expected);
+        uint32_t oob = 0;
+        CHECK_FALSE(ri.ReadMappedBuffer(handle, &oob, sizeof(oob), 1));
+        CHECK_FALSE(ri.ReadMappedBuffer(handle, &oob, sizeof(oob) + 1));
+        CHECK_FALSE(ri.ReadMappedBuffer(handle, &oob, 0));
+        CHECK_FALSE(ri.ReadMappedBuffer(handle, nullptr, sizeof(oob)));
         ri.DestroyBuffer(handle);
+        CHECK_FALSE(ri.ReadMappedBuffer(handle, &oob, sizeof(oob)));
     }
+    uint32_t dummy = 0;
+    CHECK_FALSE(ri.ReadMappedBuffer({}, &dummy, sizeof(dummy)));
+    CHECK_FALSE(ri.ReadMappedBuffer(BufferHandle{0xDEAD0001u}, &dummy, sizeof(dummy)));
+    if (source.memory == MemoryDomain::GPU)
+        CHECK_FALSE(ri.ReadMappedBuffer(src, &dummy, sizeof(dummy)));
     ri.DestroyBuffer(src);
+}
+
+TEST_CASE("Vulkan RenderGraph - ReadMappedBuffer reads offset bytes and rejects stale or GPU-only handles")
+{
+    RgTestFixture fx(64, 64, "RGReadMappedBuffer");
+    auto& renderer = Renderer::Get();
+    auto& ri = RenderInterface::Get();
+
+    const uint32_t payload[4] = { 0x10203040u, 0x50607080u, 0x90A0B0C0u, 0xD0E0F001u };
+    BufferDesc srcDesc{
+        .size = sizeof(payload),
+        .usage = BufferUsage::TransferSrc | BufferUsage::TransferDst,
+        .memory = MemoryDomain::GPU,
+        .initialData = payload,
+        .initialDataSize = sizeof(payload)
+    };
+    const BufferHandle src = ri.CreateBuffer(srcDesc);
+    const BufferHandle dst = ri.CreateBuffer({
+        .size = sizeof(payload),
+        .usage = BufferUsage::TransferDst,
+        .memory = MemoryDomain::GPUtoCPU
+    });
+
+    auto* frame = fx.BeginWithScene();
+    auto& g = frame->graph;
+    auto copy = g.add("Copy payload", {.op = Op::Copy});
+    g.read(copy, g.importBuffer(src), Access::TransferSrc);
+    auto out = g.write(copy, g.importBuffer(dst, sizeof(payload), false), Access::TransferDst, Load::Discard);
+    g.read(g.add("Host readback", {.op = Op::Export}), out, Access::HostRead);
+    renderer.SubmitFrame(frame);
+    renderer.WaitIdle();
+
+    uint32_t readAll[4]{};
+    REQUIRE(ri.ReadMappedBuffer(dst, readAll, sizeof(readAll)));
+    for (int i = 0; i < 4; ++i)
+        CHECK(readAll[i] == payload[i]);
+
+    uint32_t word2 = 0;
+    REQUIRE(ri.ReadMappedBuffer(dst, &word2, sizeof(word2), 2 * sizeof(uint32_t)));
+    CHECK(word2 == payload[2]);
+
+    CHECK_FALSE(ri.ReadMappedBuffer(dst, &word2, sizeof(word2), UINT64_MAX - 1));
+    CHECK_FALSE(ri.ReadMappedBuffer(src, &word2, sizeof(word2)));
+
+    const BufferHandle stale = dst;
+    ri.DestroyBuffer(dst);
+    ri.DestroyBuffer(src);
+    CHECK_FALSE(ri.ReadMappedBuffer(stale, &word2, sizeof(word2)));
 }
 
 TEST_CASE("Vulkan RenderGraph - baseline parity, Option B depth vis, HDR readback and filtered composite")
