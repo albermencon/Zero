@@ -477,6 +477,32 @@ namespace Zero
         return b->GetDeviceAddress();
     }
 
+    bool RenderInterface::ReadMappedBuffer(BufferHandle handle, void* outData, uint64_t byteSize, uint64_t offset) const noexcept
+    {
+        if (!handle.IsValid() || !outData || byteSize == 0)
+            return false;
+
+        auto& impl = RenderInterfaceImpl::Get();
+        const uint32_t idx = handle.GetIndex();
+        if (idx == 0 || idx >= impl.bufferMeta.size())
+            return false;
+
+        if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+            return false;
+
+        const auto& meta = impl.bufferMeta[idx];
+        void* ptr = meta.mappedPtr.load(std::memory_order_acquire);
+        const uint64_t capacity = meta.byteSize.load(std::memory_order_acquire);
+        if (!ptr || offset > capacity || byteSize > capacity - offset)
+            return false;
+
+        if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+            return false;
+
+        std::memcpy(outData, static_cast<const uint8_t*>(ptr) + offset, static_cast<size_t>(byteSize));
+        return true;
+    }
+
     RenderInterface::RenderGraphStats RenderInterface::GetRenderGraphStats() const noexcept
     {
         auto& impl = RenderInterfaceImpl::Get();

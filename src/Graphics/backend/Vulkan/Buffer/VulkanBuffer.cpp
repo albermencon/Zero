@@ -5,13 +5,14 @@
 
 namespace Zero 
 {
-    VulkanBuffer::VulkanBuffer(VulkanMemory* allocator, VkBuffer buffer, VmaAllocation allocation, size_t size, BufferUsage usage, MemoryDomain domain)
+    VulkanBuffer::VulkanBuffer(VulkanMemory* allocator, VkBuffer buffer, VmaAllocation allocation, size_t size, BufferUsage usage, MemoryDomain domain, void* mappedPtr)
         : m_allocator(allocator)
         , m_buffer(buffer)
         , m_allocation(allocation)
         , m_size(size)
         , m_usage(usage)
         , m_domain(domain)
+        , m_mappedPtr(mappedPtr)
     {
     }
 

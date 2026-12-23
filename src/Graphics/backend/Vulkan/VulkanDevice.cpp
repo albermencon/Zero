@@ -1506,9 +1506,14 @@ namespace Zero
         {
             allocInfo.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT;
         }
+        if (desc.memory == MemoryDomain::GPUtoCPU)
+        {
+            allocInfo.requiredFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
 
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
+        VmaAllocationInfo allocResult{};
 
         VkResult result = vmaCreateBuffer(
             m_memoryAllocator.GetAllocator(),
@@ -1516,7 +1521,7 @@ namespace Zero
             &allocInfo,
             &buffer,
             &allocation,
-            nullptr
+            &allocResult
         );
 
         if (result != VK_SUCCESS)
@@ -1525,7 +1530,8 @@ namespace Zero
             return nullptr;
         }
 
-        VulkanBuffer* vulkanBuffer = new VulkanBuffer(&m_memoryAllocator, buffer, allocation, desc.size, desc.usage, desc.memory);
+        void* mappedPtr = (desc.memory != MemoryDomain::GPU) ? allocResult.pMappedData : nullptr;
+        VulkanBuffer* vulkanBuffer = new VulkanBuffer(&m_memoryAllocator, buffer, allocation, desc.size, desc.usage, desc.memory, mappedPtr);
 
         if (bufferInfo.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
         {

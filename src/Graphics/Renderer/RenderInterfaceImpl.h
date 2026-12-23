@@ -41,6 +41,18 @@ namespace Zero
         std::vector<uint8_t> data;
     };
 
+    struct BufferMetadata
+    {
+        std::atomic<void*> mappedPtr{ nullptr };
+        std::atomic<uint64_t> byteSize{ 0 };
+
+        void Reset() noexcept
+        {
+            mappedPtr.store(nullptr, std::memory_order_relaxed);
+            byteSize.store(0, std::memory_order_relaxed);
+        }
+    };
+
     static constexpr uint32_t kMaxTextureMipLevels = 16;
 
     struct TextureMetadata
@@ -108,6 +120,7 @@ namespace Zero
         }
 
         ResourceRegistry<Buffer*, BufferHandle, 65536> bufferRegistry;
+        std::array<BufferMetadata, 65536> bufferMeta{};
         uint32_t bindlessCapacity = 0;
         bool supportsSceneDepthSampling = false;
         bool supportsStorageImages = false;
@@ -152,6 +165,8 @@ namespace Zero
                 pendingDestroys.clear();
             }
             bufferRegistry.ResetAll();
+            for (auto& meta : bufferMeta)
+                meta.Reset();
             textureRegistry.ResetAll();
             pipelineRegistry.ResetAll();
             pendingTextureCreates.store(0, std::memory_order_relaxed);

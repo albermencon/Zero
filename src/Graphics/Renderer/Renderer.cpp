@@ -7,6 +7,7 @@
 #include <semaphore>
 #include <algorithm>
 #include "Graphics/core/GraphicsCore.h"
+#include "Graphics/core/Buffer.h"
 #include "Graphics/core/Texture.h"
 #include "Graphics/BackendFactory/GraphicsBackendFactory.h"
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
@@ -380,7 +381,22 @@ namespace Zero
 			Buffer* buffer = m_backend->CreateBuffer(req.desc);
 			if (buffer)
 			{
-				impl.bufferRegistry.MarkReady(req.handle, buffer);
+				const uint32_t idx = req.handle.GetIndex();
+				if (idx > 0 && idx < impl.bufferMeta.size())
+				{
+					void* ptr = (req.desc.memory == MemoryDomain::GPUtoCPU) ? buffer->GetMappedPtr() : nullptr;
+					impl.bufferMeta[idx].mappedPtr.store(ptr, std::memory_order_release);
+					impl.bufferMeta[idx].byteSize.store(ptr ? static_cast<uint64_t>(buffer->GetSize()) : 0u, std::memory_order_release);
+				}
+				if (!impl.bufferRegistry.MarkReady(req.handle, buffer))
+				{
+					if (idx > 0 && idx < impl.bufferMeta.size())
+					{
+						impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
+						impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
+					}
+					m_backend->DestroyBuffer(buffer);
+				}
 			}
 			else
 			{
@@ -460,6 +476,12 @@ namespace Zero
 				BufferHandle handle{ it->handleValue };
 				Buffer* buffer = impl.bufferRegistry.GetBackendResource(handle);
 				if (buffer) m_backend->DestroyBuffer(buffer);
+				const uint32_t idx = handle.GetIndex();
+				if (idx > 0 && idx < impl.bufferMeta.size())
+				{
+					impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
+					impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
+				}
 				impl.bufferRegistry.ReclaimSlot(handle);
 			}
 			else if (it->type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Texture))

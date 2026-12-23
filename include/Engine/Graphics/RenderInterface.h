@@ -129,6 +129,9 @@ namespace Zero
 
         [[nodiscard]] uint64_t GetBufferDeviceAddress(BufferHandle handle) const noexcept;
 
+        // Lock-free host copy from a persistently mapped GPUtoCPU buffer.
+        [[nodiscard]] bool ReadMappedBuffer(BufferHandle handle, void* outData, uint64_t byteSize, uint64_t offset = 0) const noexcept;
+
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
 
     private:
