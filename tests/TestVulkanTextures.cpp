@@ -656,3 +656,180 @@ TEST_CASE("Vulkan - Mip-chain R32_Float resolution, storage descriptors, and inv
     CHECK(stats.retiredPendingFence == 0);
     CHECK(stats.pendingTextures == 0);
 }
+
+TEST_CASE("Vulkan - Multi-mip UpdateTexture validation and Texture2DArray full mip chain")
+{
+    WindowProps props("VulkanMultiMipTest", BackendType::Vulkan, 64, 64, false, false, false, false);
+    Window window(props);
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    auto& ri = RenderInterface::Get();
+
+    constexpr uint32_t W = 8;
+    constexpr uint32_t H = 4;
+    constexpr uint32_t Layers = 2;
+    constexpr uint32_t ExpectedMips = 4; // 8x4, 4x2, 2x1, 1x1
+
+    ImageDesc desc = ImageDesc::Texture2DArray(W, H, Layers, PixelFormat::RGBA8_UNorm_sRGB, 0);
+    desc.usage = ImageUsage::Sampled | ImageUsage::CopyDst | ImageUsage::CopySrc;
+    desc.debugName = "TestMultiMipArray";
+
+    TextureHandle tex = ri.CreateTexture(desc);
+    REQUIRE(tex.IsValid());
+    CHECK(ri.GetTextureMipCount(tex) == ExpectedMips);
+
+    std::vector<uint8_t> expectedMip0(static_cast<size_t>(W) * H * 4 * Layers, 0);
+    std::vector<std::vector<uint8_t>> mipBuffers;
+    mipBuffers.reserve(ExpectedMips * Layers);
+
+    uint64_t expectedValidUploads = 0;
+    for (uint32_t layer = 0; layer < Layers; ++layer)
+    {
+        for (uint32_t mip = 0; mip < ExpectedMips; ++mip)
+        {
+            const uint32_t mw = std::max(1u, W >> mip);
+            const uint32_t mh = std::max(1u, H >> mip);
+            const uint32_t pitch = (mip == 1) ? (mw * 4 + 12) : (mw * 4);
+            std::vector<uint8_t> data(static_cast<size_t>(mh) * pitch, 0x7F);
+            for (uint32_t y = 0; y < mh; ++y)
+            {
+                for (uint32_t x = 0; x < mw; ++x)
+                {
+                    const uint8_t r = static_cast<uint8_t>(20 + layer * 80 + mip * 25 + x * 7);
+                    const uint8_t g = static_cast<uint8_t>(40 + layer * 60 + mip * 20 + y * 11);
+                    const uint8_t b = static_cast<uint8_t>(60 + ((x + y + mip + layer) & 1u) * 150);
+                    const uint8_t a = 255;
+
+                    const size_t sIdx = static_cast<size_t>(y) * pitch + x * 4;
+                    data[sIdx + 0] = r;
+                    data[sIdx + 1] = g;
+                    data[sIdx + 2] = b;
+                    data[sIdx + 3] = a;
+
+                    if (mip == 0)
+                    {
+                        const size_t eIdx = (static_cast<size_t>(layer) * W * H + static_cast<size_t>(y) * W + x) * 4;
+                        expectedMip0[eIdx + 0] = r;
+                        expectedMip0[eIdx + 1] = g;
+                        expectedMip0[eIdx + 2] = b;
+                        expectedMip0[eIdx + 3] = a;
+                    }
+                }
+            }
+
+            TextureUpdate upd{};
+            upd.data = data.data();
+            upd.dataSize = data.size();
+            upd.mipLevel = mip;
+            upd.arrayLayer = layer;
+            upd.width = mw;
+            upd.height = mh;
+            upd.srcRowPitch = (mip == 1) ? pitch : 0;
+            ri.UpdateTexture(tex, upd);
+            ++expectedValidUploads;
+            mipBuffers.push_back(std::move(data));
+        }
+    }
+
+    const uint32_t beforeFailed = ri.GetTextureResourceStats().failedRequests;
+    uint8_t dummy[64]{};
+    // mipLevel == mipCount
+    {
+        TextureUpdate bad{};
+        bad.data = dummy;
+        bad.dataSize = sizeof(dummy);
+        bad.mipLevel = ExpectedMips;
+        bad.width = 1;
+        bad.height = 1;
+        ri.UpdateTexture(tex, bad);
+    }
+    // mipLevel way out of range
+    {
+        TextureUpdate bad{};
+        bad.data = dummy;
+        bad.dataSize = sizeof(dummy);
+        bad.mipLevel = UINT32_MAX;
+        bad.width = 1;
+        bad.height = 1;
+        ri.UpdateTexture(tex, bad);
+    }
+    // Oversized width/height for mip 2 (2x1)
+    {
+        TextureUpdate bad{};
+        bad.data = dummy;
+        bad.dataSize = sizeof(dummy);
+        bad.mipLevel = 2;
+        bad.width = 3;
+        bad.height = 1;
+        ri.UpdateTexture(tex, bad);
+    }
+    // Non-zero offset overflowing mip 3 tail (1x1)
+    {
+        TextureUpdate bad{};
+        bad.data = dummy;
+        bad.dataSize = sizeof(dummy);
+        bad.mipLevel = 3;
+        bad.dstX = 1;
+        bad.width = 1;
+        bad.height = 1;
+        ri.UpdateTexture(tex, bad);
+    }
+    // Oversized data shortfall for mip 1 (4x2 requires 32 bytes)
+    {
+        TextureUpdate bad{};
+        bad.data = dummy;
+        bad.dataSize = 28;
+        bad.mipLevel = 1;
+        bad.width = 4;
+        bad.height = 2;
+        ri.UpdateTexture(tex, bad);
+    }
+    CHECK(ri.GetTextureResourceStats().failedRequests == beforeFailed + 5);
+
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(tex));
+    CHECK(ri.GetStagedTextureUpdateCount(tex) == expectedValidUploads);
+
+    {
+        const Texture* native = RenderInterfaceImpl::Get().textureRegistry.GetBackendResource(tex);
+        REQUIRE(native != nullptr);
+        CHECK(native->GetMipLevels() == ExpectedMips);
+        CHECK(native->GetArrayLayers() == Layers);
+        CHECK(native->GetViewType() == ImageViewType::View2DArray);
+        CHECK(native->IsArray());
+    }
+
+    // Re-upload mip 3 tail (1x1) on a subsequent frame to test ShaderReadOnlyOptimal -> TransferDst -> ShaderReadOnlyOptimal
+    {
+        uint8_t tailPixel[4] = { 255, 128, 64, 255 };
+        TextureUpdate tail{};
+        tail.data = tailPixel;
+        tail.dataSize = sizeof(tailPixel);
+        tail.mipLevel = 3;
+        tail.arrayLayer = 1;
+        tail.width = 1;
+        tail.height = 1;
+        ri.UpdateTexture(tex, tail);
+        ++expectedValidUploads;
+    }
+
+    PumpFrames(frameIndex, 1);
+    CHECK(ri.GetStagedTextureUpdateCount(tex) == expectedValidUploads);
+
+    std::vector<uint8_t> readback;
+    REQUIRE(ri.ReadbackTexture(tex, readback));
+    REQUIRE(readback.size() == expectedMip0.size());
+    CHECK(std::memcmp(readback.data(), expectedMip0.data(), expectedMip0.size()) == 0);
+
+    ri.DestroyTexture(tex);
+    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    Renderer::Get().Shutdown();
+    SceneManager::Get().Shutdown();
+
+    const auto stats = ri.GetTextureResourceStats();
+    CHECK(stats.liveNativeTextures == 0);
+    CHECK(stats.retiredPendingFence == 0);
+    CHECK(stats.pendingTextures == 0);
+}

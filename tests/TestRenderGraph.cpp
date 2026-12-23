@@ -614,3 +614,67 @@ TEST_CASE("RenderGraph - Op::Copy buffer to buffer emits TransferDst to HostRead
     }
     CHECK(sawHostReadBarrier);
 }
+
+TEST_CASE("RenderGraph - depth-only DepthPrepass feeds Opaque pass") {
+    Graph g;
+    auto color = g.image("Backbuffer", {.source = Source::Swapchain, .format = Format::Surface});
+    auto depth = g.image("Scene depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+
+    auto prepass = g.add("DepthPrepass", {
+        .op = Op::DrawList,
+        .first = Zero::RHI::RenderPass::DepthPrepass,
+        .last = Zero::RHI::RenderPass::DepthPrepass
+    });
+    depth = g.write(prepass, depth, Access::DepthWrite, Load::Clear);
+
+    auto opaque = g.add("Opaque", {
+        .op = Op::DrawList,
+        .first = Zero::RHI::RenderPass::Opaque,
+        .last = Zero::RHI::RenderPass::Sky
+    });
+    color = g.write(opaque, color, Access::Color, Load::Clear);
+
+    bool opaqueWritesDepth = false;
+    SUBCASE("Opaque reads depth (DepthRead)") {
+        g.read(opaque, depth, Access::DepthRead);
+    }
+    SUBCASE("Opaque writes depth (DepthWrite Preserve)") {
+        opaqueWritesDepth = true;
+        depth = g.write(opaque, depth, Access::DepthWrite, Load::Preserve);
+    }
+    g.present(color);
+
+    auto plan = g.compile(128, 72);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+    REQUIRE(std::ranges::count_if(plan.steps, [](const Step& s) { return s.rendering; }) == 2);
+
+    const auto& step0 = plan.steps[0];
+    CHECK(step0.rendering);
+    CHECK(step0.color.resource == Invalid);
+    CHECK(step0.depth.resource == depth.resource);
+    CHECK(step0.depth.load == Load::Clear);
+    CHECK(step0.depth.store);
+    CHECK_FALSE(step0.depth.readOnly);
+
+    const auto& step1 = plan.steps[1];
+    CHECK(step1.rendering);
+    CHECK(step1.color.resource == color.resource);
+    CHECK(step1.color.load == Load::Clear);
+    CHECK(step1.color.store);
+    CHECK(step1.depth.resource == depth.resource);
+    CHECK(step1.depth.load == Load::Preserve);
+    CHECK_FALSE(step1.depth.store);
+
+    bool sawDepthSync = false;
+    for (const auto& b : step1.barriers) {
+        if (b.resource == depth.resource) {
+            sawDepthSync = true;
+            CHECK(b.before.layout == Layout::Depth);
+            CHECK(b.after.layout == Layout::Depth);
+            CHECK((b.before.accesses & bit(Access::DepthWrite)) != 0);
+            const Access expectedAfter = opaqueWritesDepth ? Access::DepthWrite : Access::DepthRead;
+            CHECK((b.after.accesses & bit(expectedAfter)) != 0);
+        }
+    }
+    CHECK(sawDepthSync);
+}

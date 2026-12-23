@@ -1040,3 +1040,115 @@ TEST_CASE("Vulkan RenderGraph - split/default alternation, resize, fallback reco
         CHECK(avgMs < 0.5);
     }
 }
+
+TEST_CASE("Vulkan RenderGraph - depth-only DepthPrepass executes before Opaque Equal test")
+{
+    RgTestFixture fx(128, 96, "RGDepthPrepass");
+    auto& ri = RenderInterface::Get();
+
+    GraphicsPipelineDesc prepassDesc{};
+    prepassDesc.debugName = "RgTestDepthOnlyPrepass";
+    prepassDesc.shaders.vertex.spvData = kRgSceneVert;
+    prepassDesc.shaders.vertex.spvSize = sizeof(kRgSceneVert);
+    prepassDesc.rasterizerState.cullMode = CullMode::None;
+    prepassDesc.depthStencilState.depthTestEnable = true;
+    prepassDesc.depthStencilState.depthWriteEnable = true;
+    prepassDesc.depthStencilState.depthCompareOp = CompareOp::Less;
+    prepassDesc.blendState.attachmentCount = 0;
+    prepassDesc.renderTargetLayout.colorCount = 0;
+    prepassDesc.renderTargetLayout.depthStencilFormat = PixelFormat::D32_Float;
+    const PipelineHandle prepassPipe = ri.CreateGraphicsPipeline(prepassDesc);
+
+    GraphicsPipelineDesc equalDesc{};
+    equalDesc.debugName = "RgTestOpaqueDepthEqual";
+    equalDesc.shaders.vertex.spvData = kRgSceneVert;
+    equalDesc.shaders.vertex.spvSize = sizeof(kRgSceneVert);
+    equalDesc.shaders.fragment.spvData = kRgSceneFrag;
+    equalDesc.shaders.fragment.spvSize = sizeof(kRgSceneFrag);
+    equalDesc.rasterizerState.cullMode = CullMode::None;
+    equalDesc.depthStencilState.depthTestEnable = true;
+    equalDesc.depthStencilState.depthWriteEnable = false;
+    equalDesc.depthStencilState.depthCompareOp = CompareOp::Equal;
+    equalDesc.renderTargetLayout.colorCount = 1;
+    equalDesc.renderTargetLayout.colorFormats[0] = PixelFormat::BGRA8_UNorm_sRGB;
+    equalDesc.renderTargetLayout.depthStencilFormat = PixelFormat::D32_Float;
+    const PipelineHandle equalPipe = ri.CreateGraphicsPipeline(equalDesc);
+
+    fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+    REQUIRE(ri.IsReady(prepassPipe));
+    REQUIRE(ri.IsReady(equalPipe));
+
+    const uint64_t fallbackBefore = ri.GetRenderGraphStats().fallbackCount;
+
+    ri.ArmFrameCapture();
+    Renderer::Get().RequestFrame();
+    FrameData* frame = SceneManager::Get().BuildFrame(fx.frameIndex++, 0.016f);
+
+    RHI::DrawPacket prePacket{};
+    prePacket.sortKey = RHI::CreateSortKey(RHI::RenderPass::DepthPrepass, 0, prepassPipe.GetIndex(), 0, 0.0f);
+    prePacket.geometryId = 0xFFu;
+    prePacket.cmdType = static_cast<uint8_t>(RHI::DrawCmdType::Arrays);
+    prePacket.arrays.vertexCount = 12;
+    prePacket.arrays.firstVertex = 0;
+
+    RHI::DrawPacket opaquePacket{};
+    opaquePacket.sortKey = RHI::CreateSortKey(RHI::RenderPass::Opaque, 0, equalPipe.GetIndex(), 0, 0.0f);
+    opaquePacket.geometryId = 0xFFu;
+    opaquePacket.cmdType = static_cast<uint8_t>(RHI::DrawCmdType::Arrays);
+    opaquePacket.arrays.vertexCount = 12;
+    opaquePacket.arrays.firstVertex = 0;
+
+    frame->drawPackets.push_back(prePacket);
+    frame->drawPackets.push_back(opaquePacket);
+
+    auto& g = frame->graph;
+    auto color = g.image("Backbuffer", { .source = Source::Swapchain, .format = Format::Surface });
+    auto depth = g.image("Scene depth", { .source = Source::SceneDepth, .format = Format::Depth32 });
+
+    auto prepass = g.add("DepthPrepass", {
+        .op = Op::DrawList,
+        .first = RHI::RenderPass::DepthPrepass,
+        .last = RHI::RenderPass::DepthPrepass
+    });
+    depth = g.write(prepass, depth, Access::DepthWrite, Load::Clear);
+
+    auto opaque = g.add("Opaque", {
+        .op = Op::DrawList,
+        .first = RHI::RenderPass::Opaque,
+        .last = RHI::RenderPass::Sky
+    });
+    color = g.write(opaque, color, Access::Color, Load::Clear);
+    g.read(opaque, depth, Access::DepthRead);
+    frame->sceneGraph = { opaque, color, depth };
+
+    Renderer::Get().SubmitFrame(frame);
+    Renderer::Get().WaitIdle();
+
+    const auto rgStats = ri.GetRenderGraphStats();
+    CHECK(rgStats.fallbackCount == fallbackBefore);
+    CHECK(rgStats.lastScopeCount == 2u);
+
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    REQUIRE(ri.ReadCapturedFrame(rgba, w, h));
+    REQUIRE(w > 0);
+    REQUIRE(h > 0);
+
+    // Quad 0 (left) is blue at z=0.25, Quad 1 (right) is green at z=0.75, center is sky clear.
+    const auto left = SampleCaptured(rgba, w, w / 4, h / 2);
+    const auto right = SampleCaptured(rgba, w, (w * 3) / 4, h / 2);
+    const auto center = SampleCaptured(rgba, w, w / 2, h / 2);
+    CHECK(left.b > left.g);
+    CHECK(left.b > 180);
+    CHECK(right.g > right.b);
+    CHECK(right.g > 180);
+    CHECK(center.b > center.g);
+    CHECK(center.r > left.r + 30);
+
+    ri.DestroyPipeline(prepassPipe);
+    ri.DestroyPipeline(equalPipe);
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT + 1; ++i)
+        fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+}
