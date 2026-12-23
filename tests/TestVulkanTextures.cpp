@@ -10,6 +10,7 @@
 #include "Graphics/core/Buffer.h"
 #include "Bindless0.spv.h"
 #include "Bindless1.spv.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -544,6 +545,111 @@ TEST_CASE("Vulkan - Bindless Texture2D and Texture2DArray compute sampling via B
     CHECK(ri.GetTextureBindlessIndex(flat) == 0);
     PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
     renderer.Shutdown();
+    SceneManager::Get().Shutdown();
+    const auto stats = ri.GetTextureResourceStats();
+    CHECK(stats.liveNativeTextures == 0);
+    CHECK(stats.retiredPendingFence == 0);
+    CHECK(stats.pendingTextures == 0);
+}
+
+TEST_CASE("Vulkan - Mip-chain R32_Float resolution, storage descriptors, and invalid handle guards")
+{
+    auto& ri = RenderInterface::Get();
+
+    CHECK(ri.GetTextureMipCount(TextureHandle{ 0 }) == 0u);
+    CHECK(ri.GetTextureMipCount(TextureHandle{ 1u << 16 }) == 0u);
+    CHECK(ri.GetStorageBindlessIndex(TextureHandle{ 0 }, 0) == UINT32_MAX);
+    CHECK(ri.GetStorageBindlessIndex(TextureHandle{ 1u << 16 }, 0) == UINT32_MAX);
+
+    WindowProps props("VulkanMipChainTest", BackendType::Vulkan, 64, 64, false, false, false, false);
+    Window window(props);
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    REQUIRE(ri.SupportsStorageImages());
+
+    auto makeStorage = [](uint32_t w, uint32_t h, uint32_t mips, PixelFormat fmt = PixelFormat::R32_Float) {
+        ImageDesc d = ImageDesc::StorageTarget(w, h, fmt);
+        d.mipLevels = mips;
+        return d;
+    };
+
+    const TextureHandle oddTex = ri.CreateTexture(makeStorage(17, 9, 0));
+    const TextureHandle oneByOne = ri.CreateTexture(makeStorage(1, 1, 0));
+    const TextureHandle twoByTwo = ri.CreateTexture(makeStorage(2, 2, 0));
+    const TextureHandle clampedPow2 = ri.CreateTexture(makeStorage(64, 32, 99));
+    const TextureHandle explicitMips = ri.CreateTexture(makeStorage(64, 32, 3));
+    const TextureHandle nonPow2Full = ri.CreateTexture(makeStorage(960, 540, 0));
+    ImageDesc arrDesc = ImageDesc::Texture2DArray(8, 8, 2, PixelFormat::RGBA8_UNorm, 0);
+    arrDesc.usage = arrDesc.usage | ImageUsage::Storage;
+    const TextureHandle arrStorage = ri.CreateTexture(arrDesc);
+
+    REQUIRE(oddTex.IsValid());
+    REQUIRE(oneByOne.IsValid());
+    REQUIRE(twoByTwo.IsValid());
+    REQUIRE(clampedPow2.IsValid());
+    REQUIRE(explicitMips.IsValid());
+    REQUIRE(nonPow2Full.IsValid());
+    REQUIRE(arrStorage.IsValid());
+
+    CHECK(ri.GetTextureMipCount(oddTex) == 5u);
+    CHECK(ri.GetTextureMipCount(oneByOne) == 1u);
+    CHECK(ri.GetTextureMipCount(twoByTwo) == 2u);
+    CHECK(ri.GetTextureMipCount(clampedPow2) == 7u);
+    CHECK(ri.GetTextureMipCount(explicitMips) == 3u);
+    CHECK(ri.GetTextureMipCount(nonPow2Full) == 10u);
+    CHECK(ri.GetTextureMipCount(arrStorage) == 4u);
+    CHECK(ri.GetStorageBindlessIndex(oddTex, 0) == UINT32_MAX);
+
+    PumpFrames(frameIndex, 1);
+
+    REQUIRE(ri.IsReady(oddTex));
+    REQUIRE(ri.IsReady(oneByOne));
+    REQUIRE(ri.IsReady(nonPow2Full));
+    REQUIRE(ri.IsReady(arrStorage));
+
+    std::vector<uint32_t> oddSlots;
+    for (uint32_t m = 0; m < 5u; ++m)
+    {
+        const uint32_t slot = ri.GetStorageBindlessIndex(oddTex, m);
+        CHECK(slot != UINT32_MAX);
+        CHECK(std::find(oddSlots.begin(), oddSlots.end(), slot) == oddSlots.end());
+        oddSlots.push_back(slot);
+    }
+    CHECK(ri.GetStorageBindlessIndex(oddTex, 5u) == UINT32_MAX);
+    CHECK(ri.GetStorageBindlessIndex(oddTex, 16u) == UINT32_MAX);
+    CHECK(ri.GetStorageBindlessIndex(oddTex, UINT32_MAX) == UINT32_MAX);
+
+    CHECK(ri.GetStorageBindlessIndex(oneByOne, 0u) != UINT32_MAX);
+    CHECK(ri.GetStorageBindlessIndex(oneByOne, 1u) == UINT32_MAX);
+
+    for (uint32_t m = 0; m < 10u; ++m)
+        CHECK(ri.GetStorageBindlessIndex(nonPow2Full, m) != UINT32_MAX);
+    CHECK(ri.GetStorageBindlessIndex(nonPow2Full, 10u) == UINT32_MAX);
+
+    CHECK(ri.GetStorageBindlessIndex(arrStorage, 0u) == UINT32_MAX);
+
+    const uint32_t oddIndex = oddTex.GetIndex();
+    const uint16_t oddGen = oddTex.GetGeneration();
+    ri.DestroyTexture(oddTex);
+    CHECK(ri.GetTextureMipCount(oddTex) == 0u);
+    CHECK(ri.GetStorageBindlessIndex(oddTex, 0u) == UINT32_MAX);
+
+    ri.DestroyTexture(oneByOne);
+    ri.DestroyTexture(twoByTwo);
+    ri.DestroyTexture(clampedPow2);
+    ri.DestroyTexture(explicitMips);
+    ri.DestroyTexture(nonPow2Full);
+    ri.DestroyTexture(arrStorage);
+
+    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+
+    const TextureHandle stale{ (static_cast<uint32_t>(oddGen) << 16) | oddIndex };
+    CHECK(ri.GetTextureMipCount(stale) == 0u);
+    CHECK(ri.GetStorageBindlessIndex(stale, 0u) == UINT32_MAX);
+
+    Renderer::Get().Shutdown();
     SceneManager::Get().Shutdown();
     const auto stats = ri.GetTextureResourceStats();
     CHECK(stats.liveNativeTextures == 0);

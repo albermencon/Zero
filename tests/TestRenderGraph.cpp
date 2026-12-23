@@ -471,3 +471,118 @@ TEST_CASE("RenderGraph - invalid graph diagnostics") {
     }
     CHECK_FALSE(bool(g.compile(32, 32)));
 }
+
+TEST_CASE("RenderGraph - R32F Hi-Z mip chain frame 0 and frame 1+ WAR ordering") {
+    constexpr uint32_t kMips = 5;
+    auto buildHiZGraph = [&](Graph& g, bool prevValid, bool readUninitialized) {
+        auto color = g.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+        auto depth = g.image("Depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+        auto prepass = g.add("DepthPrepass", {.op = Op::DrawList});
+        depth = g.write(prepass, depth, Access::DepthWrite, Load::Clear);
+
+        auto cull = g.add("ChunkCull", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 8}, true);
+        auto hiz = g.importTexture({7}, Format::R32F, {17, 9, 1}, prevValid);
+        if (prevValid || readUninitialized) {
+            g.read(cull, hiz, Access::Sample, Stage::Compute);
+            g.patch(cull, hiz, Binding::SampledIndex, 0, Stage::Compute);
+        }
+
+        auto mip0 = g.add("HiZ mip 0", {.op = Op::Dispatch, .pipeline = {2}, .constantSize = 8});
+        g.read(mip0, depth, Access::Sample, Stage::Compute);
+        g.patch(mip0, depth, Binding::SampledIndex, 0, Stage::Compute);
+        hiz = g.write(mip0, hiz, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        for (uint32_t m = 1; m < kMips; ++m) {
+            auto mipM = g.add("HiZ mip " + std::to_string(m), {.op = Op::Dispatch, .pipeline = {2}});
+            hiz = g.write(mipM, hiz, Access::StorageReadWrite, Load::Preserve, Stage::Compute);
+        }
+        g.exportImage(hiz);
+
+        auto opaque = g.add("Opaque", {.op = Op::DrawList});
+        color = g.write(opaque, color, Access::Color, Load::Clear);
+        g.read(opaque, depth, Access::DepthRead);
+        g.present(color);
+        return std::tuple{hiz.resource, depth.resource};
+    };
+
+    SUBCASE("rejects reading uninitialized Hi-Z on frame 0") {
+        Graph g;
+        (void)buildHiZGraph(g, false, true);
+        auto plan = g.compile(34, 18);
+        CHECK_FALSE(bool(plan));
+        CHECK(plan.error.find("undefined") != std::string::npos);
+    }
+
+    SUBCASE("frame 0 discards Undefined Hi-Z and frame 1+ orders WAR and preserves General") {
+        Graph g0;
+        const auto [hizRes0, depthRes0] = buildHiZGraph(g0, false, false);
+        std::vector<State> init0(g0.resources().size());
+        init0[hizRes0].layout = Layout::Undefined;
+        init0[hizRes0].sampleInGeneral = true;
+        auto p0 = g0.compile(34, 18, init0);
+        REQUIRE_MESSAGE(bool(p0), p0.error);
+
+        CHECK(p0.lifetimes[hizRes0].width == 17);
+        CHECK(p0.lifetimes[hizRes0].height == 9);
+        CHECK(p0.finalStates[hizRes0].layout == Layout::General);
+        CHECK(p0.finalStates[hizRes0].sampleInGeneral);
+
+        bool sawDepthComputeSample = false;
+        uint32_t hizBarriers0 = 0;
+        for (const auto& step : p0.steps) {
+            for (const auto& b : step.barriers) {
+                if (b.resource == depthRes0 && (b.after.accesses & bit(Access::Sample)) &&
+                    (b.after.stages & bit(Stage::Compute))) {
+                    sawDepthComputeSample = true;
+                    CHECK(b.before.layout == Layout::Depth);
+                    CHECK(b.after.layout == Layout::DepthReadOnly);
+                }
+                if (b.resource == hizRes0) {
+                    if (hizBarriers0 == 0) {
+                        CHECK(b.before.layout == Layout::Undefined);
+                        CHECK(b.after.layout == Layout::General);
+                        CHECK(b.after.accesses == bit(Access::StorageWrite));
+                    } else {
+                        CHECK(b.before.layout == Layout::General);
+                        CHECK(b.after.layout == Layout::General);
+                        CHECK(b.after.accesses == bit(Access::StorageReadWrite));
+                    }
+                    ++hizBarriers0;
+                }
+            }
+        }
+        CHECK(sawDepthComputeSample);
+        CHECK(hizBarriers0 == kMips);
+        CHECK(std::none_of(p0.edges.begin(), p0.edges.end(), [&](const Edge& e) {
+            return e.value.resource == hizRes0 && std::string(e.reason) == "WAR";
+        }));
+
+        Graph g1;
+        const auto [hizRes1, depthRes1] = buildHiZGraph(g1, true, false);
+        std::vector<State> init1(g1.resources().size());
+        init1[hizRes1] = p0.finalStates[hizRes0];
+        auto p1 = g1.compile(34, 18, init1);
+        REQUIRE_MESSAGE(bool(p1), p1.error);
+
+        const auto warIt = std::find_if(p1.edges.begin(), p1.edges.end(), [&](const Edge& e) {
+            return e.value.resource == hizRes1 && e.value.number == 1 && std::string(e.reason) == "WAR";
+        });
+        REQUIRE(warIt != p1.edges.end());
+        CHECK(g1.nodes()[warIt->from].name == "ChunkCull");
+        CHECK(g1.nodes()[warIt->to].name == "HiZ mip 0");
+
+        for (const auto& step : p1.steps) {
+            for (const auto& b : step.barriers) {
+                if (b.resource == hizRes1) {
+                    CHECK(b.before.layout == Layout::General);
+                    CHECK(b.after.layout == Layout::General);
+                }
+                if (b.resource == depthRes1 && (b.after.accesses & bit(Access::Sample))) {
+                    CHECK((b.after.stages & bit(Stage::Compute)) != 0);
+                    CHECK(b.after.layout == Layout::DepthReadOnly);
+                }
+            }
+        }
+        CHECK(p1.finalStates[hizRes1].layout == Layout::General);
+    }
+}
