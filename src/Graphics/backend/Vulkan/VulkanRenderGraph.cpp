@@ -136,7 +136,9 @@ namespace Zero
                     src.stages, src.access, dst.stages, dst.access,
                     imageLayout(b.before.layout), imageLayout(b.after.layout),
                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, p.image,
-                    {p.format == vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}
+                    {p.format == vk::Format::eD32Sfloat ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
+                     0, p.texture ? p.texture->GetMipLevels() : 1u,
+                     0, p.texture ? p.texture->GetArrayLayers() : 1u}
                 });
             } else {
                 m_rgScratchBufferBarriers.emplace_back(
@@ -290,8 +292,8 @@ namespace Zero
                     p.view = tex->GetImageView();
                     p.format = tex->GetVkFormat();
                     p.sampled = TextureHandle{d.handle}.GetIndex();
-                    if (auto it = m_persistentStorageSlots.find(tex); it != m_persistentStorageSlots.end())
-                        p.storage = it->second;
+                    if (auto it = m_persistentStorageSlots.find(tex); it != m_persistentStorageSlots.end() && !it->second.empty())
+                        p.storage = it->second[0];
                     const uint32_t storageMask = bit(Access::StorageRead) | bit(Access::StorageWrite) | bit(Access::StorageReadWrite);
                     if ((life.usages & storageMask) && p.storage == Invalid)
                         return g.resources()[r].name + ": persistent storage descriptor unavailable";

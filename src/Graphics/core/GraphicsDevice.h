@@ -32,6 +32,7 @@ namespace Zero
         virtual bool SupportsStorageImages() const noexcept { return false; }
         virtual void RegisterBindlessTexture(uint32_t, Texture*) {}
         virtual void UnregisterBindlessTexture(uint32_t, Texture*) {}
+        [[nodiscard]] virtual uint32_t GetStorageBindlessIndex(Texture*, uint32_t = 0) const noexcept { return UINT32_MAX; }
         virtual Texture* CreateTexture(const ImageDesc& desc) = 0;
         virtual void DestroyTexture(Texture* texture) = 0;
         virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) = 0;

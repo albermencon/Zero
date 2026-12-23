@@ -41,15 +41,33 @@ namespace Zero
         std::vector<uint8_t> data;
     };
 
+    static constexpr uint32_t kMaxTextureMipLevels = 16;
+
     struct TextureMetadata
     {
         uint32_t width = 0;
         uint32_t height = 0;
+        std::atomic<uint32_t> mipLevels{ 0 };
         uint32_t arrayLayers = 1;
         PixelFormat format = PixelFormat::Undefined;
         uint16_t generation = 0;
         bool alive = false;
         uint64_t stagedUpdates = 0;
+        std::array<std::atomic<uint32_t>, kMaxTextureMipLevels> storageBindlessIndices{};
+
+        void Reset() noexcept
+        {
+            width = 0;
+            height = 0;
+            mipLevels.store(0, std::memory_order_relaxed);
+            arrayLayers = 1;
+            format = PixelFormat::Undefined;
+            generation = 0;
+            alive = false;
+            stagedUpdates = 0;
+            for (auto& slot : storageBindlessIndices)
+                slot.store(UINT32_MAX, std::memory_order_relaxed);
+        }
     };
 
     struct PipelineCreateRequest
@@ -127,7 +145,8 @@ namespace Zero
                 pendingBuffers.clear();
                 pendingBufferUpdates.clear();
                 pendingTextureOps.clear();
-                textureMeta.fill(TextureMetadata{});
+                for (auto& meta : textureMeta)
+                    meta.Reset();
                 pendingPipelines.clear();
                 pendingComputePipelines.clear();
                 pendingDestroys.clear();

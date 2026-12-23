@@ -121,6 +121,12 @@ namespace Zero
         // and after the first upload has been submitted. Creation alone does not initialize pixels.
         [[nodiscard]] uint32_t GetTextureBindlessIndex(TextureHandle handle) const noexcept;
 
+        // Returns resolved mip count for a live texture handle (0 if invalid or destroyed).
+        [[nodiscard]] uint32_t GetTextureMipCount(TextureHandle handle) const noexcept;
+
+        // Returns set 0 binding 3 descriptor index for a storage texture mip level, or UINT32_MAX if unavailable.
+        [[nodiscard]] uint32_t GetStorageBindlessIndex(TextureHandle handle, uint32_t mipLevel = 0) const noexcept;
+
         [[nodiscard]] uint64_t GetBufferDeviceAddress(BufferHandle handle) const noexcept;
 
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;

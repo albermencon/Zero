@@ -533,14 +533,26 @@ namespace Zero
 					break;
 				}
 
+				m_backend->RegisterBindlessTexture(op.handle.GetIndex(), tex);
+				{
+					const uint32_t mipCount = std::min(tex->GetMipLevels(), kMaxTextureMipLevels);
+					Zero::ScopedLock lock(impl.queueMutex);
+					auto& meta = impl.textureMeta[op.handle.GetIndex()];
+					if (meta.alive && meta.generation == op.handle.GetGeneration())
+					{
+						for (uint32_t mip = 0; mip < kMaxTextureMipLevels; ++mip)
+							meta.storageBindlessIndices[mip].store(
+								mip < mipCount ? m_backend->GetStorageBindlessIndex(tex, mip) : UINT32_MAX,
+								std::memory_order_release);
+						meta.mipLevels.store(tex->GetMipLevels(), std::memory_order_release);
+					}
+				}
+
 				if (!impl.textureRegistry.MarkReady(op.handle, tex))
 				{
-					// Handle was canceled or became stale during allocation — release immediately
 					m_backend->DestroyTexture(tex);
 					break;
 				}
-
-				m_backend->RegisterBindlessTexture(op.handle.GetIndex(), tex);
 				impl.liveNativeTextures.fetch_add(1, std::memory_order_relaxed);
 				break;
 			}

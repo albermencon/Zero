@@ -87,6 +87,7 @@ namespace Zero
         void RegisterBindlessTexture(uint32_t slotIndex, Texture* texture) override;
         // Retired slots stay unreferenced until overwritten after fence completion.
         void UnregisterBindlessTexture(uint32_t, Texture*) override {}
+        [[nodiscard]] uint32_t GetStorageBindlessIndex(Texture* texture, uint32_t mipLevel = 0) const noexcept override;
         virtual Texture* CreateTexture(const ImageDesc& desc) override;
         virtual void DestroyTexture(Texture* texture) override;
         virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) override;
@@ -159,7 +160,7 @@ namespace Zero
         std::vector<GraphBuffer> m_graphBuffers[MAX_FRAMES_IN_FLIGHT];
         uint32_t m_transientStoragePerSlot = 0;
         std::vector<uint32_t> m_freePersistentStorageSlots;
-        std::unordered_map<const class VulkanTexture*, uint32_t> m_persistentStorageSlots;
+        std::unordered_map<const class VulkanTexture*, std::vector<uint32_t>> m_persistentStorageSlots;
         uint64_t m_graphFrameCounter = 0;
         void recordDrawList(vk::raii::CommandBuffer&, FrameData*, RHI::RenderPass first, RHI::RenderPass last);
         void recordUI(vk::raii::CommandBuffer&, FrameData*, RG::Op);

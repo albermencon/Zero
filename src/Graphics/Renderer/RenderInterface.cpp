@@ -5,6 +5,8 @@
 #include "Graphics/core/Buffer.h"
 #include <Engine/Log.h>
 #include <Engine/Thread/ScopedLock.h>
+#include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -19,6 +21,8 @@ namespace Zero
             {
             case PixelFormat::RGBA16_Float:
                 return 8;
+            case PixelFormat::R32_Float:
+                return 4;
             case PixelFormat::R8_UNorm:
                 return 1;
             case PixelFormat::RGBA8_UNorm:
@@ -145,7 +149,7 @@ namespace Zero
         if (desc.type != ImageType::Image2D ||
             desc.width == 0 || desc.height == 0 ||
             desc.width > kMaxDimension || desc.height > kMaxDimension ||
-            desc.depth != 1 || desc.mipLevels != 1 ||
+            desc.depth != 1 ||
             desc.arrayLayers == 0 || desc.arrayLayers > kMaxArrayLayers ||
             desc.samples != SampleCount::Count1 ||
             desc.isCubeCompatible ||
@@ -158,6 +162,9 @@ namespace Zero
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return TextureHandle{ 0 };
         }
+
+        const uint32_t maxMips = std::bit_width(std::max(desc.width, desc.height));
+        const uint32_t resolvedMipLevels = desc.mipLevels == 0 ? maxMips : std::min(desc.mipLevels, maxMips);
 
         const uint64_t pixelCount = static_cast<uint64_t>(desc.width) * static_cast<uint64_t>(desc.height);
         if (pixelCount > (std::numeric_limits<uint64_t>::max() / desc.arrayLayers) ||
@@ -186,19 +193,23 @@ namespace Zero
         req.type = TextureOpRequest::Type::Create;
         req.handle = handle;
         req.desc = desc;
+        req.desc.mipLevels = resolvedMipLevels;
         if (desc.debugName)
             req.ownedDebugName = desc.debugName;
         req.desc.debugName = nullptr;
 
         Zero::ScopedLock lock(impl.queueMutex);
-        impl.textureMeta[idx] = TextureMetadata{
-            desc.width,
-            desc.height,
-            desc.arrayLayers,
-            desc.format,
-            handle.GetGeneration(),
-            true
-        };
+        auto& meta = impl.textureMeta[idx];
+        meta.width = desc.width;
+        meta.height = desc.height;
+        meta.mipLevels.store(resolvedMipLevels, std::memory_order_release);
+        meta.arrayLayers = desc.arrayLayers;
+        meta.format = desc.format;
+        meta.generation = handle.GetGeneration();
+        meta.alive = true;
+        meta.stagedUpdates = 0;
+        for (auto& slot : meta.storageBindlessIndices)
+            slot.store(UINT32_MAX, std::memory_order_release);
         impl.pendingTextureOps.push_back(std::move(req));
         impl.pendingTextureCreates.fetch_add(1, std::memory_order_relaxed);
         return handle;
@@ -420,6 +431,35 @@ namespace Zero
         const auto index = handle.GetIndex();
         return handle.IsValid() && index < RenderInterfaceImpl::Get().bindlessCapacity && IsReady(handle)
             ? static_cast<uint32_t>(index) : 0u;
+    }
+
+    uint32_t RenderInterface::GetTextureMipCount(TextureHandle handle) const noexcept
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        const uint32_t idx = handle.GetIndex();
+        if (!handle.IsValid() || idx == 0 || idx >= impl.textureMeta.size())
+            return 0;
+        const ResourceState state = impl.textureRegistry.GetState(handle);
+        if (state != ResourceState::Pending && state != ResourceState::Ready)
+            return 0;
+        const uint32_t mipCount = impl.textureMeta[idx].mipLevels.load(std::memory_order_acquire);
+        const ResourceState postState = impl.textureRegistry.GetState(handle);
+        return (postState == ResourceState::Pending || postState == ResourceState::Ready) ? mipCount : 0u;
+    }
+
+    uint32_t RenderInterface::GetStorageBindlessIndex(TextureHandle handle, uint32_t mipLevel) const noexcept
+    {
+        auto& impl = RenderInterfaceImpl::Get();
+        const uint32_t idx = handle.GetIndex();
+        if (!handle.IsValid() || idx == 0 || idx >= impl.textureMeta.size() || mipLevel >= kMaxTextureMipLevels)
+            return UINT32_MAX;
+        if (!IsReady(handle))
+            return UINT32_MAX;
+        const auto& meta = impl.textureMeta[idx];
+        if (mipLevel >= meta.mipLevels.load(std::memory_order_acquire))
+            return UINT32_MAX;
+        const uint32_t slot = meta.storageBindlessIndices[mipLevel].load(std::memory_order_acquire);
+        return IsReady(handle) ? slot : UINT32_MAX;
     }
 
     bool RenderInterface::IsReady(PipelineHandle handle) const noexcept

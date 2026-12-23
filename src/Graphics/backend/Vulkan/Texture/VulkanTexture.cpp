@@ -10,12 +10,14 @@ namespace Zero
                                  vk::raii::ImageView imageView,
                                  vk::Format vkFormat,
                                  const ImageDesc& desc,
-                                 uint64_t version)
+                                 uint64_t version,
+                                 std::vector<vk::raii::ImageView> mipStorageViews)
         : Texture(desc, version)
         , m_allocator(allocator)
         , m_image(image)
         , m_allocation(allocation)
         , m_imageView(std::move(imageView))
+        , m_mipStorageViews(std::move(mipStorageViews))
         , m_vkFormat(vkFormat)
         , m_currentLayout(vk::ImageLayout::eUndefined)
     {
@@ -23,6 +25,9 @@ namespace Zero
 
     VulkanTexture::~VulkanTexture()
     {
+        for (auto& view : m_mipStorageViews)
+            view.clear();
+        m_mipStorageViews.clear();
         m_imageView.clear();
         if (m_image != VK_NULL_HANDLE && m_allocator && m_allocator->GetAllocator() != VK_NULL_HANDLE)
         {

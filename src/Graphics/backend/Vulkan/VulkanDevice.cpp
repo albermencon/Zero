@@ -16,6 +16,8 @@
 #include <Engine/Window.h>
 #include <Engine/Graphics/RenderResources.h>
 #include <GLFW/glfw3.h>
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <limits>
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
@@ -190,6 +192,7 @@ namespace Zero
             info.mipmapMode = linear ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest;
             info.addressModeU = info.addressModeV = info.addressModeW =
                 repeat ? vk::SamplerAddressMode::eRepeat : vk::SamplerAddressMode::eClampToEdge;
+            info.maxLod = VK_LOD_CLAMP_NONE;
             m_bindlessSamplers[i] = vk::raii::Sampler(device, info);
             samplers[i] = *m_bindlessSamplers[i];
         }
@@ -247,11 +250,46 @@ namespace Zero
             vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eGeneral };
             vk::WriteDescriptorSet sampleWrite{ *m_bindlessDescriptorSet, 0, slotIndex, 1,
                                                 vk::DescriptorType::eSampledImage, &image };
-            if (!m_freePersistentStorageSlots.empty())
+            const uint32_t mipCount = tex->GetMipLevels();
+            if (mipCount > 1 && tex->GetMipStorageViewCount() == mipCount)
+            {
+                if (m_freePersistentStorageSlots.size() >= mipCount)
+                {
+                    std::vector<uint32_t> slots;
+                    slots.reserve(mipCount);
+                    std::vector<vk::DescriptorImageInfo> infos;
+                    infos.reserve(mipCount);
+                    std::vector<vk::WriteDescriptorSet> writes;
+                    writes.reserve(mipCount + 1);
+                    writes.push_back(sampleWrite);
+                    for (uint32_t mip = 0; mip < mipCount; ++mip)
+                    {
+                        const uint32_t storageSlot = m_freePersistentStorageSlots.back();
+                        m_freePersistentStorageSlots.pop_back();
+                        slots.push_back(storageSlot);
+                        infos.push_back(vk::DescriptorImageInfo{ nullptr, tex->GetMipStorageImageView(mip), vk::ImageLayout::eGeneral });
+                    }
+                    for (uint32_t mip = 0; mip < mipCount; ++mip)
+                    {
+                        writes.push_back(vk::WriteDescriptorSet{
+                            *m_bindlessDescriptorSet, 3, slots[mip], 1, vk::DescriptorType::eStorageImage, &infos[mip]
+                        });
+                    }
+                    m_device.Get().updateDescriptorSets(writes, nullptr);
+                    m_persistentStorageSlots[tex] = std::move(slots);
+                }
+                else
+                {
+                    ZERO_CORE_ERROR("Insufficient persistent storage descriptor slots ({} needed, {} free)",
+                                    mipCount, m_freePersistentStorageSlots.size());
+                    m_device.Get().updateDescriptorSets(sampleWrite, nullptr);
+                }
+            }
+            else if (!m_freePersistentStorageSlots.empty())
             {
                 const uint32_t storageSlot = m_freePersistentStorageSlots.back();
                 m_freePersistentStorageSlots.pop_back();
-                m_persistentStorageSlots[tex] = storageSlot;
+                m_persistentStorageSlots[tex] = { storageSlot };
                 vk::WriteDescriptorSet writes[] = {
                     sampleWrite,
                     { *m_bindlessDescriptorSet, 3, storageSlot, 1, vk::DescriptorType::eStorageImage, &image }
@@ -270,6 +308,17 @@ namespace Zero
         vk::WriteDescriptorSet write{ *m_bindlessDescriptorSet, binding, slotIndex, 1,
                                       vk::DescriptorType::eSampledImage, &image };
         m_device.Get().updateDescriptorSets(write, nullptr);
+    }
+
+    uint32_t VulkanDevice::GetStorageBindlessIndex(Texture* texture, uint32_t mipLevel) const noexcept
+    {
+        if (!texture)
+            return UINT32_MAX;
+        const auto* tex = static_cast<const VulkanTexture*>(texture);
+        const auto it = m_persistentStorageSlots.find(tex);
+        if (it == m_persistentStorageSlots.end() || mipLevel >= it->second.size())
+            return UINT32_MAX;
+        return it->second[mipLevel];
     }
 
     void VulkanDevice::init() {
@@ -1016,6 +1065,8 @@ namespace Zero
             {
             case PixelFormat::RGBA16_Float:
                 return 8;
+            case PixelFormat::R32_Float:
+                return 4;
             case PixelFormat::R8_UNorm:
                 return 1;
             case PixelFormat::RGBA8_UNorm:
@@ -1030,6 +1081,7 @@ namespace Zero
 
         void TransitionImageSubresource(vk::raii::CommandBuffer& cmd,
                                         VkImage image,
+                                        uint32_t mipLevelCount,
                                         uint32_t layerCount,
                                         vk::ImageLayout oldLayout,
                                         vk::ImageLayout newLayout,
@@ -1050,7 +1102,7 @@ namespace Zero
             barrier.image = image;
             barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
             barrier.subresourceRange.baseMipLevel = 0;
-            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.levelCount = mipLevelCount;
             barrier.subresourceRange.baseArrayLayer = 0;
             barrier.subresourceRange.layerCount = layerCount;
 
@@ -1066,7 +1118,7 @@ namespace Zero
         const uint32_t maxLayers = m_physicaldevice.Get().getProperties().limits.maxImageArrayLayers;
         if (desc.type != ImageType::Image2D ||
             desc.width == 0 || desc.height == 0 ||
-            desc.depth != 1 || desc.mipLevels != 1 ||
+            desc.depth != 1 ||
             desc.arrayLayers == 0 || desc.arrayLayers > maxLayers ||
             desc.samples != SampleCount::Count1 ||
             desc.isCubeCompatible ||
@@ -1075,6 +1127,11 @@ namespace Zero
             ZERO_CORE_ERROR("Unsupported ImageDesc in VulkanDevice::CreateTexture");
             return nullptr;
         }
+
+        const uint32_t maxMips = std::bit_width(std::max(desc.width, desc.height));
+        const uint32_t mipCount = desc.mipLevels == 0 ? maxMips : std::min(desc.mipLevels, maxMips);
+        ImageDesc resolvedDesc = desc;
+        resolvedDesc.mipLevels = mipCount;
 
         const vk::Format vkFormat = Vulkan::toVkFormat(desc.format);
         if (vkFormat == vk::Format::eUndefined || GetTextureBpp(desc.format) == 0)
@@ -1099,7 +1156,7 @@ namespace Zero
         imageInfo.extent.width = desc.width;
         imageInfo.extent.height = desc.height;
         imageInfo.extent.depth = 1;
-        imageInfo.mipLevels = 1;
+        imageInfo.mipLevels = mipCount;
         imageInfo.arrayLayers = desc.arrayLayers;
         imageInfo.format = static_cast<VkFormat>(vkFormat);
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1132,6 +1189,7 @@ namespace Zero
             : vk::ImageViewType::e2D;
 
         vk::raii::ImageView imageView{ nullptr };
+        std::vector<vk::raii::ImageView> mipStorageViews;
         try
         {
             vk::ImageViewCreateInfo viewInfo{};
@@ -1140,14 +1198,34 @@ namespace Zero
             viewInfo.format = vkFormat;
             viewInfo.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
             viewInfo.subresourceRange.baseMipLevel = 0;
-            viewInfo.subresourceRange.levelCount = 1;
+            viewInfo.subresourceRange.levelCount = mipCount;
             viewInfo.subresourceRange.baseArrayLayer = 0;
             viewInfo.subresourceRange.layerCount = desc.arrayLayers;
             imageView = vk::raii::ImageView(m_device.Get(), viewInfo);
+
+            if (hasUsage(desc.usage, ImageUsage::Storage) && mipCount > 1 && viewType == vk::ImageViewType::e2D)
+            {
+                mipStorageViews.reserve(mipCount);
+                for (uint32_t mip = 0; mip < mipCount; ++mip)
+                {
+                    vk::ImageViewCreateInfo mipViewInfo{};
+                    mipViewInfo.image = image;
+                    mipViewInfo.viewType = vk::ImageViewType::e2D;
+                    mipViewInfo.format = vkFormat;
+                    mipViewInfo.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+                    mipViewInfo.subresourceRange.baseMipLevel = mip;
+                    mipViewInfo.subresourceRange.levelCount = 1;
+                    mipViewInfo.subresourceRange.baseArrayLayer = 0;
+                    mipViewInfo.subresourceRange.layerCount = 1;
+                    mipStorageViews.emplace_back(m_device.Get(), mipViewInfo);
+                }
+            }
         }
         catch (const std::exception& e)
         {
             ZERO_CORE_ERROR("Failed to create Vulkan ImageView: {}", e.what());
+            mipStorageViews.clear();
+            imageView.clear();
             vmaDestroyImage(m_memoryAllocator.GetAllocator(), image, allocation);
             return nullptr;
         }
@@ -1178,8 +1256,9 @@ namespace Zero
             allocation,
             std::move(imageView),
             vkFormat,
-            desc,
-            m_nextTextureVersion++
+            resolvedDesc,
+            m_nextTextureVersion++,
+            std::move(mipStorageViews)
         );
     }
 
@@ -1191,7 +1270,8 @@ namespace Zero
         VulkanTexture* vkTex = static_cast<VulkanTexture*>(texture);
         if (auto it = m_persistentStorageSlots.find(vkTex); it != m_persistentStorageSlots.end())
         {
-            m_freePersistentStorageSlots.push_back(it->second);
+            for (uint32_t slot : it->second)
+                m_freePersistentStorageSlots.push_back(slot);
             m_persistentStorageSlots.erase(it);
         }
         m_pendingImageUploads.erase(
@@ -1345,6 +1425,7 @@ namespace Zero
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
+            vkTex->GetMipLevels(),
             layers,
             oldLayout,
             vk::ImageLayout::eTransferSrcOptimal,
@@ -1374,6 +1455,7 @@ namespace Zero
         TransitionImageSubresource(
             cmd,
             vkTex->GetHandle(),
+            vkTex->GetMipLevels(),
             layers,
             vk::ImageLayout::eTransferSrcOptimal,
             restoreLayout,
@@ -1685,12 +1767,14 @@ namespace Zero
                     continue;
 
                 const vk::ImageLayout oldLayout = up.texture->GetLayout();
+                const uint32_t mipLevels = up.texture->GetMipLevels();
                 const uint32_t layers = up.texture->GetArrayLayers();
                 if (oldLayout == vk::ImageLayout::eUndefined)
                 {
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        mipLevels,
                         layers,
                         vk::ImageLayout::eUndefined,
                         vk::ImageLayout::eTransferDstOptimal,
@@ -1705,6 +1789,7 @@ namespace Zero
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        mipLevels,
                         layers,
                         oldLayout,
                         vk::ImageLayout::eTransferDstOptimal,
@@ -1721,6 +1806,7 @@ namespace Zero
                     TransitionImageSubresource(
                         commandBuffer,
                         up.texture->GetHandle(),
+                        mipLevels,
                         layers,
                         vk::ImageLayout::eTransferDstOptimal,
                         vk::ImageLayout::eTransferDstOptimal,
@@ -1760,6 +1846,7 @@ namespace Zero
                 TransitionImageSubresource(
                     commandBuffer,
                     tex->GetHandle(),
+                    tex->GetMipLevels(),
                     tex->GetArrayLayers(),
                     vk::ImageLayout::eTransferDstOptimal,
                     finalLayout,
