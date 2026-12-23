@@ -4,6 +4,7 @@
 
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
 #include <Engine/Log.h>
+#include <algorithm>
 #include <cstring>
 
 namespace Zero
@@ -82,30 +83,33 @@ namespace Zero
         if (!frame.submitted || frame.recordedZoneCount == 0 || !*frame.queryPool)
             return;
 
+        const uint32_t queryCount = std::min(frame.allocatedQueryCount, MAX_QUERIES_PER_FRAME);
+        if (queryCount == 0)
+            return;
+
+        std::array<uint64_t, MAX_QUERIES_PER_FRAME> timestamps{};
         constexpr vk::QueryResultFlags resultFlags =
             vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait;
+
+        if (frame.queryPool.getDispatcher()->vkGetQueryPoolResults(
+                static_cast<VkDevice>(frame.queryPool.getDevice()),
+                static_cast<VkQueryPool>(*frame.queryPool),
+                0,
+                queryCount,
+                static_cast<size_t>(queryCount) * sizeof(uint64_t),
+                timestamps.data(),
+                sizeof(uint64_t),
+                static_cast<VkQueryResultFlags>(resultFlags)) != VK_SUCCESS)
+            return;
 
         for (uint32_t i = 0; i < frame.recordedZoneCount; ++i)
         {
             const ZoneRecord& zone = frame.zones[i];
-            if (!zone.valid)
+            if (!zone.valid || zone.startQuery >= queryCount || zone.endQuery >= queryCount)
                 continue;
 
-            uint64_t startTs = 0;
-            uint64_t endTs = 0;
-            if (frame.queryPool.getDispatcher()->vkGetQueryPoolResults(
-                    static_cast<VkDevice>(frame.queryPool.getDevice()),
-                    static_cast<VkQueryPool>(*frame.queryPool),
-                    zone.startQuery, 1, sizeof(uint64_t), &startTs, sizeof(uint64_t),
-                    static_cast<VkQueryResultFlags>(resultFlags)) != VK_SUCCESS)
-                continue;
-            if (frame.queryPool.getDispatcher()->vkGetQueryPoolResults(
-                    static_cast<VkDevice>(frame.queryPool.getDevice()),
-                    static_cast<VkQueryPool>(*frame.queryPool),
-                    zone.endQuery, 1, sizeof(uint64_t), &endTs, sizeof(uint64_t),
-                    static_cast<VkQueryResultFlags>(resultFlags)) != VK_SUCCESS)
-                continue;
-
+            const uint64_t startTs = timestamps[zone.startQuery];
+            const uint64_t endTs = timestamps[zone.endQuery];
             const uint64_t deltaTicks = (endTs - startTs) & m_validMask;
             const float durationMs = static_cast<float>(static_cast<double>(deltaTicks) * static_cast<double>(m_timestampPeriodNs) * 1e-6);
 
@@ -191,7 +195,7 @@ namespace Zero
         rec.endQuery = 0;
         rec.valid = false;
 
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *frame.queryPool, rec.startQuery);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *frame.queryPool, rec.startQuery);
         frame.openStack[frame.openDepth++] = zoneIdx;
     }
 
@@ -221,7 +225,7 @@ namespace Zero
             return;
 
         rec.endQuery = static_cast<uint16_t>(frame.allocatedQueryCount++);
-        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *frame.queryPool, rec.endQuery);
+        cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *frame.queryPool, rec.endQuery);
         rec.valid = true;
     }
 }
