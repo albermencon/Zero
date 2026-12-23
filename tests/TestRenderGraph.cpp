@@ -678,3 +678,188 @@ TEST_CASE("RenderGraph - depth-only DepthPrepass feeds Opaque pass") {
     }
     CHECK(sawDepthSync);
 }
+
+TEST_CASE("RenderGraph - repeated compile reuses scratch buffers identically across topologies and errors") {
+    auto statesEqual = [](const State& a, const State& b) {
+        return a.accesses == b.accesses && a.stages == b.stages && a.layout == b.layout &&
+               a.sampleInGeneral == b.sampleInGeneral && a.visibleReads == b.visibleReads;
+    };
+    auto attachmentEqual = [](const Attachment& a, const Attachment& b) {
+        return a.resource == b.resource && a.load == b.load &&
+               a.store == b.store && a.readOnly == b.readOnly;
+    };
+    auto checkPlansIdentical = [&](const Graph& reused, const Plan& a, const Graph& fresh, const Plan& b) {
+        REQUIRE(bool(a) == bool(b));
+        CHECK(a.error == b.error);
+        CHECK(a.live == b.live);
+        REQUIRE(a.lifetimes.size() == b.lifetimes.size());
+        for (size_t i = 0; i < a.lifetimes.size(); ++i) {
+            CHECK(a.lifetimes[i].first == b.lifetimes[i].first);
+            CHECK(a.lifetimes[i].last == b.lifetimes[i].last);
+            CHECK(a.lifetimes[i].usages == b.lifetimes[i].usages);
+            CHECK(a.lifetimes[i].width == b.lifetimes[i].width);
+            CHECK(a.lifetimes[i].height == b.lifetimes[i].height);
+        }
+        REQUIRE(a.finalStates.size() == b.finalStates.size());
+        for (size_t i = 0; i < a.finalStates.size(); ++i)
+            CHECK(statesEqual(a.finalStates[i], b.finalStates[i]));
+        REQUIRE(a.edges.size() == b.edges.size());
+        for (size_t i = 0; i < a.edges.size(); ++i) {
+            CHECK(a.edges[i].from == b.edges[i].from);
+            CHECK(a.edges[i].to == b.edges[i].to);
+            CHECK(a.edges[i].value.resource == b.edges[i].value.resource);
+            CHECK(a.edges[i].value.number == b.edges[i].value.number);
+            CHECK(std::string(a.edges[i].reason) == std::string(b.edges[i].reason));
+        }
+        REQUIRE(a.steps.size() == b.steps.size());
+        for (size_t i = 0; i < a.steps.size(); ++i) {
+            CHECK(a.steps[i].rendering == b.steps[i].rendering);
+            CHECK(a.steps[i].passes == b.steps[i].passes);
+            CHECK(attachmentEqual(a.steps[i].color, b.steps[i].color));
+            CHECK(attachmentEqual(a.steps[i].depth, b.steps[i].depth));
+            REQUIRE(a.steps[i].barriers.size() == b.steps[i].barriers.size());
+            for (size_t j = 0; j < a.steps[i].barriers.size(); ++j) {
+                CHECK(a.steps[i].barriers[j].resource == b.steps[i].barriers[j].resource);
+                CHECK(statesEqual(a.steps[i].barriers[j].before, b.steps[i].barriers[j].before));
+                CHECK(statesEqual(a.steps[i].barriers[j].after, b.steps[i].barriers[j].after));
+            }
+        }
+        CHECK(reused.dump(a) == fresh.dump(b));
+    };
+
+    auto buildSimple = [](Graph& g) {
+        auto color = g.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+        auto depth = g.image("Depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+        auto opaque = g.add("Opaque", {.op = Op::DrawList});
+        color = g.write(opaque, color, Access::Color, Load::Clear);
+        depth = g.write(opaque, depth, Access::DepthWrite, Load::Clear);
+        g.present(color);
+    };
+    auto buildComplex = [](Graph& g) {
+        auto color = g.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+        auto depth = g.image("Depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+        auto shared = g.buffer("Shared", {.bytes = 128});
+        auto opaque = g.add("Opaque", {.op = Op::DrawList});
+        color = g.write(opaque, color, Access::Color, Load::Clear);
+        depth = g.write(opaque, depth, Access::DepthWrite, Load::Clear);
+        auto fill = g.add("Fill", {.op = Op::FillBuffer});
+        shared = g.write(fill, shared, Access::TransferDst, Load::Discard);
+
+        auto dead = g.image("Dead", {.extent = {.divisor = 2}});
+        auto deadPass = g.add("Dead compute", {.op = Op::Dispatch, .pipeline = {1}});
+        g.read(deadPass, depth, Access::Sample, Stage::Compute);
+        dead = g.write(deadPass, dead, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        auto leftImg = g.image("Left", {.extent = {.divisor = 2}});
+        auto left = g.add("Left compute", {.op = Op::Dispatch, .pipeline = {1}});
+        g.read(left, depth, Access::Sample, Stage::Compute);
+        g.read(left, shared, Access::StorageRead, Stage::Compute);
+        leftImg = g.write(left, leftImg, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        auto rightImg = g.image("Right", {.extent = {.divisor = 2}});
+        auto right = g.add("Right compute", {.op = Op::Dispatch, .pipeline = {2}});
+        g.read(right, depth, Access::Sample, Stage::Compute);
+        g.read(right, shared, Access::StorageRead, Stage::Compute);
+        rightImg = g.write(right, rightImg, Access::StorageWrite, Load::Discard, Stage::Compute);
+
+        auto comp = g.add("Composite", {.op = Op::FullscreenTriangle, .pipeline = {3}});
+        g.read(comp, leftImg, Access::Sample, Stage::Fragment);
+        g.read(comp, rightImg, Access::Sample, Stage::Fragment);
+        g.read(comp, depth, Access::DepthRead);
+        color = g.write(comp, color, Access::Color, Load::Preserve);
+        g.present(color);
+    };
+    auto buildCycle = [](Graph& g) {
+        auto a = g.add("A", {.op = Op::FillBuffer}, true);
+        auto b = g.add("B", {.op = Op::FillBuffer}, true);
+        g.after(a, b);
+        g.after(b, a);
+    };
+    auto buildUndefinedRead = [](Graph& g) {
+        auto buf = g.buffer("Uninitialized", {.bytes = 64});
+        g.read(g.add("Read", {.op = Op::Export}), buf, Access::HostRead);
+    };
+
+    Graph reused;
+
+    // 1. Simple graph
+    reused.clear();
+    buildSimple(reused);
+    {
+        Graph fresh;
+        buildSimple(fresh);
+        const auto a = reused.compile(128, 72);
+        const auto b = fresh.compile(128, 72);
+        REQUIRE_MESSAGE(bool(a), a.error);
+        checkPlansIdentical(reused, a, fresh, b);
+    }
+
+    // 2. Complex graph with split scope, fan-out, and culled pass
+    reused.clear();
+    buildComplex(reused);
+    {
+        Graph fresh;
+        buildComplex(fresh);
+        const auto a = reused.compile(320, 180);
+        const auto b = fresh.compile(320, 180);
+        REQUIRE_MESSAGE(bool(a), a.error);
+        checkPlansIdentical(reused, a, fresh, b);
+
+        // Compile same graph again with different extent and prior states
+        const auto c = reused.compile(129, 97, a.finalStates);
+        const auto d = fresh.compile(129, 97, b.finalStates);
+        REQUIRE_MESSAGE(bool(c), c.error);
+        checkPlansIdentical(reused, c, fresh, d);
+    }
+
+    // 3. Error paths must not leak stale scratch state or errors
+    reused.clear();
+    buildCycle(reused);
+    CHECK_FALSE(bool(reused.compile(64, 64)));
+
+    reused.clear();
+    buildComplex(reused);
+    {
+        std::vector<State> badInitial(1);
+        CHECK_FALSE(bool(reused.compile(64, 64, badInitial)));
+    }
+
+    reused.clear();
+    buildUndefinedRead(reused);
+    CHECK_FALSE(bool(reused.compile(64, 64)));
+
+    // 4. Smaller valid graph immediately after errors must match a brand-new Graph identically
+    reused.clear();
+    buildSimple(reused);
+    {
+        Graph fresh;
+        buildSimple(fresh);
+        const auto a = reused.compile(64, 64);
+        const auto b = fresh.compile(64, 64);
+        REQUIRE_MESSAGE(bool(a), a.error);
+        checkPlansIdentical(reused, a, fresh, b);
+    }
+
+    // 5. Move construction & move assignment keep scratch cleanly usable
+    Graph movedConstructed(std::move(reused));
+    {
+        Graph fresh;
+        buildSimple(fresh);
+        const auto a = movedConstructed.compile(64, 64);
+        const auto b = fresh.compile(64, 64);
+        REQUIRE_MESSAGE(bool(a), a.error);
+        checkPlansIdentical(movedConstructed, a, fresh, b);
+    }
+    Graph movedAssigned;
+    movedAssigned = std::move(movedConstructed);
+    movedAssigned.clear();
+    buildComplex(movedAssigned);
+    {
+        Graph fresh;
+        buildComplex(fresh);
+        const auto a = movedAssigned.compile(200, 100);
+        const auto b = fresh.compile(200, 100);
+        REQUIRE_MESSAGE(bool(a), a.error);
+        checkPlansIdentical(movedAssigned, a, fresh, b);
+    }
+}

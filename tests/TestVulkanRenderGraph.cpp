@@ -546,6 +546,75 @@ TEST_CASE("Vulkan RenderGraph - ReadMappedBuffer reads offset bytes and rejects 
     CHECK_FALSE(ri.ReadMappedBuffer(stale, &word2, sizeof(word2)));
 }
 
+TEST_CASE("Vulkan RenderGraph - WriteMappedBuffer writes coherent CPUtoGPU offsets and rejects invalid calls")
+{
+    RgTestFixture fx(64, 64, "RGWriteMappedBuffer");
+    auto& renderer = Renderer::Get();
+    auto& ri = RenderInterface::Get();
+
+    const uint32_t initial[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+    const uint32_t patchedWord = 0xAABBCCDDu;
+    const BufferHandle upload = ri.CreateBuffer({
+        .size = sizeof(initial),
+        .usage = BufferUsage::TransferSrc | BufferUsage::TransferDst,
+        .memory = MemoryDomain::CPUtoGPU
+    });
+    const BufferHandle gpuOnly = ri.CreateBuffer({
+        .size = sizeof(initial),
+        .usage = BufferUsage::TransferSrc | BufferUsage::TransferDst,
+        .memory = MemoryDomain::GPU
+    });
+    const BufferHandle readback = ri.CreateBuffer({
+        .size = sizeof(initial),
+        .usage = BufferUsage::TransferDst,
+        .memory = MemoryDomain::GPUtoCPU
+    });
+
+    fx.SubmitEmpty();
+    renderer.WaitIdle();
+    REQUIRE(ri.IsReady(upload));
+    REQUIRE(ri.IsReady(gpuOnly));
+    REQUIRE(ri.IsReady(readback));
+
+    REQUIRE(ri.WriteMappedBuffer(upload, initial, sizeof(initial)));
+    REQUIRE(ri.WriteMappedBuffer(upload, &patchedWord, sizeof(patchedWord), 2 * sizeof(uint32_t)));
+
+    CHECK_FALSE(ri.WriteMappedBuffer(gpuOnly, &patchedWord, sizeof(patchedWord)));
+    CHECK_FALSE(ri.WriteMappedBuffer(readback, &patchedWord, sizeof(patchedWord)));
+    CHECK_FALSE(ri.WriteMappedBuffer(upload, nullptr, sizeof(patchedWord)));
+    CHECK_FALSE(ri.WriteMappedBuffer(upload, &patchedWord, 0));
+    CHECK_FALSE(ri.WriteMappedBuffer(upload, &patchedWord, sizeof(patchedWord), sizeof(initial) - 2));
+    CHECK_FALSE(ri.WriteMappedBuffer(upload, initial, sizeof(initial) + 1));
+    CHECK_FALSE(ri.WriteMappedBuffer(upload, &patchedWord, sizeof(patchedWord), UINT64_MAX - 1));
+    CHECK_FALSE(ri.WriteMappedBuffer({}, &patchedWord, sizeof(patchedWord)));
+    CHECK_FALSE(ri.WriteMappedBuffer(BufferHandle{ 0xDEAD0001u }, &patchedWord, sizeof(patchedWord)));
+
+    uint32_t forbiddenRead = 0;
+    CHECK_FALSE(ri.ReadMappedBuffer(upload, &forbiddenRead, sizeof(forbiddenRead)));
+
+    auto* frame = fx.BeginWithScene();
+    auto& g = frame->graph;
+    auto copy = g.add("Copy mapped upload", { .op = Op::Copy });
+    g.read(copy, g.importBuffer(upload, sizeof(initial), true), Access::TransferSrc);
+    auto out = g.write(copy, g.importBuffer(readback, sizeof(initial), false), Access::TransferDst, Load::Discard);
+    g.read(g.add("Host readback", { .op = Op::Export }), out, Access::HostRead);
+    renderer.SubmitFrame(frame);
+    renderer.WaitIdle();
+
+    uint32_t result[4]{};
+    REQUIRE(ri.ReadMappedBuffer(readback, result, sizeof(result)));
+    CHECK(result[0] == initial[0]);
+    CHECK(result[1] == initial[1]);
+    CHECK(result[2] == patchedWord);
+    CHECK(result[3] == initial[3]);
+
+    const BufferHandle staleUpload = upload;
+    ri.DestroyBuffer(upload);
+    ri.DestroyBuffer(gpuOnly);
+    ri.DestroyBuffer(readback);
+    CHECK_FALSE(ri.WriteMappedBuffer(staleUpload, &patchedWord, sizeof(patchedWord)));
+}
+
 TEST_CASE("Vulkan RenderGraph - baseline parity, Option B depth vis, HDR readback and filtered composite")
 {
     // Odd extent exercises ceil(view / 2) half-resolution mapping (65 x 49).
