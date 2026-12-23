@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Zero::RG
@@ -137,6 +138,37 @@ namespace Zero::RG
         const auto& nodes() const { return nodes_; }
         const auto& resources() const { return resources_; }
     private:
+        struct List { uint32_t head = Invalid, tail = Invalid; };
+        struct Link { uint32_t value = Invalid, next = Invalid; };
+        struct Value { uint32_t writer = Invalid; List readers{}; };
+        struct History {
+            State lastWrite{}, readers{};
+            uint64_t visible = 0;
+            Layout layout = Layout::Undefined;
+            bool sampleInGeneral = false;
+            uint32_t step = Invalid, lastWriteStep = Invalid;
+            uint32_t readBarrierStep = Invalid, readBarrierIndex = Invalid;
+        };
+        struct Demand { State state{}; bool write = false, local = false; };
+        struct CompileScratch {
+            std::vector<uint32_t> valueOffsets;
+            std::vector<Value> values;
+            std::vector<Link> readerLinks;
+            std::vector<uint32_t> accesses;
+            std::vector<List> deps;
+            std::vector<Link> depLinks;
+            std::vector<List> next;
+            std::vector<Link> nextLinks;
+            std::vector<uint32_t> degree;
+            std::vector<uint32_t> stack;
+            std::vector<uint32_t> readers;
+            std::vector<std::pair<bool, uint32_t>> ready;
+            std::vector<uint32_t> order;
+            std::vector<History> history;
+            std::vector<std::pair<uint32_t, Demand>> demands;
+            std::vector<uint32_t> demandIndex;
+            std::vector<uint8_t> needed;
+        };
         Version declare(std::string name, Desc desc);
         Version use(Pass, Version, Kind, Access, Stage, bool write, Load);
         bool check(Pass);
@@ -145,5 +177,6 @@ namespace Zero::RG
         std::vector<Resource> resources_;
         std::vector<Node> nodes_;
         std::unordered_map<uint64_t, uint32_t> imports_;
+        mutable CompileScratch scratch_;
     };
 }

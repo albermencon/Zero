@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <queue>
+#include <functional>
 #include <sstream>
 #include <utility>
 
@@ -70,6 +70,7 @@ namespace Zero::RG
             resources_ = std::move(other.resources_);
             imports_ = std::move(other.imports_);
             error_ = std::move(other.error_);
+            scratch_ = std::move(other.scratch_);
             other.clear();
         }
         return *this;
@@ -147,11 +148,21 @@ namespace Zero::RG
         plan.error = error_;
         if (!plan) return plan;
         auto fail = [&](std::string message) { plan.error = std::move(message); return std::move(plan); };
-        struct Value { uint32_t writer = Invalid; std::vector<uint32_t> readers; };
-        std::vector<std::vector<Value>> values;
-        values.reserve(resources_.size());
+        auto& scratch = scratch_;
+        auto appendLink = [](List& list, std::vector<Link>& pool, uint32_t val) {
+            const uint32_t idx = static_cast<uint32_t>(pool.size());
+            pool.push_back({val, Invalid});
+            if (list.tail == Invalid) list.head = idx;
+            else pool[list.tail].next = idx;
+            list.tail = idx;
+        };
+        scratch.valueOffsets.clear();
+        scratch.valueOffsets.reserve(resources_.size());
+        scratch.values.clear();
+        scratch.readerLinks.clear();
         plan.lifetimes.resize(resources_.size());
-        for (const auto& r : resources_) {
+        for (size_t rIdx = 0; rIdx < resources_.size(); ++rIdx) {
+            const auto& r = resources_[rIdx];
             const auto& d = r.desc;
             if ((d.source == Source::Transient && (d.initialized || (d.kind == Kind::Image && d.format == Format::Surface))) ||
                 (d.source == Source::External && !d.handle) ||
@@ -161,17 +172,22 @@ namespace Zero::RG
                 return fail(r.name + ": invalid descriptor");
             if (d.kind == Kind::Image) {
                 if (!d.extent.divisor || (!d.extent.width != !d.extent.height)) return fail(r.name + ": invalid extent");
-                auto& life = plan.lifetimes[values.size()];
+                auto& life = plan.lifetimes[rIdx];
                 life.width = d.extent.width ? d.extent.width : ceilDiv(width,d.extent.divisor);
                 life.height = d.extent.height ? d.extent.height : ceilDiv(height,d.extent.divisor);
                 if (!life.width || !life.height) return fail(r.name + ": zero extent");
             }
-            // Read-only imports have no in-frame producer or overwrite to order.
-            values.emplace_back(r.versions == 1 ? 0 : r.versions);
+            if (r.versions == 1) {
+                scratch.valueOffsets.push_back(Invalid);
+            } else {
+                scratch.valueOffsets.push_back(static_cast<uint32_t>(scratch.values.size()));
+                scratch.values.resize(scratch.values.size() + r.versions);
+            }
         }
         const uint32_t count = static_cast<uint32_t>(nodes_.size());
         uint32_t present = Invalid, capture = Invalid;
-        std::vector<uint32_t> accesses(resources_.size());
+        scratch.accesses.assign(resources_.size(), 0u);
+        auto& accesses = scratch.accesses;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& n = nodes_[i];
             const auto& cmd = n.command;
@@ -209,10 +225,11 @@ namespace Zero::RG
                 if (mask && (u.write || (mask & writeMask)))
                     return fail(n.name + ": conflicting simultaneous uses of " + r.name);
                 mask |= bit(u.access);
-                auto& versions = values[u.value.resource];
-                if (versions.empty()) continue;
-                if (u.write) versions[u.value.number+1].writer = i;
-                if (!u.write || u.load == Load::Preserve) versions[u.value.number].readers.push_back(i);
+                const uint32_t base = scratch.valueOffsets[u.value.resource];
+                if (base == Invalid) continue;
+                if (u.write) scratch.values[base + u.value.number + 1].writer = i;
+                if (!u.write || u.load == Load::Preserve)
+                    appendLink(scratch.values[base + u.value.number].readers, scratch.readerLinks, i);
             }
             for (const auto& u : n.uses) accesses[u.value.resource] = 0;
             if (cmd.covering.resource != Invalid && !std::ranges::any_of(n.uses,[&](const Use& u){
@@ -244,61 +261,83 @@ namespace Zero::RG
             nodes_[capture].uses.front().value != nodes_[present].uses.front().value))
             return fail(nodes_[capture].name + ": capture must read the presented color version");
 
-        std::vector<std::vector<uint32_t>> deps(count), next(count);
-        std::vector<uint32_t> degree(count), stack;
+        scratch.deps.assign(count, {});
+        scratch.depLinks.clear();
+        scratch.next.assign(count, {});
+        scratch.nextLinks.clear();
+        scratch.degree.assign(count, 0u);
+        scratch.stack.clear();
         plan.live.resize(count);
         for (uint32_t i=0;i<count;++i) {
             const auto& n=nodes_[i];
-            if (n.sideEffect || output(n.command.op)) stack.push_back(i);
-            for (auto prev:n.after) deps[i].push_back(prev.index);
+            if (n.sideEffect || output(n.command.op)) scratch.stack.push_back(i);
+            for (auto prev:n.after) appendLink(scratch.deps[i], scratch.depLinks, prev.index);
             for (auto& u:n.uses) if (u.value.number && (!u.write || u.load==Load::Preserve)) {
-                auto p=values[u.value.resource][u.value.number].writer;
-                if (p!=Invalid) deps[i].push_back(p);
+                const uint32_t base = scratch.valueOffsets[u.value.resource];
+                auto p=scratch.values[base + u.value.number].writer;
+                if (p!=Invalid) appendLink(scratch.deps[i], scratch.depLinks, p);
             }
         }
-        while (!stack.empty()) {
-            auto i=stack.back(); stack.pop_back();
+        while (!scratch.stack.empty()) {
+            auto i=scratch.stack.back(); scratch.stack.pop_back();
             if (plan.live[i]) continue;
             plan.live[i]=true;
-            stack.insert(stack.end(),deps[i].begin(),deps[i].end());
+            for (uint32_t link = scratch.deps[i].head; link != Invalid; link = scratch.depLinks[link].next)
+                scratch.stack.push_back(scratch.depLinks[link].value);
         }
         auto edge=[&](uint32_t from,uint32_t to,Version v,const char* why) {
             if (from==Invalid || to==Invalid || !plan.live[from] || !plan.live[to]) return;
-            next[from].push_back(to); ++degree[to]; plan.edges.push_back({from,to,v,why});
+            appendLink(scratch.next[from], scratch.nextLinks, to);
+            ++scratch.degree[to];
+            plan.edges.push_back({from,to,v,why});
         };
         for (uint32_t i=0;i<count;++i) if(plan.live[i]) {
             for (auto p:nodes_[i].after) edge(p.index,i,{},"order");
             if(i!=present) edge(i,present,{},"terminal");
         }
-        std::vector<uint32_t> readers;
-        for (uint32_t r=0;r<values.size();++r) {
+        auto& readers = scratch.readers;
+        for (uint32_t r=0;r<resources_.size();++r) {
+            const uint32_t base = scratch.valueOffsets[r];
+            if (base == Invalid) continue;
+            const uint32_t verCount = resources_[r].versions;
             uint32_t writer=Invalid;
             readers.clear();
-            for(uint32_t j=0;j<values[r].size();++j) {
-                const auto& value=values[r][j];
+            for(uint32_t j=0;j<verCount;++j) {
+                const auto& value=scratch.values[base + j];
                 Version v{generation_,r,j};
                 if(value.writer!=Invalid && plan.live[value.writer]) {
                     edge(writer,value.writer,v,"WAW");
                     for(auto reader:readers) if(reader!=value.writer) edge(reader,value.writer,v,"WAR");
                     readers.clear(); writer=value.writer;
                 }
-                for(auto reader:value.readers) if(plan.live[reader]) {
-                    edge(writer,reader,v,"RAW"); readers.push_back(reader);
+                for (uint32_t link = value.readers.head; link != Invalid; link = scratch.readerLinks[link].next) {
+                    const uint32_t reader = scratch.readerLinks[link].value;
+                    if(plan.live[reader]) {
+                        edge(writer,reader,v,"RAW"); readers.push_back(reader);
+                    }
                 }
             }
         }
-        using Ready = std::pair<bool,uint32_t>;
-        std::priority_queue<Ready,std::vector<Ready>,std::greater<>> ready;
-        auto enqueue=[&](uint32_t i){ready.emplace(graphics(nodes_[i].command.op),i);};
-        for(uint32_t i=0;i<count;++i) if(plan.live[i] && !degree[i]) enqueue(i);
-        std::vector<uint32_t> order;
+        scratch.ready.clear();
+        scratch.order.clear();
+        auto& ready = scratch.ready;
+        auto& order = scratch.order;
+        auto enqueue=[&](uint32_t i){
+            ready.emplace_back(graphics(nodes_[i].command.op),i);
+            std::push_heap(ready.begin(), ready.end(), std::greater<>{});
+        };
+        for(uint32_t i=0;i<count;++i) if(plan.live[i] && !scratch.degree[i]) enqueue(i);
         while(!ready.empty()) {
-            auto i=ready.top().second; ready.pop(); order.push_back(i);
-            for(auto dst:next[i]) if(!--degree[dst]) enqueue(dst);
+            std::pop_heap(ready.begin(), ready.end(), std::greater<>{});
+            auto i=ready.back().second; ready.pop_back(); order.push_back(i);
+            for (uint32_t link = scratch.next[i].head; link != Invalid; link = scratch.nextLinks[link].next) {
+                const uint32_t dst = scratch.nextLinks[link].value;
+                if(!--scratch.degree[dst]) enqueue(dst);
+            }
         }
         if(order.size()!=std::ranges::count(plan.live,true)) {
             std::ostringstream s; s<<"cycle";
-            for(auto& e:plan.edges) if(degree[e.from] && degree[e.to]) {
+            for(auto& e:plan.edges) if(scratch.degree[e.from] && scratch.degree[e.to]) {
                 s<<" ["<<nodes_[e.from].name<<" -> "<<nodes_[e.to].name<<" "<<e.reason;
                 if(e.value.resource!=Invalid) s<<" "<<resources_[e.value.resource].name<<" v"<<e.value.number;
                 s<<"]";
@@ -310,15 +349,8 @@ namespace Zero::RG
             life.first=std::min(life.first,i); life.last=i; life.usages|=bit(u.access);
         }
 
-        struct History {
-            State lastWrite{}, readers{};
-            uint64_t visible = 0;
-            Layout layout = Layout::Undefined;
-            bool sampleInGeneral = false;
-            uint32_t step = Invalid, lastWriteStep = Invalid;
-            uint32_t readBarrierStep = Invalid, readBarrierIndex = Invalid;
-        };
-        std::vector<History> history(resources_.size());
+        scratch.history.assign(resources_.size(), {});
+        auto& history = scratch.history;
         if (!initial.empty() && initial.size()!=resources_.size()) return fail("invalid initial states");
         for (size_t r = 0; r < history.size(); ++r) {
             auto& h = history[r];
@@ -333,9 +365,10 @@ namespace Zero::RG
                 (plan.lifetimes[r].usages & storageMask);
         }
         auto combine=[](State& into,State s){into.accesses|=s.accesses; into.stages|=s.stages;};
-        struct Demand { State state{}; bool write=false, local=false; };
-        std::vector<std::pair<uint32_t,Demand>> demands;
-        std::vector<uint32_t> demandIndex(resources_.size(), Invalid);
+        scratch.demands.clear();
+        scratch.demandIndex.assign(resources_.size(), Invalid);
+        auto& demands = scratch.demands;
+        auto& demandIndex = scratch.demandIndex;
         for(auto id:order) {
             const auto& node=nodes_[id];
             Step step; step.rendering=graphics(node.command.op);
@@ -430,15 +463,15 @@ namespace Zero::RG
             state.sampleInGeneral = h.sampleInGeneral;
             plan.finalStates.push_back(state);
         }
-        // Scan backwards: only a read of incoming contents requires the preceding store.
-        std::vector<bool> needed(resources_.size());
+        scratch.needed.assign(resources_.size(), 0u);
+        auto& needed = scratch.needed;
         for(auto it=plan.steps.rbegin();it!=plan.steps.rend();++it) {
-            for(auto* a:{&it->color,&it->depth}) if(a->resource!=Invalid) a->store=needed[a->resource];
+            for(auto* a:{&it->color,&it->depth}) if(a->resource!=Invalid) a->store=needed[a->resource] != 0;
             for(auto p=it->passes.rbegin();p!=it->passes.rend();++p) {
                 for(auto& u:nodes_[*p].uses)
-                    if(u.write && u.load!=Load::Preserve) needed[u.value.resource]=false;
+                    if(u.write && u.load!=Load::Preserve) needed[u.value.resource]=0;
                 for(auto& u:nodes_[*p].uses)
-                    if(!u.write || u.load==Load::Preserve) needed[u.value.resource]=true;
+                    if(!u.write || u.load==Load::Preserve) needed[u.value.resource]=1;
             }
         }
         return plan;
