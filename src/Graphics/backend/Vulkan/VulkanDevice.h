@@ -110,7 +110,12 @@ namespace Zero
         void recordCommandBuffer(uint32_t imageIndex, class FrameData* frame);
         void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers = {});
         void flushStagingSlab();
-        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix);
+        struct ComputeBindState {
+            uint32_t pipelineId = ~0u;
+            VulkanComputePipeline* pipeline = nullptr;
+            vk::PipelineLayout boundDescriptorLayout{};
+        };
+        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState = nullptr);
         void emitComputeBarrier(vk::raii::CommandBuffer& commandBuffer, RHI::ComputeBarrier barrier);
         void transition_image_layout(
             uint32_t imageIndex,

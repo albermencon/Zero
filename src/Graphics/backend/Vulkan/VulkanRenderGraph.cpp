@@ -449,9 +449,11 @@ namespace Zero
         recordPendingTransfers(cmd, graphSyncedBuffers);
         auto& graph=frame->graph;
         uint32_t scopeIndex = 0;
+        ComputeBindState computeState{};
         for(auto& step:plan.steps) {
             recordGraphBarriers(cmd,step);
             if(step.rendering) {
+                computeState = {};
                 auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true);
                 const auto& size=plan.lifetimes[step.color.resource!=Invalid ? step.color.resource : step.depth.resource];
                 vk::Rect2D rect{{0,0},{size.width,size.height}};
@@ -484,7 +486,7 @@ namespace Zero
                     RHI::ComputeDispatch dispatch{}; dispatch.pipeline=c.pipeline;
                     dispatch.groupCountX=c.groups[0]; dispatch.groupCountY=c.groups[1]; dispatch.groupCountZ=c.groups[2];
                     dispatch.pushConstantSize=c.constantSize; std::memcpy(dispatch.pushConstants,c.constants.data(),c.constantSize);
-                    executeComputeDispatches(cmd,{&dispatch,1},n.name.c_str()); break;
+                    executeComputeDispatches(cmd,{&dispatch,1},n.name.c_str(),&computeState); break;
                 }
                 case Op::FillBuffer: cmd.fillBuffer(physical[n.uses[0].value.resource].buffer->GetHandle(),0,VK_WHOLE_SIZE,c.fillValue); break;
                 case Op::Copy: {
@@ -500,9 +502,9 @@ namespace Zero
                             cmd.pipelineBarrier2(vk::DependencyInfo{}.setMemoryBarriers(fill));
                         }
                     }
-                    executeComputeDispatches(cmd,frame->preComputeDispatches,"Pre"); break;
+                    executeComputeDispatches(cmd,frame->preComputeDispatches,"Pre",&computeState); break;
                 }
-                case Op::LegacyPost: executeComputeDispatches(cmd,frame->postComputeDispatches,"Post"); break;
+                case Op::LegacyPost: executeComputeDispatches(cmd,frame->postComputeDispatches,"Post",&computeState); break;
                 case Op::Capture: {
                     vk::BufferImageCopy copy{};
                     copy.imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1};

@@ -1911,16 +1911,17 @@ namespace Zero
         commandBuffer.pipelineBarrier2(depInfo);
     }
 
-    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix)
+    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState)
     {
         (void)passPrefix;
         if (dispatches.empty())
             return;
 
         auto& impl = RenderInterfaceImpl::Get();
-        uint32_t currentPipelineId = ~0u;
-        VulkanComputePipeline* currentPipeline = nullptr;
+        ComputeBindState localState{};
+        ComputeBindState& state = bindState ? *bindState : localState;
 #ifdef ZERO_ENABLE_PROFILING
+        uint32_t activeZonePipelineId = ~0u;
         std::optional<VulkanGpuZoneScope> activePipelineZone;
 #endif
 
@@ -1929,30 +1930,43 @@ namespace Zero
             if (!dispatch.pipeline.IsValid())
                 continue;
 
-            if (dispatch.pipeline.GetIndex() != currentPipelineId)
+            const uint32_t pipelineId = dispatch.pipeline.GetIndex();
+            if (pipelineId != state.pipelineId)
             {
-#ifdef ZERO_ENABLE_PROFILING
-                activePipelineZone.reset();
-#endif
-                currentPipelineId = dispatch.pipeline.GetIndex();
+                state.pipelineId = pipelineId;
                 Pipeline* p = impl.pipelineRegistry.GetBackendResource(dispatch.pipeline);
                 if (p && p->IsCompute())
                 {
-                    currentPipeline = static_cast<VulkanComputePipeline*>(p);
-                    commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *currentPipeline->GetPipeline());
-                    commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-                        *currentPipeline->GetPipelineLayout(), 0, *m_bindlessDescriptorSet, nullptr);
-#ifdef ZERO_ENABLE_PROFILING
-                    char zoneLabel[48]{};
-                    FormatPassPipelineLabel(zoneLabel, passPrefix, currentPipeline->GetDebugName());
-                    activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
-#endif
+                    state.pipeline = static_cast<VulkanComputePipeline*>(p);
+                    commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *state.pipeline->GetPipeline());
+                    const vk::PipelineLayout layout = *state.pipeline->GetPipelineLayout();
+                    if (layout != state.boundDescriptorLayout)
+                    {
+                        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+                            layout, 0, *m_bindlessDescriptorSet, nullptr);
+                        state.boundDescriptorLayout = layout;
+                    }
                 }
                 else
                 {
-                    currentPipeline = nullptr;
+                    state.pipeline = nullptr;
                 }
             }
+
+            VulkanComputePipeline* currentPipeline = state.pipeline;
+#ifdef ZERO_ENABLE_PROFILING
+            if (pipelineId != activeZonePipelineId)
+            {
+                activePipelineZone.reset();
+                activeZonePipelineId = pipelineId;
+                if (currentPipeline)
+                {
+                    char zoneLabel[48]{};
+                    FormatPassPipelineLabel(zoneLabel, passPrefix, currentPipeline->GetDebugName());
+                    activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
+                }
+            }
+#endif
 
             if (!currentPipeline)
                 continue;
