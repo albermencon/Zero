@@ -6,6 +6,8 @@
 #include <Engine/Graphics/FrameData.h>
 #include <Engine/Log.h>
 #include <algorithm>
+#include <array>
+#include <cstdio>
 
 namespace Zero
 {
@@ -108,7 +110,11 @@ namespace Zero
             info.imageLayout=imageLayout(depth?(a.readOnly?Layout::DepthReadOnly:Layout::Depth):Layout::Color);
             info.loadOp=a.load==Load::Clear ? vk::AttachmentLoadOp::eClear : a.load==Load::Preserve ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eDontCare;
             info.storeOp=a.readOnly ? vk::AttachmentStoreOp::eNone : a.store ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare;
-            info.clearValue=depth ? vk::ClearValue(vk::ClearDepthStencilValue(1,0)) : vk::ClearValue(vk::ClearColorValue(0.45f,0.68f,0.95f,1.f));
+            info.clearValue=depth
+                ? vk::ClearValue(vk::ClearDepthStencilValue(1,0))
+                : (resources[a.resource].format == vk::Format::eR32Uint
+                    ? vk::ClearValue(vk::ClearColorValue(std::array<uint32_t, 4>{0xFFFFFFFFu, 0u, 0u, 0u}))
+                    : vk::ClearValue(vk::ClearColorValue(0.45f,0.68f,0.95f,1.f)));
             return info;
         }
         BufferUsage bufferUsage(uint32_t usages) {
@@ -327,36 +333,52 @@ namespace Zero
                     if ((life.usages & storageMask) && p.storage == Invalid)
                         return fail(resources[r].name, ": persistent storage descriptor unavailable");
                 } else if(d.source==Source::Transient) {
-                    if(targets>=perSlot || d.format!=Format::RGBA16F) return fail("transient image format or descriptor capacity unavailable");
+                    const bool isR32UInt = (d.format == Format::R32UInt);
+                    if(targets>=perSlot || (d.format!=Format::RGBA16F && !isR32UInt)) return fail("transient image format or descriptor capacity unavailable");
+                    const uint64_t bpp = isR32UInt ? 4ull : 8ull;
+                    const vk::Format expectedVkFormat = isR32UInt ? vk::Format::eR32Uint : vk::Format::eR16G16B16A16Sfloat;
                     uint64_t pixels=uint64_t(life.width)*life.height;
-                    if(pixels>(256ull*1024*1024-bytes)/8) return fail("transient memory budget exceeded");
-                    bytes+=pixels*8;
+                    if(pixels>(256ull*1024*1024-bytes)/bpp) return fail("transient memory budget exceeded");
+                    bytes+=pixels*bpp;
                     if(pool.size()==targets) pool.emplace_back();
                     auto& target=pool[targets];
-                    if(target.texture && (target.texture->GetWidth()!=life.width || target.texture->GetHeight()!=life.height || target.usages!=life.usages)) {
+                    if(target.texture && (target.texture->GetWidth()!=life.width || target.texture->GetHeight()!=life.height || target.usages!=life.usages || target.texture->GetVkFormat()!=expectedVkFormat)) {
                         DestroyTexture(target.texture); target.texture=nullptr;
                     }
                     uint32_t slot=currentFrame*perSlot+targets++;
-                    p.storage=slot; p.sampled=GetBindlessCapacity()+slot;
+                    p.storage=isR32UInt ? Invalid : slot; p.sampled=GetBindlessCapacity()+slot;
                     if(!target.texture) {
-                        auto desc=ImageDesc::StorageTarget(life.width,life.height);
-                        auto features=m_physicaldevice.Get().getFormatProperties(vk::Format::eR16G16B16A16Sfloat).optimalTilingFeatures;
-                        auto required=vk::FormatFeatureFlagBits::eStorageImage|vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
-                        if(life.usages & bit(Access::Color)) {
-                            desc.usage=desc.usage | ImageUsage::ColorAttachment;
-                            required |= vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend;
+                        auto features=m_physicaldevice.Get().getFormatProperties(expectedVkFormat).optimalTilingFeatures;
+                        ImageDesc desc{};
+                        vk::FormatFeatureFlags required{};
+                        if(isR32UInt) {
+                            desc=ImageDesc::ColorTarget(life.width,life.height,PixelFormat::R32_UInt);
+                            required=vk::FormatFeatureFlagBits::eColorAttachment|vk::FormatFeatureFlagBits::eSampledImage;
+                        } else {
+                            desc=ImageDesc::StorageTarget(life.width,life.height);
+                            required=vk::FormatFeatureFlagBits::eStorageImage|vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+                            if(life.usages & bit(Access::Color)) {
+                                desc.usage=desc.usage | ImageUsage::ColorAttachment;
+                                required |= vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend;
+                            }
                         }
                         if(life.usages & bit(Access::TransferSrc)) desc.usage=desc.usage | ImageUsage::CopySrc;
-                        if((features & required)!=required) return fail("RGBA16F filtered storage unavailable");
+                        if((features & required)!=required) return fail(isR32UInt ? "R32_UINT render target unavailable" : "RGBA16F filtered storage unavailable");
                         target.texture=static_cast<VulkanTexture*>(CreateTexture(desc));
                         if(!target.texture) return fail("transient image allocation failed");
                         impl.rgTransientImageAllocations.fetch_add(1, std::memory_order_relaxed);
                         target.usages=life.usages;
-                        vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
-                        vk::WriteDescriptorSet writes[]={
-                            {*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image},
-                            {*m_bindlessDescriptorSet,3,p.storage,1,vk::DescriptorType::eStorageImage,&image}};
-                        m_device.Get().updateDescriptorSets(writes,nullptr);
+                        if(isR32UInt) {
+                            vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eShaderReadOnlyOptimal};
+                            vk::WriteDescriptorSet write{*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image};
+                            m_device.Get().updateDescriptorSets(write,nullptr);
+                        } else {
+                            vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
+                            vk::WriteDescriptorSet writes[]={
+                                {*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image},
+                                {*m_bindlessDescriptorSet,3,p.storage,1,vk::DescriptorType::eStorageImage,&image}};
+                            m_device.Get().updateDescriptorSets(writes,nullptr);
+                        }
                     }
                     target.lastUsedFrame = m_graphFrameCounter;
                     p.texture=target.texture; p.image=target.texture->GetHandle(); p.view=target.texture->GetImageView(); p.format=target.texture->GetVkFormat();
@@ -517,10 +539,25 @@ namespace Zero
                 case Op::NativeUI: case Op::ImGui: recordUI(cmd,frame,c.op); break;
                 case Op::FullscreenTriangle: {
                     auto* p=static_cast<VulkanGraphicsPipeline*>(impl.pipelineRegistry.GetBackendResource(c.pipeline));
+#ifdef ZERO_ENABLE_PROFILING
+                    if (gpuProfilerEnabled)
+                    {
+                        char zoneLabel[48]{};
+                        std::snprintf(zoneLabel, sizeof(zoneLabel), "%s/%s",
+                                      n.name.empty() ? "Fullscreen" : n.name.c_str(),
+                                      (p->GetDebugName() && p->GetDebugName()[0] != '\0') ? p->GetDebugName() : "Pipeline");
+                        m_gpuProfiler.BeginZone(currentFrame, cmd, zoneLabel);
+                    }
+#endif
                     cmd.bindPipeline(vk::PipelineBindPoint::eGraphics,*p->GetPipeline());
                     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*p->GetPipelineLayout(),0,*m_bindlessDescriptorSet,nullptr);
                     if(c.constantSize) cmd.pushConstants(*p->GetPipelineLayout(),p->GetPushConstantStages(),0,vk::ArrayProxy<const uint8_t>(c.constantSize,c.constants.data()));
-                    cmd.draw(3,1,0,0); break;
+                    cmd.draw(3,1,0,0);
+#ifdef ZERO_ENABLE_PROFILING
+                    if (gpuProfilerEnabled)
+                        m_gpuProfiler.EndZone(currentFrame, cmd);
+#endif
+                    break;
                 }
                 case Op::Dispatch: {
                     RHI::ComputeDispatch dispatch{}; dispatch.pipeline=c.pipeline;

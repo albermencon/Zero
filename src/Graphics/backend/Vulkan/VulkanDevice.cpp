@@ -1170,6 +1170,7 @@ namespace Zero
             case PixelFormat::RGBA16_Float:
                 return 8;
             case PixelFormat::R32_Float:
+            case PixelFormat::R32_UInt:
                 return 4;
             case PixelFormat::R8_UNorm:
                 return 1;
