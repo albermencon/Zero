@@ -40,6 +40,7 @@ namespace Zero
 
 		m_backend = GraphicsBackend::Create(api, *window);
 		ZERO_CORE_ASSERT(m_backend, "Failed to create RenderBackend");
+		m_backend->SetGpuProfilerEnabled(m_gpuProfilerEnabled.load(std::memory_order_relaxed));
 		auto& riImpl = RenderInterfaceImpl::Get();
 		riImpl.bindlessCapacity = m_backend->GetBindlessCapacity();
 		riImpl.supportsSceneDepthSampling = m_backend->SupportsSceneDepthSampling();
@@ -267,12 +268,20 @@ namespace Zero
 		auto elapsedMs = [](Clock::time_point start, Clock::time_point end) -> float {
 			return std::chrono::duration<float, std::milli>(end - start).count();
 		};
+		float accumPostFrameMs = 0.0f;
+		float accumQueuePopWaitMs = 0.0f;
 #endif
 		constexpr int kSpinIterations = 48;
 		while (m_running.load(std::memory_order_acquire))
 		{
+#ifdef ZERO_ENABLE_PROFILING
+			const auto tLoopTop = Clock::now();
+#endif
 			ExecuteRenderCommands();
 
+#ifdef ZERO_ENABLE_PROFILING
+			const auto tPopStart = Clock::now();
+#endif
 			FrameData* frame = nullptr;
 			bool gotFrame = m_queue.Pop(frame);
 			if (!gotFrame)
@@ -294,7 +303,14 @@ namespace Zero
 			{
 				if (m_hasPendingCommands.load(std::memory_order_acquire) ||
 					!m_running.load(std::memory_order_acquire))
+				{
+#ifdef ZERO_ENABLE_PROFILING
+					const auto tNow = Clock::now();
+					accumQueuePopWaitMs += elapsedMs(tPopStart, tNow);
+					accumPostFrameMs += elapsedMs(tLoopTop, tNow);
+#endif
 					continue;
+				}
 
 				const uint32_t observedEpoch = m_queue.GetWakeEpoch();
 				if (m_queue.Pop(frame))
@@ -305,14 +321,26 @@ namespace Zero
 					m_running.load(std::memory_order_acquire))
 				{
 					m_queue.WaitForWake(observedEpoch);
+#ifdef ZERO_ENABLE_PROFILING
+					const auto tNow = Clock::now();
+					accumQueuePopWaitMs += elapsedMs(tPopStart, tNow);
+					accumPostFrameMs += elapsedMs(tLoopTop, tNow);
+#endif
 					continue;
 				}
 			}
+#ifdef ZERO_ENABLE_PROFILING
+			const auto tPopEnd = Clock::now();
+			const float thisQueuePopWaitMs = accumQueuePopWaitMs + elapsedMs(tPopStart, tPopEnd);
+			const float thisPostFrameMs = accumPostFrameMs + elapsedMs(tLoopTop, tPopEnd);
+			accumQueuePopWaitMs = 0.0f;
+			accumPostFrameMs = 0.0f;
+#endif
 			if (!gotFrame)
 				continue;
 
 #ifdef ZERO_ENABLE_PROFILING
-			const auto tFrameStart = Clock::now();
+			const auto tFrameStart = tPopEnd;
 			const bool frameBegan = m_backend->BeginFrame();
 			const auto tAfterBegin = Clock::now();
 			if (!frameBegan)
@@ -327,6 +355,10 @@ namespace Zero
 				ReclaimRetiredTextures(false);
 				m_queue.FrameConsumed();
 				Thread::Sleep(1);
+#ifdef ZERO_ENABLE_PROFILING
+				accumPostFrameMs = 0.0f;
+				accumQueuePopWaitMs = 0.0f;
+#endif
 				continue;
 			}
 
@@ -352,10 +384,15 @@ namespace Zero
 			RHI::FrameTimingStats stats = m_backend->GetLastFrameTimings();
 			stats.frameIndex = ++m_completedFrameCount;
 			stats.cpuBeginFrameMs = elapsedMs(tFrameStart, tAfterBegin);
+			stats.cpuDrawSortMs = elapsedMs(tAfterBegin, tBeforeTransfers);
 			stats.cpuTransfersMs = elapsedMs(tBeforeTransfers, tBeforeRender);
 			stats.cpuRenderRecordMs = elapsedMs(tBeforeRender, tBeforeSwap);
 			stats.cpuSwapPresentMs = elapsedMs(tBeforeSwap, tFrameEnd);
 			stats.cpuRenderTotalMs = elapsedMs(tFrameStart, tFrameEnd);
+			stats.cpuPostFrameMs = thisPostFrameMs;
+			stats.cpuQueuePopWaitMs = thisQueuePopWaitMs;
+			stats.cpuMainFrameMs = m_mainFrameMs.load(std::memory_order_relaxed);
+			stats.cpuMainAcquireSlotMs = m_mainAcquireSlotMs.load(std::memory_order_relaxed);
 
 			{
 				Zero::ScopedLock lock(m_timingsMutex);
@@ -367,10 +404,16 @@ namespace Zero
 			m_backend->SwapBuffers();
 #endif
 
+#ifdef ZERO_ENABLE_PROFILING
+			const auto tPostStart = Clock::now();
+#endif
 			if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
 			m_queue.FrameConsumed();
 			AdvanceRetiredTextureSubmits(true);
 			ZERO_PROFILE_FRAME_NAME("Render");
+#ifdef ZERO_ENABLE_PROFILING
+			accumPostFrameMs = elapsedMs(tPostStart, Clock::now());
+#endif
 		}
 	}
 
@@ -381,6 +424,35 @@ namespace Zero
 		return m_latestTimings;
 #else
 		return {};
+#endif
+	}
+
+	void Renderer::SetGpuProfilerEnabled(bool enabled)
+	{
+		m_gpuProfilerEnabled.store(enabled, std::memory_order_relaxed);
+		if (m_backend)
+			m_backend->SetGpuProfilerEnabled(enabled);
+	}
+
+	bool Renderer::IsGpuProfilerEnabled() const noexcept
+	{
+#ifdef ZERO_ENABLE_PROFILING
+		if (m_backend)
+			return m_backend->IsGpuProfilerEnabled();
+		return m_gpuProfilerEnabled.load(std::memory_order_relaxed);
+#else
+		return false;
+#endif
+	}
+
+	void Renderer::ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept
+	{
+#ifdef ZERO_ENABLE_PROFILING
+		m_mainFrameMs.store(frameMs, std::memory_order_relaxed);
+		m_mainAcquireSlotMs.store(acquireSlotMs, std::memory_order_relaxed);
+#else
+		(void)frameMs;
+		(void)acquireSlotMs;
 #endif
 	}
 

@@ -60,6 +60,20 @@ namespace Zero
             }
         }
 
+        const char* PresentModeName(vk::PresentModeKHR mode) noexcept
+        {
+            switch (mode)
+            {
+            case vk::PresentModeKHR::eImmediate:                return "Immediate";
+            case vk::PresentModeKHR::eMailbox:                  return "Mailbox";
+            case vk::PresentModeKHR::eFifo:                     return "Fifo";
+            case vk::PresentModeKHR::eFifoRelaxed:              return "FifoRelaxed";
+            case vk::PresentModeKHR::eSharedDemandRefresh:      return "SharedDemandRefresh";
+            case vk::PresentModeKHR::eSharedContinuousRefresh:  return "SharedContinuousRefresh";
+            default:                                            return "Unknown";
+            }
+        }
+
         void FormatPassPipelineLabel(char (&dst)[48], const char* prefix, const char* pipelineName) noexcept
         {
             const char* safePrefix = (prefix && prefix[0] != '\0') ? prefix : "Pass";
@@ -73,20 +87,32 @@ namespace Zero
         public:
             VulkanGpuZoneScope(
                 VulkanGpuProfiler* profiler,
+#ifdef ZERO_ENABLE_TRACY
                 TracyVkCtx tracyCtx,
+#endif
                 uint32_t frameIndex,
                 vk::raii::CommandBuffer* cmd,
-                const char* name,
-                uint32_t line,
+                const char* name
+#ifdef ZERO_ENABLE_TRACY
+                , uint32_t line,
                 const char* file,
-                const char* func)
+                const char* func
+#endif
+                )
                 : m_profiler(profiler)
                 , m_frameIndex(frameIndex)
                 , m_cmd(cmd)
             {
-                if (m_profiler && m_cmd)
+                if (!m_cmd || (m_profiler && !m_profiler->IsEnabled()))
+                    return;
+
+                if (m_profiler)
+                {
                     m_profiler->BeginZone(m_frameIndex, *m_cmd, name);
-                if (tracyCtx && m_cmd)
+                    m_active = true;
+                }
+#ifdef ZERO_ENABLE_TRACY
+                if (tracyCtx)
                 {
                     m_tracyScope.emplace(
                         tracyCtx,
@@ -98,12 +124,15 @@ namespace Zero
                         true
                     );
                 }
+#endif
             }
 
             ~VulkanGpuZoneScope()
             {
+#ifdef ZERO_ENABLE_TRACY
                 m_tracyScope.reset();
-                if (m_profiler && m_cmd)
+#endif
+                if (m_active && m_profiler && m_cmd)
                     m_profiler->EndZone(m_frameIndex, *m_cmd);
             }
 
@@ -114,14 +143,27 @@ namespace Zero
             VulkanGpuProfiler* m_profiler = nullptr;
             uint32_t m_frameIndex = 0;
             vk::raii::CommandBuffer* m_cmd = nullptr;
+            bool m_active = false;
+#ifdef ZERO_ENABLE_TRACY
             std::optional<tracy::VkCtxScope> m_tracyScope;
+#endif
         };
     }
 
-    #define ZERO_VK_GPU_ZONE(varName, profilerPtr, tracyCtx, frameIdx, cmdRef, zoneName) \
-        VulkanGpuZoneScope varName(profilerPtr, tracyCtx, frameIdx, &(cmdRef), zoneName, TracyLine, TracyFile, TracyFunction)
+#ifdef ZERO_ENABLE_TRACY
+    #define ZERO_VK_GPU_ZONE(varName, profilerPtr, frameIdx, cmdRef, zoneName) \
+        VulkanGpuZoneScope varName(profilerPtr, m_tracyVkCtx, frameIdx, &(cmdRef), zoneName, TracyLine, TracyFile, TracyFunction)
+    #define ZERO_VK_GPU_ZONE_EMPLACE(optVar, profilerPtr, frameIdx, cmdPtr, zoneName) \
+        (optVar).emplace(profilerPtr, m_tracyVkCtx, frameIdx, cmdPtr, zoneName, TracyLine, TracyFile, TracyFunction)
 #else
-    #define ZERO_VK_GPU_ZONE(varName, profilerPtr, tracyCtx, frameIdx, cmdRef, zoneName) ((void)0)
+    #define ZERO_VK_GPU_ZONE(varName, profilerPtr, frameIdx, cmdRef, zoneName) \
+        VulkanGpuZoneScope varName(profilerPtr, frameIdx, &(cmdRef), zoneName)
+    #define ZERO_VK_GPU_ZONE_EMPLACE(optVar, profilerPtr, frameIdx, cmdPtr, zoneName) \
+        (optVar).emplace(profilerPtr, frameIdx, cmdPtr, zoneName)
+#endif
+#else
+    #define ZERO_VK_GPU_ZONE(varName, profilerPtr, frameIdx, cmdRef, zoneName) ((void)0)
+    #define ZERO_VK_GPU_ZONE_EMPLACE(optVar, profilerPtr, frameIdx, cmdPtr, zoneName) ((void)0)
 #endif
 
     VulkanDevice::VulkanDevice(Window* window)
@@ -142,12 +184,14 @@ namespace Zero
     VulkanDevice::~VulkanDevice()
     {
         m_device.Get().waitIdle();
-#ifdef ZERO_ENABLE_PROFILING
+#ifdef ZERO_ENABLE_TRACY
         if (m_tracyVkCtx)
         {
             TracyVkDestroy(m_tracyVkCtx);
             m_tracyVkCtx = nullptr;
         }
+#endif
+#ifdef ZERO_ENABLE_PROFILING
         m_gpuProfiler.Shutdown();
 #endif
         for (auto& pool : m_graphTargets) for (auto& target : pool) DestroyTexture(target.texture);
@@ -364,6 +408,8 @@ namespace Zero
 
 #ifdef ZERO_ENABLE_PROFILING
         m_gpuProfiler.Init(m_physicaldevice.Get(), m_device.Get(), m_device.GetFamilyGraphicsIndex());
+#endif
+#ifdef ZERO_ENABLE_TRACY
         {
             vk::CommandBufferAllocateInfo tracyCmdAlloc{};
             tracyCmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
@@ -453,11 +499,26 @@ namespace Zero
 
 #ifdef ZERO_ENABLE_PROFILING
         m_lastFrameTimings.cpuFenceWaitMs = Milliseconds(Clock::now() - frameWait).count();
+        const auto collectStart = Clock::now();
         m_gpuProfiler.Collect(currentFrame, m_lastFrameTimings);
         m_gpuProfiler.ResetFrameState(currentFrame);
+        m_lastFrameTimings.cpuQueryCollectMs = Milliseconds(Clock::now() - collectStart).count();
+        m_lastFrameTimings.cpuImageFenceWaitMs = 0.0f;
+        m_lastFrameTimings.secondFenceWaitHit = 0;
+        m_lastFrameTimings.stagingFlushCount = 0;
+        m_lastFrameTimings.swapchainImageCount = static_cast<uint32_t>(m_swapchain.GetImages().size());
+        m_lastFrameTimings.gpuSlotFrameOffset = (m_frameEpochs[currentFrame] > 0 && m_submittedEpoch >= m_frameEpochs[currentFrame])
+            ? (m_submittedEpoch - m_frameEpochs[currentFrame]) : 0;
+        {
+            const char* modeStr = PresentModeName(m_swapchain.GetPresentMode());
+            const size_t n = std::min(std::strlen(modeStr), sizeof(m_lastFrameTimings.presentModeName) - 1);
+            std::memcpy(m_lastFrameTimings.presentModeName, modeStr, n);
+            m_lastFrameTimings.presentModeName[n] = '\0';
+        }
 #endif
 
         m_slabCursor = 0;
+        m_stagingFlushCount = 0;
 
         // Grab an image from the framebuffer
         // First parameter indices the timeout in nanoseconds, beign the max unsigned 64 bit integer effictivily disable the timeout
@@ -468,7 +529,13 @@ namespace Zero
         uint32_t imageIndex = 0;
         {
             ZERO_PROFILE_SCOPE("AcquireNextImage");
+#ifdef ZERO_ENABLE_PROFILING
+            const auto acquireStart = Clock::now();
+#endif
             auto acquired = m_swapchain.Get().acquireNextImage(UINT64_MAX, *m_syncobjects.GetImageAvailableSemaphores()[currentFrame], nullptr);
+#ifdef ZERO_ENABLE_PROFILING
+            m_lastFrameTimings.cpuAcquireImageMs = Milliseconds(Clock::now() - acquireStart).count();
+#endif
             result = acquired.result;
             imageIndex = acquired.value;
         }
@@ -493,10 +560,11 @@ namespace Zero
             {
 #ifdef ZERO_ENABLE_PROFILING
                 const auto imageWait = Clock::now();
+                m_lastFrameTimings.secondFenceWaitHit = 1;
 #endif
                 (void)m_device.Get().waitForFences(imagesInFlight[imageIndex], vk::True, UINT64_MAX);
 #ifdef ZERO_ENABLE_PROFILING
-                m_lastFrameTimings.cpuFenceWaitMs += Milliseconds(Clock::now() - imageWait).count();
+                m_lastFrameTimings.cpuImageFenceWaitMs = Milliseconds(Clock::now() - imageWait).count();
 #endif
             }
             imagesInFlight[imageIndex] = *m_syncobjects.GetInFlightFences()[currentFrame];
@@ -689,6 +757,9 @@ namespace Zero
         m_syncobjects.recreateSyncObjects();
         destroyDepthResources();
         createDepthResources();
+#ifdef ZERO_ENABLE_PROFILING
+        m_gpuProfiler.ResetGapTracking();
+#endif
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
         if (*m_ImGuiDescriptorPool)
         {
@@ -765,11 +836,11 @@ namespace Zero
                     hasCurrentPass = true;
 #ifdef ZERO_ENABLE_PROFILING
                     activePipelineZone.reset();
-                    if (currentPipeline && *currentPipeline->GetPipeline())
+                    if (m_gpuProfiler.IsEnabled() && currentPipeline && *currentPipeline->GetPipeline())
                     {
                         char zoneLabel[48]{};
                         FormatPassPipelineLabel(zoneLabel, RenderPassPrefix(packetPass), currentPipeline->GetDebugName());
-                        activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
+                        ZERO_VK_GPU_ZONE_EMPLACE(activePipelineZone, &m_gpuProfiler, currentFrame, &commandBuffer, zoneLabel);
                     }
 #endif
                 }
@@ -923,7 +994,7 @@ namespace Zero
     {
         if (op == RG::Op::NativeUI && frame && !frame->ui.batches.empty())
         {
-            ZERO_VK_GPU_ZONE(uiZone, &m_gpuProfiler, m_tracyVkCtx, currentFrame, commandBuffer, "NativeUI");
+            ZERO_VK_GPU_ZONE(uiZone, &m_gpuProfiler, currentFrame, commandBuffer, "NativeUI");
             m_uiRenderer.Record(
                 commandBuffer,
                 currentFrame,
@@ -942,9 +1013,9 @@ namespace Zero
         {
 #ifdef ZERO_ENABLE_PROFILING
             std::optional<VulkanGpuZoneScope> imguiZone;
-            if (drawData->CmdListsCount > 0)
+            if (m_gpuProfiler.IsEnabled() && drawData->CmdListsCount > 0)
             {
-                imguiZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, "ImGui", TracyLine, TracyFile, TracyFunction);
+                ZERO_VK_GPU_ZONE_EMPLACE(imguiZone, &m_gpuProfiler, currentFrame, &commandBuffer, "ImGui");
             }
 #endif
             ImGui_ImplVulkan_RenderDrawData(drawData, *commandBuffer);
@@ -1697,6 +1768,11 @@ namespace Zero
             return;
         }
 
+        ++m_stagingFlushCount;
+#ifdef ZERO_ENABLE_PROFILING
+        m_lastFrameTimings.stagingFlushCount = m_stagingFlushCount;
+#endif
+
         vk::CommandBufferAllocateInfo cmdAlloc{};
         cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
         cmdAlloc.level = vk::CommandBufferLevel::ePrimary;
@@ -1976,11 +2052,11 @@ namespace Zero
             {
                 activePipelineZone.reset();
                 activeZonePipelineId = pipelineId;
-                if (currentPipeline)
+                if (m_gpuProfiler.IsEnabled() && currentPipeline)
                 {
                     char zoneLabel[48]{};
                     FormatPassPipelineLabel(zoneLabel, passPrefix, currentPipeline->GetDebugName());
-                    activePipelineZone.emplace(&m_gpuProfiler, m_tracyVkCtx, currentFrame, &commandBuffer, zoneLabel, TracyLine, TracyFile, TracyFunction);
+                    ZERO_VK_GPU_ZONE_EMPLACE(activePipelineZone, &m_gpuProfiler, currentFrame, &commandBuffer, zoneLabel);
                 }
             }
 #endif

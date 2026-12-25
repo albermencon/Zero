@@ -136,6 +136,8 @@ namespace Zero
         [[nodiscard]] bool WriteMappedBuffer(BufferHandle handle, const void* data, uint64_t byteSize, uint64_t offset = 0) const noexcept;
 
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
+        void SetGpuProfilerEnabled(bool enabled);
+        [[nodiscard]] bool IsGpuProfilerEnabled() const noexcept;
 
     private:
         RenderInterface() = default;

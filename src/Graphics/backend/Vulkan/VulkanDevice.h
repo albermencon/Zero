@@ -27,6 +27,8 @@ import vulkan_hpp;
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
+#endif
+#ifdef ZERO_ENABLE_TRACY
 #include <tracy/TracyVulkan.hpp>
 #endif
 
@@ -103,6 +105,8 @@ namespace Zero
 
 #ifdef ZERO_ENABLE_PROFILING
         virtual RHI::FrameTimingStats GetLastFrameTimings() const override { return m_lastFrameTimings; }
+        virtual void SetGpuProfilerEnabled(bool enabled) override { m_gpuProfiler.SetEnabled(enabled); }
+        [[nodiscard]] virtual bool IsGpuProfilerEnabled() const noexcept override { return m_gpuProfiler.IsEnabled(); }
 #endif
 
         void recreateSwapChain();
@@ -223,6 +227,7 @@ namespace Zero
         VmaAllocation m_stagingAllocation = VK_NULL_HANDLE;
         uint8_t* m_stagingMappedPtr = nullptr;
         size_t m_slabCursor = 0;
+        uint32_t m_stagingFlushCount = 0;
 
         std::vector<PendingStagingCopy> m_pendingStagingCopies;
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
@@ -273,8 +278,10 @@ namespace Zero
         FrameCaptureBuffer m_captureBuffer{};
 #ifdef ZERO_ENABLE_PROFILING
         VulkanGpuProfiler m_gpuProfiler;
-        TracyVkCtx m_tracyVkCtx = nullptr;
         RHI::FrameTimingStats m_lastFrameTimings{};
+#endif
+#ifdef ZERO_ENABLE_TRACY
+        TracyVkCtx m_tracyVkCtx = nullptr;
 #endif
     private:
         Window* m_Window;

@@ -441,8 +441,12 @@ namespace Zero
         auto& cmd=m_commandcontext.GetCommandBuffers()[currentFrame];
         cmd.begin(vk::CommandBufferBeginInfo{});
 #ifdef ZERO_ENABLE_PROFILING
-        m_gpuProfiler.BeginCommandBuffer(currentFrame,cmd);
-        m_gpuProfiler.BeginZone(currentFrame,cmd,"GPU::Frame");
+        const bool gpuProfilerEnabled = m_gpuProfiler.IsEnabled();
+        if (gpuProfilerEnabled)
+        {
+            m_gpuProfiler.BeginCommandBuffer(currentFrame,cmd);
+            m_gpuProfiler.BeginZone(currentFrame,cmd,"GPU::Frame");
+        }
 #endif
         if (!beforeTransfers.empty())
             cmd.pipelineBarrier2(vk::DependencyInfo{}.setBufferMemoryBarriers(beforeTransfers));
@@ -461,9 +465,12 @@ namespace Zero
                 if(color.imageView) info.setColorAttachments(color);
                 if(depth.imageView) info.pDepthAttachment=&depth;
 #ifdef ZERO_ENABLE_PROFILING
-                const char* scopeName = totalScopes <= 1 ? "MainRenderPass"
-                    : (scopeIndex == 0 ? "GraphicsPassA" : (scopeIndex == 1 ? "GraphicsPassB" : "GraphicsPassN"));
-                m_gpuProfiler.BeginZone(currentFrame,cmd,scopeName);
+                if (gpuProfilerEnabled)
+                {
+                    const char* scopeName = totalScopes <= 1 ? "MainRenderPass"
+                        : (scopeIndex == 0 ? "GraphicsPassA" : (scopeIndex == 1 ? "GraphicsPassB" : "GraphicsPassN"));
+                    m_gpuProfiler.BeginZone(currentFrame,cmd,scopeName);
+                }
 #endif
                 ++scopeIndex;
                 cmd.beginRendering(info);
@@ -520,13 +527,18 @@ namespace Zero
             if(step.rendering) {
                 cmd.endRendering();
 #ifdef ZERO_ENABLE_PROFILING
-                m_gpuProfiler.EndZone(currentFrame,cmd);
+                if (gpuProfilerEnabled)
+                    m_gpuProfiler.EndZone(currentFrame,cmd);
 #endif
             }
         }
 #ifdef ZERO_ENABLE_PROFILING
-        m_gpuProfiler.EndZone(currentFrame,cmd);
-        if(m_tracyVkCtx) TracyVkCollect(m_tracyVkCtx,*cmd);
+        if (gpuProfilerEnabled)
+            m_gpuProfiler.EndZone(currentFrame,cmd);
+#endif
+#ifdef ZERO_ENABLE_TRACY
+        if (gpuProfilerEnabled && m_tracyVkCtx)
+            TracyVkCollect(m_tracyVkCtx,*cmd);
 #endif
         cmd.end();
         for(uint32_t r=0;r<physical.size();++r) {

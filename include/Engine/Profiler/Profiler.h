@@ -1,7 +1,7 @@
 #pragma once
 #include <Engine/Core.h>
 
-#if defined(ZERO_ENABLE_PROFILING)
+#if defined(ZERO_ENABLE_TRACY)
 
 #include <tracy/Tracy.hpp>
 

@@ -195,14 +195,28 @@ namespace Zero::RHI
 
 		float cpuBeginFrameMs = 0.0f;
 		float cpuFenceWaitMs = 0.0f;
+		float cpuImageFenceWaitMs = 0.0f;
+		float cpuQueryCollectMs = 0.0f;
+		float cpuAcquireImageMs = 0.0f;
+		float cpuDrawSortMs = 0.0f;
 		float cpuTransfersMs = 0.0f;
 		float cpuRenderRecordMs = 0.0f;
 		float cpuSwapPresentMs = 0.0f;
 		float cpuRenderTotalMs = 0.0f;
+		float cpuPostFrameMs = 0.0f;
+		float cpuQueuePopWaitMs = 0.0f;
+		float cpuMainFrameMs = 0.0f;
+		float cpuMainAcquireSlotMs = 0.0f;
 
 		float gpuFrameMs = 0.0f;
+		float gpuFrameGapMs = 0.0f;
 		uint32_t zoneCount = 0;
 		uint32_t attemptedZoneCount = 0;
+		uint32_t stagingFlushCount = 0;
+		uint32_t secondFenceWaitHit = 0;
+		uint32_t swapchainImageCount = 0;
+		uint64_t gpuSlotFrameOffset = 0;
+		char presentModeName[32]{};
 		std::array<GpuZoneTiming, MAX_GPU_PROFILE_ZONES> zones{};
 		bool timestampsSupported = false;
 		bool truncated = false;

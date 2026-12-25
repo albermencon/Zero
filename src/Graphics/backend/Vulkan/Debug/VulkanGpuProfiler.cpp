@@ -66,6 +66,37 @@ namespace Zero
         m_supported = false;
         m_timestampPeriodNs = 0.0f;
         m_validMask = ~0ULL;
+        m_submitSeq = 0;
+        ClearGapState();
+    }
+
+    void VulkanGpuProfiler::SetEnabled(bool enabled) noexcept
+    {
+        const bool prev = m_enabled.exchange(enabled, std::memory_order_relaxed);
+        if (prev != enabled && !enabled)
+            ResetGapTracking();
+    }
+
+    void VulkanGpuProfiler::ResetGapTracking() noexcept
+    {
+        m_gapResetVersion.fetch_add(1u, std::memory_order_release);
+    }
+
+    void VulkanGpuProfiler::SyncGapReset() noexcept
+    {
+        const uint64_t version = m_gapResetVersion.load(std::memory_order_acquire);
+        if (version != m_observedGapResetVersion)
+        {
+            m_observedGapResetVersion = version;
+            ClearGapState();
+        }
+    }
+
+    void VulkanGpuProfiler::ClearGapState() noexcept
+    {
+        m_prevFrameEndTick = 0;
+        m_prevSubmitSeq = 0;
+        m_hasPrevFrameEndTick = false;
     }
 
     void VulkanGpuProfiler::Collect(uint32_t frameIndex, RHI::FrameTimingStats& output)
@@ -73,14 +104,22 @@ namespace Zero
         output.zoneCount = 0;
         output.attemptedZoneCount = 0;
         output.gpuFrameMs = 0.0f;
+        output.gpuFrameGapMs = 0.0f;
         output.timestampsSupported = m_supported;
         output.truncated = false;
 
-        if (!m_supported || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        SyncGapReset();
+
+        if (!m_supported || !IsEnabled())
+        {
+            ClearGapState();
+            return;
+        }
+        if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
 
         FrameState& frame = m_frames[frameIndex];
-        if (!frame.submitted || frame.recordedZoneCount == 0 || !*frame.queryPool)
+        if (!frame.submitted || !frame.recordingActive || frame.recordedZoneCount == 0 || !*frame.queryPool)
             return;
 
         const uint32_t queryCount = std::min(frame.allocatedQueryCount, MAX_QUERIES_PER_FRAME);
@@ -102,6 +141,10 @@ namespace Zero
                 static_cast<VkQueryResultFlags>(resultFlags)) != VK_SUCCESS)
             return;
 
+        uint64_t frameStartTick = 0;
+        uint64_t frameEndTick = 0;
+        bool hasFrameZone = false;
+
         for (uint32_t i = 0; i < frame.recordedZoneCount; ++i)
         {
             const ZoneRecord& zone = frame.zones[i];
@@ -122,7 +165,29 @@ namespace Zero
             }
 
             if (std::strcmp(zone.name, "GPU::Frame") == 0)
+            {
                 output.gpuFrameMs = durationMs;
+                frameStartTick = startTs;
+                frameEndTick = endTs;
+                hasFrameZone = true;
+            }
+        }
+
+        if (hasFrameZone)
+        {
+            if (m_hasPrevFrameEndTick && frame.submitSeq == m_prevSubmitSeq + 1u)
+            {
+                const uint64_t gapTicks = (frameStartTick - m_prevFrameEndTick) & m_validMask;
+                if (gapTicks <= (m_validMask >> 1))
+                {
+                    const double gapMs = static_cast<double>(gapTicks) * static_cast<double>(m_timestampPeriodNs) * 1e-6;
+                    if (gapMs >= 0.0 && gapMs <= 500.0)
+                        output.gpuFrameGapMs = static_cast<float>(gapMs);
+                }
+            }
+            m_prevFrameEndTick = frameEndTick;
+            m_prevSubmitSeq = frame.submitSeq;
+            m_hasPrevFrameEndTick = true;
         }
 
         output.attemptedZoneCount = frame.attemptedZoneCount;
@@ -137,24 +202,33 @@ namespace Zero
         FrameState& frame = m_frames[frameIndex];
         for (uint32_t i = 0; i < frame.recordedZoneCount; ++i)
             frame.zones[i].valid = false;
+        frame.submitSeq = 0;
         frame.openDepth = 0;
         frame.overflowDepth = 0;
         frame.activeRecordedDepth = 0;
         frame.attemptedZoneCount = 0;
         frame.recordedZoneCount = 0;
         frame.allocatedQueryCount = 0;
+        frame.recordingActive = false;
         frame.submitted = false;
     }
 
     void VulkanGpuProfiler::BeginCommandBuffer(uint32_t frameIndex, vk::raii::CommandBuffer& cmd)
     {
-        if (!m_supported || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
+
+        SyncGapReset();
 
         FrameState& frame = m_frames[frameIndex];
-        if (!*frame.queryPool)
+        if (!m_supported || !IsEnabled() || !*frame.queryPool)
+        {
+            frame.recordingActive = false;
+            ClearGapState();
             return;
+        }
 
+        frame.recordingActive = true;
         cmd.resetQueryPool(*frame.queryPool, 0, MAX_QUERIES_PER_FRAME);
     }
 
@@ -162,15 +236,21 @@ namespace Zero
     {
         if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
-        m_frames[frameIndex].submitted = true;
+        FrameState& frame = m_frames[frameIndex];
+        if (!frame.recordingActive)
+            return;
+        frame.submitted = true;
+        frame.submitSeq = ++m_submitSeq;
     }
 
     void VulkanGpuProfiler::BeginZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd, const char* name)
     {
-        if (!m_supported || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        if (!m_supported || !IsEnabled() || frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
 
         FrameState& frame = m_frames[frameIndex];
+        if (!frame.recordingActive)
+            return;
         ++frame.attemptedZoneCount;
 
         if (frame.openDepth >= MAX_ZONE_DEPTH)
@@ -201,10 +281,12 @@ namespace Zero
 
     void VulkanGpuProfiler::EndZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd)
     {
-        if (!m_supported || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        if (!m_supported || !IsEnabled() || frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
 
         FrameState& frame = m_frames[frameIndex];
+        if (!frame.recordingActive)
+            return;
         if (frame.overflowDepth > 0)
         {
             --frame.overflowDepth;

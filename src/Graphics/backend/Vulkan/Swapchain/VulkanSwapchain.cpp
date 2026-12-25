@@ -118,6 +118,8 @@ namespace Zero
 
         m_Swapchain = vk::raii::SwapchainKHR(m_Device->Get(), swapChainCreateInfo);
         m_Images = m_Swapchain.getImages();
+        ZERO_CORE_INFO("Swapchain created: {}x{}, presentMode={}, imageCount={}",
+            m_Extent.width, m_Extent.height, vk::to_string(m_PresentMode), m_Images.size());
 	}
 
     void VulkanSwapchain::createImageViews()

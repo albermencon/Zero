@@ -266,6 +266,13 @@ namespace Zero
         // Main loop
         uint64_t frameIndex      = 0;
         float    fixedAccumulator = 0.0f;
+#ifdef ZERO_ENABLE_PROFILING
+        using Clock = std::chrono::steady_clock;
+        auto elapsedMs = [](Clock::time_point start, Clock::time_point end) -> float {
+            return std::chrono::duration<float, std::milli>(end - start).count();
+        };
+        auto prevMainEnd = Clock::now();
+#endif
 
         while (m_Running)
         {
@@ -288,6 +295,9 @@ namespace Zero
             if (m_Minimized)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
+#ifdef ZERO_ENABLE_PROFILING
+                prevMainEnd = Clock::now();
+#endif
                 continue;
             }
 
@@ -367,7 +377,13 @@ namespace Zero
             SceneManager::Get().FlushCommands();
 
             // Build frame
+#ifdef ZERO_ENABLE_PROFILING
+            const auto tAcquireSlotStart = Clock::now();
             Renderer::Get().RequestFrame(); // must add a timeout
+            const float mainAcquireSlotMs = elapsedMs(tAcquireSlotStart, Clock::now());
+#else
+            Renderer::Get().RequestFrame(); // must add a timeout
+#endif
 
             FrameData* frame = SceneManager::Get().BuildFrame(frameIndex, dt);
 
@@ -395,6 +411,11 @@ namespace Zero
 #endif
 
             Renderer::Get().SubmitFrame(frame);
+#ifdef ZERO_ENABLE_PROFILING
+            const auto tMainEnd = Clock::now();
+            Renderer::Get().ReportMainThreadTimings(elapsedMs(prevMainEnd, tMainEnd), mainAcquireSlotMs);
+            prevMainEnd = tMainEnd;
+#endif
             frameIndex++;
             ZERO_PROFILE_FRAME();
         }

@@ -564,4 +564,14 @@ namespace Zero
     {
         return Renderer::Get().GetFrameTimings();
     }
+
+    void RenderInterface::SetGpuProfilerEnabled(bool enabled)
+    {
+        Renderer::Get().SetGpuProfilerEnabled(enabled);
+    }
+
+    bool RenderInterface::IsGpuProfilerEnabled() const noexcept
+    {
+        return Renderer::Get().IsGpuProfilerEnabled();
+    }
 }

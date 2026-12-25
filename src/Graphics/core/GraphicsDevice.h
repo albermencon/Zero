@@ -79,6 +79,8 @@ namespace Zero
         virtual void OnRenderSurfaceResize() = 0;
 
         virtual RHI::FrameTimingStats GetLastFrameTimings() const { return {}; }
+        virtual void SetGpuProfilerEnabled(bool) {}
+        [[nodiscard]] virtual bool IsGpuProfilerEnabled() const noexcept { return false; }
     };
 
 }

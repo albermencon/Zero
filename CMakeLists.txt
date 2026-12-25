@@ -9,8 +9,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(BUILD_SHARED "Build as shared library" OFF)
-option(ZERO_ENABLE_PROFILING "Enable Tracy profiling" ON) # profiling with tracy
-option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_PROFILING)" ON)
+option(ZERO_ENABLE_PROFILING "Enable profiling (legacy umbrella option)" ON)
+option(ZERO_ENABLE_GPU_TIMINGS "Enable lightweight GPU timestamp timings" ${ZERO_ENABLE_PROFILING})
+option(ZERO_ENABLE_TRACY "Enable Tracy CPU/GPU profiler integration" ${ZERO_ENABLE_PROFILING})
+option(ZERO_PROFILE_ON_DEMAND "Only collect Tracy captures when profiler connects (requires ZERO_ENABLE_TRACY)" ON)
 option(ZERO_DOUBLE_PRECISION "Use 64-bit double precision for world-space positions" ON)
 option(ZERO_ENABLE_IMGUI_TOOLS "Enable Dear ImGui developer tools" ON)
 option(ZERO_ENABLE_RUNTIME_SHADER_COMPILER "Build Slang for runtime ShaderCompiler" OFF)
@@ -52,6 +54,7 @@ add_subdirectory(third_party)
 if(BUILD_SHARED)
     add_library(Zero SHARED ${ZERO_SOURCES})
     target_compile_definitions(Zero PRIVATE BUILD_SHARED)
+    set_target_properties(Zero PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 else()
     add_library(Zero STATIC ${ZERO_SOURCES})
 endif()
@@ -186,7 +189,21 @@ elseif(APPLE)
     )
 endif()
 
-if (ZERO_ENABLE_PROFILING)
+if (ZERO_ENABLE_GPU_TIMINGS OR ZERO_ENABLE_TRACY)
+    target_compile_definitions(Zero
+        PUBLIC
+            $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:ZERO_ENABLE_PROFILING>
+    )
+endif()
+
+if (ZERO_ENABLE_GPU_TIMINGS)
+    target_compile_definitions(Zero
+        PUBLIC
+            $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:ZERO_ENABLE_GPU_TIMINGS>
+    )
+endif()
+
+if (ZERO_ENABLE_TRACY)
 
     target_link_libraries(Zero PUBLIC
         $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:Tracy::TracyClient>
@@ -194,7 +211,7 @@ if (ZERO_ENABLE_PROFILING)
 
     target_compile_definitions(Zero
         PUBLIC
-            $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:ZERO_ENABLE_PROFILING TRACY_ENABLE>
+            $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:ZERO_ENABLE_TRACY TRACY_ENABLE>
             $<$<AND:$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>,$<BOOL:${ZERO_PROFILE_ON_DEMAND}>>:TRACY_ON_DEMAND>
         PRIVATE
             $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:TRACY_VK_USE_SYMBOL_TABLE>

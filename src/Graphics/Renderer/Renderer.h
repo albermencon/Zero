@@ -54,6 +54,9 @@ namespace Zero
 		bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
 
 		[[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
+		void SetGpuProfilerEnabled(bool enabled);
+		[[nodiscard]] bool IsGpuProfilerEnabled() const noexcept;
+		void ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept;
 
 	private:
 		void RenderLoop();
@@ -75,6 +78,7 @@ namespace Zero
 		std::atomic<bool> m_running{false};
 		std::atomic<bool> m_initialized{ false };
 		std::atomic<bool> m_hasPendingCommands{false};
+		std::atomic<bool> m_gpuProfilerEnabled{true};
 
 		struct DeferredDestroy {
 			uint32_t handleValue;
@@ -103,6 +107,8 @@ namespace Zero
 		mutable Zero::Mutex m_timingsMutex;
 		RHI::FrameTimingStats m_latestTimings{};
 		uint64_t m_completedFrameCount = 0;
+		std::atomic<float> m_mainFrameMs{0.0f};
+		std::atomic<float> m_mainAcquireSlotMs{0.0f};
 #endif
 	};
 }
