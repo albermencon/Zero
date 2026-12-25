@@ -2,6 +2,7 @@
 #include "VulkanDevice.h"
 #include "Buffer/VulkanBuffer.h"
 #include "Texture/VulkanTexture.h"
+#include "Translator/VulkanTranslator.h"
 #include "Graphics/Renderer/RenderInterfaceImpl.h"
 #include <Engine/Graphics/FrameData.h>
 #include <Engine/Log.h>
@@ -261,7 +262,7 @@ namespace Zero
                 if(d.source==Source::SceneDepth) { initial[r]=m_depthState; initial[r].layout=Layout::Undefined; }
                 // Pooled color targets use storage-capable views registered in GENERAL,
                 // including frames where they are only rendered to and sampled.
-                if (d.kind == Kind::Image && d.source == Source::Transient && d.format == Format::RGBA16F)
+                if (d.kind == Kind::Image && d.source == Source::Transient && (d.format == Format::RGBA16F || d.format == Format::R11G11B10F))
                     initial[r].sampleInGeneral = true;
                 if(d.kind==Kind::Buffer && d.source==Source::External) {
                     auto* b = static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
@@ -335,9 +336,23 @@ namespace Zero
                         return fail(resources[r].name, ": persistent storage descriptor unavailable");
                 } else if(d.source==Source::Transient) {
                     const bool isR32UInt = (d.format == Format::R32UInt);
-                    if(targets>=perSlot || (d.format!=Format::RGBA16F && !isR32UInt)) return fail("transient image format or descriptor capacity unavailable");
-                    const uint64_t bpp = isR32UInt ? 4ull : 8ull;
-                    const vk::Format expectedVkFormat = isR32UInt ? vk::Format::eR32Uint : vk::Format::eR16G16B16A16Sfloat;
+                    const bool isR11G11B10F = (d.format == Format::R11G11B10F);
+                    if(targets>=perSlot || (d.format!=Format::RGBA16F && !isR32UInt && !isR11G11B10F)) return fail("transient image format or descriptor capacity unavailable");
+                    const bool needsStorage = !isR32UInt && (life.usages & (bit(Access::StorageRead) | bit(Access::StorageWrite) | bit(Access::StorageReadWrite))) != 0;
+                    PixelFormat resolvedFormat = PixelFormat::RGBA16_Float;
+                    bool useStorage = !isR32UInt;
+                    if (isR32UInt) {
+                        resolvedFormat = PixelFormat::R32_UInt;
+                    } else if (isR11G11B10F) {
+                        const auto r11Features = m_physicaldevice.Get().getFormatProperties(vk::Format::eB10G11R11UfloatPack32).optimalTilingFeatures;
+                        const bool supportsR11Storage = (r11Features & vk::FormatFeatureFlagBits::eStorageImage) == vk::FormatFeatureFlagBits::eStorageImage;
+                        if (SupportsFormatForHdrColor(PixelFormat::R11G11B10_Float) && (!needsStorage || supportsR11Storage)) {
+                            resolvedFormat = PixelFormat::R11G11B10_Float;
+                            useStorage = needsStorage || supportsR11Storage;
+                        }
+                    }
+                    const uint64_t bpp = (resolvedFormat == PixelFormat::RGBA16_Float) ? 8ull : 4ull;
+                    const vk::Format expectedVkFormat = Vulkan::toVkFormat(resolvedFormat);
                     uint64_t pixels=uint64_t(life.width)*life.height;
                     if(pixels>(256ull*1024*1024-bytes)/bpp) return fail("transient memory budget exceeded");
                     bytes+=pixels*bpp;
@@ -347,7 +362,7 @@ namespace Zero
                         DestroyTexture(target.texture); target.texture=nullptr;
                     }
                     uint32_t slot=currentFrame*perSlot+targets++;
-                    p.storage=isR32UInt ? Invalid : slot; p.sampled=GetBindlessCapacity()+slot;
+                    p.storage=useStorage ? slot : Invalid; p.sampled=GetBindlessCapacity()+slot;
                     if(!target.texture) {
                         auto features=m_physicaldevice.Get().getFormatProperties(expectedVkFormat).optimalTilingFeatures;
                         ImageDesc desc{};
@@ -355,16 +370,19 @@ namespace Zero
                         if(isR32UInt) {
                             desc=ImageDesc::ColorTarget(life.width,life.height,PixelFormat::R32_UInt);
                             required=vk::FormatFeatureFlagBits::eColorAttachment|vk::FormatFeatureFlagBits::eSampledImage;
-                        } else {
-                            desc=ImageDesc::StorageTarget(life.width,life.height);
+                        } else if (useStorage) {
+                            desc=ImageDesc::StorageTarget(life.width,life.height,resolvedFormat);
                             required=vk::FormatFeatureFlagBits::eStorageImage|vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
                             if(life.usages & bit(Access::Color)) {
                                 desc.usage=desc.usage | ImageUsage::ColorAttachment;
                                 required |= vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend;
                             }
+                        } else {
+                            desc=ImageDesc::ColorTarget(life.width,life.height,resolvedFormat);
+                            required=vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend | vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
                         }
                         if(life.usages & bit(Access::TransferSrc)) desc.usage=desc.usage | ImageUsage::CopySrc;
-                        if((features & required)!=required) return fail(isR32UInt ? "R32_UINT render target unavailable" : "RGBA16F filtered storage unavailable");
+                        if((features & required)!=required) return fail(isR32UInt ? "R32_UINT render target unavailable" : (resolvedFormat == PixelFormat::R11G11B10_Float ? "R11G11B10F target unavailable" : "RGBA16F filtered storage unavailable"));
                         target.texture=static_cast<VulkanTexture*>(CreateTexture(desc));
                         if(!target.texture) return fail("transient image allocation failed");
                         impl.rgTransientImageAllocations.fetch_add(1, std::memory_order_relaxed);
@@ -373,12 +391,16 @@ namespace Zero
                             vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eShaderReadOnlyOptimal};
                             vk::WriteDescriptorSet write{*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image};
                             m_device.Get().updateDescriptorSets(write,nullptr);
-                        } else {
+                        } else if (useStorage) {
                             vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
                             vk::WriteDescriptorSet writes[]={
                                 {*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image},
                                 {*m_bindlessDescriptorSet,3,p.storage,1,vk::DescriptorType::eStorageImage,&image}};
                             m_device.Get().updateDescriptorSets(writes,nullptr);
+                        } else {
+                            vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
+                            vk::WriteDescriptorSet write{*m_bindlessDescriptorSet,0,p.sampled,1,vk::DescriptorType::eSampledImage,&image};
+                            m_device.Get().updateDescriptorSets(write,nullptr);
                         }
                     }
                     target.lastUsedFrame = m_graphFrameCounter;

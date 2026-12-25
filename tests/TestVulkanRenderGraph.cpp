@@ -1221,3 +1221,31 @@ TEST_CASE("Vulkan RenderGraph - depth-only DepthPrepass executes before Opaque E
         fx.SubmitEmpty();
     Renderer::Get().WaitIdle();
 }
+
+TEST_CASE("RenderGraph - R11G11B10_Float format and bpp")
+{
+    CHECK(Zero::PixelFormat::R11G11B10_Float == Zero::PixelFormat::RG11B10_Float);
+
+    const Zero::ImageDesc desc = Zero::ImageDesc::ColorTarget(2, 2, Zero::PixelFormat::R11G11B10_Float);
+    CHECK_FALSE(desc.isDepthFormat());
+    CHECK_FALSE(desc.hasStencil());
+
+    Zero::RG::Graph g;
+    auto hdr = g.image("R11G11B10F_HDR", { .format = Zero::RG::Format::R11G11B10F, .extent = { 4, 4, 1 } });
+    auto pass = g.add("WriteR11", { .op = Zero::RG::Op::DrawList });
+    hdr = g.write(pass, hdr, Zero::RG::Access::Color, Zero::RG::Load::Clear);
+    g.exportImage(hdr);
+    const auto plan = g.compile(4, 4);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+
+    auto& ri = Zero::RenderInterface::Get();
+    const uint64_t failedBefore = ri.GetTextureResourceStats().failedRequests;
+    const auto tex = ri.CreateTexture(desc);
+    REQUIRE(tex.IsValid());
+    const std::array<uint8_t, 16> pixels{};
+    ri.UpdateTexture(tex, { .data = pixels.data(), .dataSize = 15, .width = 2, .height = 2 });
+    CHECK(ri.GetTextureResourceStats().failedRequests == failedBefore + 1);
+    ri.UpdateTexture(tex, { .data = pixels.data(), .dataSize = 16, .width = 2, .height = 2 });
+    CHECK(ri.GetTextureResourceStats().failedRequests == failedBefore + 1);
+    ri.DestroyTexture(tex);
+}

@@ -65,6 +65,8 @@ namespace Zero::Vulkan
         return vk::Format::eUndefined;
     }
 
+    static_assert(toVkFormat(PixelFormat::R11G11B10_Float) == vk::Format::eB10G11R11UfloatPack32);
+
     [[nodiscard]] constexpr vk::Format toVkFormat(VertexFormat fmt)
     {
         switch (fmt)

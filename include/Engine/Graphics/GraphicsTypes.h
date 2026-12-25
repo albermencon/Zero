@@ -43,6 +43,7 @@ namespace Zero
         BGRA8_UNorm_sRGB,
         RGB10A2_UNorm,
         RG11B10_Float,
+        R11G11B10_Float = RG11B10_Float,
         R32_Float,
         R32_UInt,
         R32_SInt,

@@ -87,6 +87,7 @@ namespace Zero
         bool SupportsSceneDepthSampling() const noexcept override { return m_depthSampleable; }
         bool SupportsStorageImages() const noexcept override { return m_physicaldevice.GetStorageCapacity() > 0; }
         bool SupportsMeshShaders() const noexcept override { return m_device.SupportsMeshShaders(); }
+        [[nodiscard]] bool SupportsFormatForHdrColor(PixelFormat fmt) const noexcept;
         void RegisterBindlessTexture(uint32_t slotIndex, Texture* texture) override;
         // Retired slots stay unreferenced until overwritten after fence completion.
         void UnregisterBindlessTexture(uint32_t, Texture*) override {}

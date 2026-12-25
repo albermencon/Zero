@@ -12,7 +12,7 @@ namespace Zero::RG
 {
     constexpr uint32_t Invalid = UINT32_MAX;
     enum class Kind { Image, Buffer };
-    enum class Format { Surface, Depth32, RGBA16F, RGBA8, R32F, R32UInt };
+    enum class Format { Surface, Depth32, RGBA16F, RGBA8, R32F, R32UInt, R11G11B10F };
     enum class Source { Transient, Swapchain, SceneDepth, External };
     enum class Access : uint8_t {
         Sample, StorageRead, StorageWrite, StorageReadWrite, Color, DepthRead,

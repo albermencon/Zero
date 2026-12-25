@@ -1226,6 +1226,19 @@ namespace Zero
         delete pipeline;
     }
 
+    bool VulkanDevice::SupportsFormatForHdrColor(PixelFormat fmt) const noexcept
+    {
+        const vk::Format vkFmt = Vulkan::toVkFormat(fmt);
+        if (vkFmt == vk::Format::eUndefined)
+            return false;
+        const auto features = m_physicaldevice.Get().getFormatProperties(vkFmt).optimalTilingFeatures;
+        constexpr vk::FormatFeatureFlags required =
+            vk::FormatFeatureFlagBits::eColorAttachment |
+            vk::FormatFeatureFlagBits::eColorAttachmentBlend |
+            vk::FormatFeatureFlagBits::eSampledImageFilterLinear;
+        return (features & required) == required;
+    }
+
     namespace
     {
         [[nodiscard]] uint32_t GetTextureBpp(PixelFormat fmt) noexcept
@@ -1236,6 +1249,7 @@ namespace Zero
                 return 8;
             case PixelFormat::R32_Float:
             case PixelFormat::R32_UInt:
+            case PixelFormat::RG11B10_Float:
                 return 4;
             case PixelFormat::R8_UNorm:
                 return 1;
