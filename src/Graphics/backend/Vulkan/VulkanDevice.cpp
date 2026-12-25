@@ -350,7 +350,8 @@ namespace Zero
         if (stagingResult == VK_SUCCESS && allocResult.pMappedData)
         {
             m_stagingMappedPtr = static_cast<uint8_t*>(allocResult.pMappedData);
-            ZERO_CORE_INFO("Persistent staging buffer initialized (96 MB across 3 frame slabs).");
+            ZERO_CORE_INFO("Persistent staging buffer initialized ({} MB across {} frame slabs).",
+                STAGING_BUFFER_SIZE / (1024 * 1024), MAX_FRAMES_IN_FLIGHT);
         }
         else
         {
@@ -539,8 +540,9 @@ namespace Zero
         initInfo.Queue = *m_device.GetGraphicsQueue();
         initInfo.PipelineCache = nullptr;
         initInfo.DescriptorPool = *m_ImGuiDescriptorPool;
-        initInfo.MinImageCount = MAX_FRAMES_IN_FLIGHT;
-        initInfo.ImageCount = MAX_FRAMES_IN_FLIGHT;
+        const uint32_t swapchainImageCount = static_cast<uint32_t>(m_swapchain.GetImages().size());
+        initInfo.MinImageCount = std::max(2u, swapchainImageCount);
+        initInfo.ImageCount = swapchainImageCount;
         initInfo.Allocator = nullptr;
         initInfo.CheckVkResultFn = nullptr;
         initInfo.UseDynamicRendering = true;
@@ -687,6 +689,13 @@ namespace Zero
         m_syncobjects.recreateSyncObjects();
         destroyDepthResources();
         createDepthResources();
+#ifdef ZERO_ENABLE_IMGUI_TOOLS
+        if (*m_ImGuiDescriptorPool)
+        {
+            const uint32_t swapchainImageCount = static_cast<uint32_t>(m_swapchain.GetImages().size());
+            ImGui_ImplVulkan_SetMinImageCount(std::max(2u, swapchainImageCount));
+        }
+#endif
     }
 
     void VulkanDevice::recordDrawList(vk::raii::CommandBuffer& commandBuffer, FrameData* frame,

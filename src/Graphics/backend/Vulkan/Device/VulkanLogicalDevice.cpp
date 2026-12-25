@@ -29,7 +29,7 @@ namespace Zero
                 if ((queueFamilyProperties[i].queueFlags & vk::QueueFlagBits::eGraphics) &&
                     physicalDevice.getSurfaceSupportKHR(static_cast<uint32_t>(i), *surface))
                 {
-                    graphicsFamilyIndex = static_cast<uint32_t>(i);
+                    graphicsIndex = static_cast<uint32_t>(i);
                     presentIndex = graphicsIndex;
                     break;
                 }
