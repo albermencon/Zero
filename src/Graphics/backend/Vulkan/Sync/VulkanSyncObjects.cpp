@@ -17,7 +17,7 @@ namespace Zero
         m_presentCompletedSemaphores.clear();
         m_renderFinishedSemaphores.clear();
         m_inFlightFences.clear();
-        m_imagesInFlight.clear();
+        m_imageLastEpochs.clear();
         createSyncObjetcs();
     }
 
@@ -25,8 +25,8 @@ namespace Zero
 	{
         uint32_t imageCount = m_swapchain->GetImages().size();
 
-        // Tracks which fence is using each swapchain image
-        m_imagesInFlight.resize(imageCount, VK_NULL_HANDLE);
+        // Tracks the last submitted GPU epoch using each swapchain image (immune to recycled fence handles).
+        m_imageLastEpochs.resize(imageCount, 0);
 
         // Per-image resources
         for (uint32_t i = 0; i < imageCount; i++)

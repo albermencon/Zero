@@ -386,7 +386,7 @@ namespace Zero
 			stats.cpuBeginFrameMs = elapsedMs(tFrameStart, tAfterBegin);
 			stats.cpuDrawSortMs = elapsedMs(tAfterBegin, tBeforeTransfers);
 			stats.cpuTransfersMs = elapsedMs(tBeforeTransfers, tBeforeRender);
-			stats.cpuRenderRecordMs = elapsedMs(tBeforeRender, tBeforeSwap);
+			stats.cpuRenderRecordMs = std::max(0.0f, elapsedMs(tBeforeRender, tBeforeSwap) - stats.cpuImageFenceWaitMs);
 			stats.cpuSwapPresentMs = elapsedMs(tBeforeSwap, tFrameEnd);
 			stats.cpuRenderTotalMs = elapsedMs(tFrameStart, tFrameEnd);
 			stats.cpuPostFrameMs = thisPostFrameMs;

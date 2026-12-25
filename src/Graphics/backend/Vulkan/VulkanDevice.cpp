@@ -554,23 +554,6 @@ namespace Zero
             return false;
         }
 
-        auto& imagesInFlight = m_syncobjects.GetImagesInFlight();
-        if (imageIndex < imagesInFlight.size())
-        {
-            if (imagesInFlight[imageIndex] != VK_NULL_HANDLE)
-            {
-#ifdef ZERO_ENABLE_PROFILING
-                const auto imageWait = Clock::now();
-                m_lastFrameTimings.secondFenceWaitHit = 1;
-#endif
-                (void)m_device.Get().waitForFences(imagesInFlight[imageIndex], vk::True, UINT64_MAX);
-#ifdef ZERO_ENABLE_PROFILING
-                m_lastFrameTimings.cpuImageFenceWaitMs = Milliseconds(Clock::now() - imageWait).count();
-#endif
-            }
-            imagesInFlight[imageIndex] = *m_syncobjects.GetInFlightFences()[currentFrame];
-        }
-
         m_currentImageIndex = imageIndex;
 
         return true;
@@ -665,6 +648,43 @@ namespace Zero
             submitInfo.signalSemaphoreCount = 1;
             submitInfo.pSignalSemaphores = &*m_syncobjects.GetRenderFinishedSemaphores()[m_currentImageIndex];
 
+            // Wait only if the last GPU epoch that used this swapchain image has not completed yet.
+            // Tracking epochs instead of raw vk::Fence handles avoids falsely waiting on a newer frame
+            // after that fence slot was recycled (classic gcd(FIF, swapchainImageCount) == 1 stall).
+            auto& imageLastEpochs = m_syncobjects.GetImageLastEpochs();
+            if (m_currentImageIndex < imageLastEpochs.size())
+            {
+                const uint64_t imgEpoch = imageLastEpochs[m_currentImageIndex];
+                const uint64_t completed = m_completedEpoch.load(std::memory_order_relaxed);
+                if (imgEpoch > completed)
+                {
+                    for (uint32_t s = 0; s < MAX_FRAMES_IN_FLIGHT; ++s)
+                    {
+                        if (m_frameEpochs[s] == imgEpoch)
+                        {
+                            const vk::Fence imgFence = *m_syncobjects.GetInFlightFences()[s];
+                            if (m_device.Get().getDispatcher()->vkGetFenceStatus(
+                                    static_cast<VkDevice>(*m_device.Get()),
+                                    static_cast<VkFence>(imgFence)) == VK_NOT_READY)
+                            {
+#ifdef ZERO_ENABLE_PROFILING
+                                using Clock = std::chrono::steady_clock;
+                                using Milliseconds = std::chrono::duration<float, std::milli>;
+                                const auto imageWait = Clock::now();
+                                m_lastFrameTimings.secondFenceWaitHit = 1;
+#endif
+                                (void)m_device.Get().waitForFences(imgFence, vk::True, UINT64_MAX);
+#ifdef ZERO_ENABLE_PROFILING
+                                m_lastFrameTimings.cpuImageFenceWaitMs = Milliseconds(Clock::now() - imageWait).count();
+#endif
+                                m_completedEpoch.store(std::max(completed, imgEpoch), std::memory_order_release);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
             {
                 ZERO_PROFILE_SCOPE("QueueSubmit");
                 m_device.Get().resetFences(*m_syncobjects.GetInFlightFences()[currentFrame]);
@@ -672,6 +692,8 @@ namespace Zero
                     *m_syncobjects.GetInFlightFences()[currentFrame]);
                 m_depthState = m_nextDepthState;
                 const uint64_t nextEpoch = m_submittedEpoch.load(std::memory_order_relaxed) + 1;
+                if (m_currentImageIndex < imageLastEpochs.size())
+                    imageLastEpochs[m_currentImageIndex] = nextEpoch;
                 for (const auto& [buffer, state] : m_nextBufferStates)
                     m_bufferStates[buffer] = {state, nextEpoch, currentFrame};
                 m_nextBufferStates.clear();

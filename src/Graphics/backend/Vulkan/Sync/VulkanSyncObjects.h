@@ -22,8 +22,8 @@ namespace Zero
 		const std::vector<vk::raii::Semaphore>& GetImageAvailableSemaphores() const { return m_presentCompletedSemaphores; };
 		const std::vector<vk::raii::Semaphore>& GetRenderFinishedSemaphores() const { return m_renderFinishedSemaphores; };
 		const std::vector<vk::raii::Fence>& GetInFlightFences() const { return m_inFlightFences; };
-		const std::vector<vk::Fence>& GetImagesInFlight() const { return m_imagesInFlight; };
-		std::vector<vk::Fence>& GetImagesInFlight() noexcept { return m_imagesInFlight; }
+		const std::vector<uint64_t>& GetImageLastEpochs() const noexcept { return m_imageLastEpochs; }
+		std::vector<uint64_t>& GetImageLastEpochs() noexcept { return m_imageLastEpochs; }
 
 		void recreateSyncObjects();
 
@@ -34,7 +34,7 @@ namespace Zero
 		std::vector<vk::raii::Semaphore> m_presentCompletedSemaphores;
 		std::vector<vk::raii::Semaphore> m_renderFinishedSemaphores;
 		std::vector<vk::raii::Fence> m_inFlightFences;
-		std::vector<vk::Fence> m_imagesInFlight;
+		std::vector<uint64_t> m_imageLastEpochs;
 	private:
 		// dependencies
 		VulkanLogicalDevice* m_device;
