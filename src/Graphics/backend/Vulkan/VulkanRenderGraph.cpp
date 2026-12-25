@@ -120,6 +120,28 @@ namespace Zero
                 if(usages & bit(a)) flags|=f;
             return flags;
         }
+        template<typename Key>
+        const State* findFlatState(const std::vector<std::pair<Key, State>>& map, Key key) noexcept {
+            for (const auto& entry : map)
+                if (entry.first == key) return &entry.second;
+            return nullptr;
+        }
+        template<typename Key>
+        State& getOrAddFlatState(std::vector<std::pair<Key, State>>& map, Key key) {
+            for (auto& entry : map)
+                if (entry.first == key) return entry.second;
+            map.emplace_back(key, State{});
+            return map.back().second;
+        }
+        template<typename T>
+        bool containsLinear(const std::vector<T>& vec, const T& value) noexcept {
+            return std::ranges::find(vec, value) != vec.end();
+        }
+        template<typename T>
+        void insertUniqueLinear(std::vector<T>& vec, const T& value) {
+            if (!containsLinear(vec, value))
+                vec.push_back(value);
+        }
     }
 
     void VulkanDevice::recordGraphBarriers(vk::raii::CommandBuffer& cmd, const RG::Step& step) {
@@ -177,10 +199,10 @@ namespace Zero
         // The transfer prologue consumes submitted states before it produces
         // the initial states used by graph compilation, even on a fallback frame.
         for (const auto& copy : m_pendingStagingCopies)
-            m_nextBufferStates[copy.dstBuffer].accesses |= bit(Access::TransferDst);
+            getOrAddFlatState(m_nextBufferStates, copy.dstBuffer).accesses |= bit(Access::TransferDst);
         for (const auto& copy : m_pendingBufferCopies) {
-            m_nextBufferStates[copy.srcBuffer].accesses |= bit(Access::TransferSrc);
-            m_nextBufferStates[copy.dstBuffer].accesses |= bit(Access::TransferDst);
+            getOrAddFlatState(m_nextBufferStates, copy.srcBuffer).accesses |= bit(Access::TransferSrc);
+            getOrAddFlatState(m_nextBufferStates, copy.dstBuffer).accesses |= bit(Access::TransferDst);
         }
         auto& beforeTransfers = m_rgScratchBeforeTransfers;
         beforeTransfers.clear();
@@ -205,23 +227,30 @@ namespace Zero
         auto& graphSyncedBuffers = m_rgScratchSyncedBuffers;
         auto& uploadedImages = m_rgScratchUploadedImages;
         uploadedImages.clear();
-        for (const auto& upload : m_pendingImageUploads) uploadedImages.insert(upload.texture);
+        for (const auto& upload : m_pendingImageUploads) insertUniqueLinear(uploadedImages, upload.texture);
 
         auto& physical = m_rgScratchPhysical;
         auto& commands = m_rgScratchCommands;
         auto& initial = m_rgScratchInitialStates;
-        Plan plan;
+        auto& plan = m_rgScratchPlan;
         uint64_t transientBytes = 0;
         auto& pool=m_graphTargets[currentFrame];
         auto& bufferPool=m_graphBuffers[currentFrame];
         // Only this slot's retired allocations may be changed after BeginFrame.
-        auto prepare=[&]() -> std::string {
+        auto prepare=[&]() -> bool {
+            auto fail=[&](std::string_view a, std::string_view b = {}) -> bool {
+                plan.error.assign(a);
+                plan.error.append(b);
+                return false;
+            };
             graphSyncedBuffers.clear();
             transientBytes = 0;
             auto& g=frame->graph;
-            initial.assign(g.resources().size(), {});
+            const auto resources = g.activeResources();
+            const auto nodes = g.activeNodes();
+            initial.assign(resources.size(), {});
             for(uint32_t r=0;r<initial.size();++r) {
-                auto& d=g.resources()[r].desc;
+                auto& d=resources[r].desc;
                 if(d.source==Source::SceneDepth) { initial[r]=m_depthState; initial[r].layout=Layout::Undefined; }
                 // Pooled color targets use storage-capable views registered in GENERAL,
                 // including frames where they are only rendered to and sampled.
@@ -230,8 +259,8 @@ namespace Zero
                 if(d.kind==Kind::Buffer && d.source==Source::External) {
                     auto* b = static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
                     if (!b) continue;
-                    if (auto it = m_nextBufferStates.find(b->GetHandle()); it != m_nextBufferStates.end())
-                        initial[r] = it->second;
+                    if (const auto* next = findFlatState(m_nextBufferStates, b->GetHandle()))
+                        initial[r] = *next;
                     else if (auto it = m_bufferStates.find(b->GetHandle()); it != m_bufferStates.end())
                         initial[r] = it->second.state;
                 }
@@ -239,7 +268,7 @@ namespace Zero
                     auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}));
                     if (!tex) continue;
                     const bool storage = hasUsage(tex->GetUsage(), ImageUsage::Storage);
-                    if (uploadedImages.contains(tex))
+                    if (containsLinear(uploadedImages, tex))
                         initial[r].layout = storage ? Layout::General : Layout::Sampled;
                     else if (auto it = m_textureStates.find(d.handle); it != m_textureStates.end())
                         initial[r] = it->second;
@@ -248,25 +277,25 @@ namespace Zero
                     initial[r].sampleInGeneral = storage;
                 }
             }
-            plan=g.compile(extent.width,extent.height,initial);
-            if(!plan) return plan.error;
+            if (!g.compileInto(extent.width, extent.height, initial, plan))
+                return false;
             physical.assign(initial.size(),{});
             commands.clear();
-            for(auto& n:g.nodes()) commands.push_back(n.command);
+            for(auto& n:nodes) commands.push_back(n.command);
             uint32_t targets=0,buffers=0;
             uint64_t bytes=0;
             const uint32_t perSlot=m_transientStoragePerSlot;
             for(uint32_t r=0;r<initial.size();++r) {
-                auto& p=physical[r]; auto& d=g.resources()[r].desc; auto& life=plan.lifetimes[r];
+                auto& p=physical[r]; auto& d=resources[r].desc; auto& life=plan.lifetimes[r];
                 if(life.first==Invalid) continue;
                 if(d.kind==Kind::Buffer) {
                     auto usage=bufferUsage(life.usages);
                     if(d.source==Source::External) {
                         p.buffer=static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(BufferHandle{d.handle}));
-                        if (p.buffer && m_nextBufferStates.contains(p.buffer->GetHandle()))
-                            graphSyncedBuffers.insert(p.buffer->GetHandle());
+                        if (p.buffer && findFlatState(m_nextBufferStates, p.buffer->GetHandle()))
+                            insertUniqueLinear(graphSyncedBuffers, p.buffer->GetHandle());
                     } else {
-                        if(d.bytes>256ull*1024*1024-bytes) return "transient memory budget exceeded";
+                        if(d.bytes>256ull*1024*1024-bytes) return fail("transient memory budget exceeded");
                         bytes+=d.bytes;
                         if(bufferPool.size()==buffers) bufferPool.emplace_back();
                         auto& entry=bufferPool[buffers++];
@@ -277,16 +306,16 @@ namespace Zero
                         p.buffer=entry.buffer;
                     }
                     if(!p.buffer || (p.buffer->GetUsage() & usage)!=usage || (d.bytes && p.buffer->GetSize()!=d.bytes))
-                        return g.resources()[r].name + ": unavailable or incompatible buffer";
+                        return fail(resources[r].name, ": unavailable or incompatible buffer");
                 } else if(d.source==Source::Swapchain) {
                     p.image=m_swapchain.GetImages()[imageIndex]; p.view=*m_swapchain.GetImageViews()[imageIndex]; p.format=m_swapchain.GetFormat();
                 } else if(d.source==Source::SceneDepth) {
-                    if((life.usages & bit(Access::Sample)) && !m_depthSampleable) return "scene depth sampling unavailable";
+                    if((life.usages & bit(Access::Sample)) && !m_depthSampleable) return fail("scene depth sampling unavailable");
                     p.image=m_depthImage; p.view=*m_depthImageView; p.format=m_depthFormat; p.sampled=m_bindlessCapacity-1;
                 } else if(d.source==Source::External) {
                     auto* tex = static_cast<VulkanTexture*>(impl.textureRegistry.GetBackendResource(TextureHandle{d.handle}));
                     if (!tex || tex->GetWidth() != life.width || tex->GetHeight() != life.height)
-                        return g.resources()[r].name + ": unavailable or incompatible external texture";
+                        return fail(resources[r].name, ": unavailable or incompatible external texture");
                     p.texture = tex;
                     p.image = tex->GetHandle();
                     p.view = tex->GetImageView();
@@ -296,11 +325,11 @@ namespace Zero
                         p.storage = it->second[0];
                     const uint32_t storageMask = bit(Access::StorageRead) | bit(Access::StorageWrite) | bit(Access::StorageReadWrite);
                     if ((life.usages & storageMask) && p.storage == Invalid)
-                        return g.resources()[r].name + ": persistent storage descriptor unavailable";
+                        return fail(resources[r].name, ": persistent storage descriptor unavailable");
                 } else if(d.source==Source::Transient) {
-                    if(targets>=perSlot || d.format!=Format::RGBA16F) return "transient image format or descriptor capacity unavailable";
+                    if(targets>=perSlot || d.format!=Format::RGBA16F) return fail("transient image format or descriptor capacity unavailable");
                     uint64_t pixels=uint64_t(life.width)*life.height;
-                    if(pixels>(256ull*1024*1024-bytes)/8) return "transient memory budget exceeded";
+                    if(pixels>(256ull*1024*1024-bytes)/8) return fail("transient memory budget exceeded");
                     bytes+=pixels*8;
                     if(pool.size()==targets) pool.emplace_back();
                     auto& target=pool[targets];
@@ -318,9 +347,9 @@ namespace Zero
                             required |= vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend;
                         }
                         if(life.usages & bit(Access::TransferSrc)) desc.usage=desc.usage | ImageUsage::CopySrc;
-                        if((features & required)!=required) return "RGBA16F filtered storage unavailable";
+                        if((features & required)!=required) return fail("RGBA16F filtered storage unavailable");
                         target.texture=static_cast<VulkanTexture*>(CreateTexture(desc));
-                        if(!target.texture) return "transient image allocation failed";
+                        if(!target.texture) return fail("transient image allocation failed");
                         impl.rgTransientImageAllocations.fetch_add(1, std::memory_order_relaxed);
                         target.usages=life.usages;
                         vk::DescriptorImageInfo image{nullptr,target.texture->GetImageView(),vk::ImageLayout::eGeneral};
@@ -331,7 +360,7 @@ namespace Zero
                     }
                     target.lastUsedFrame = m_graphFrameCounter;
                     p.texture=target.texture; p.image=target.texture->GetHandle(); p.view=target.texture->GetImageView(); p.format=target.texture->GetVkFormat();
-                } else return "unsupported image import";
+                } else return fail("unsupported image import");
             }
             transientBytes = bytes;
             constexpr uint64_t kIdleTrimFrames = 8;
@@ -357,9 +386,9 @@ namespace Zero
                 }
             }
             for(const auto& step:plan.steps) for(auto id:step.passes) {
-                const auto& node=g.nodes()[id]; auto& c=commands[id];
+                const auto& node=nodes[id]; auto& c=commands[id];
                 if (c.op == Op::Capture && !captureReady)
-                    return node.name + ": capture requires an armed readback buffer";
+                    return fail(node.name, ": capture requires an armed readback buffer");
                 auto compatible=[&](VulkanGraphicsPipeline* pipe){
                     return pipe->compatible(step.color.resource==Invalid ? vk::Format::eUndefined : physical[step.color.resource].format,
                         step.depth.resource==Invalid ? vk::Format::eUndefined : physical[step.depth.resource].format,step.depth.readOnly);
@@ -369,20 +398,20 @@ namespace Zero
                         auto list=RHI::GetRenderPassFromSortKey(packet.sortKey);
                         if(list<c.first || list>c.last) continue;
                         auto* pipe=impl.pipelineRegistry.GetBackendResourceByIndex(RHI::GetPipelineIdFromSortKey(packet.sortKey));
-                        if(pipe && !pipe->IsCompute() && !compatible(static_cast<VulkanGraphicsPipeline*>(pipe))) return "incompatible draw pipeline in " + node.name;
+                        if(pipe && !pipe->IsCompute() && !compatible(static_cast<VulkanGraphicsPipeline*>(pipe))) return fail("incompatible draw pipeline in ", node.name);
                     }
                 }
                 if(c.op==Op::FullscreenTriangle || c.op==Op::Dispatch) {
                     auto* pipe=impl.pipelineRegistry.GetBackendResource(c.pipeline);
-                    if(!pipe || pipe->IsCompute()!=(c.op==Op::Dispatch)) return node.name + ": unavailable pipeline";
+                    if(!pipe || pipe->IsCompute()!=(c.op==Op::Dispatch)) return fail(node.name, ": unavailable pipeline");
                     if(pipe->IsCompute()) {
-                        if(static_cast<VulkanComputePipeline*>(pipe)->GetPushConstantSize()<c.constantSize) return node.name + ": compute layout mismatch";
+                        if(static_cast<VulkanComputePipeline*>(pipe)->GetPushConstantSize()<c.constantSize) return fail(node.name, ": compute layout mismatch");
                     } else {
                         auto* gp=static_cast<VulkanGraphicsPipeline*>(pipe);
-                        if(!compatible(gp) || gp->GetPushConstantSize()<c.constantSize) return node.name + ": graphics layout mismatch";
+                        if(!compatible(gp) || gp->GetPushConstantSize()<c.constantSize) return fail(node.name, ": graphics layout mismatch");
                         for(auto& patch:node.patches) {
                             auto stage=patch.stage==Stage::Vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment;
-                            if(!(gp->GetPushConstantStages() & stage)) return node.name + ": unavailable push constant stage";
+                            if(!(gp->GetPushConstantStages() & stage)) return fail(node.name, ": unavailable push constant stage");
                         }
                     }
                     for(auto& patch:node.patches) {
@@ -391,7 +420,7 @@ namespace Zero
                         switch(patch.binding) {
                         case Binding::Address: {
                             auto addr=p.buffer->GetDeviceAddress();
-                            if(!addr) return node.name + ": missing device address";
+                            if(!addr) return fail(node.name, ": missing device address");
                             std::memcpy(c.constants.data()+patch.offset,&addr,sizeof(addr)); continue;
                         }
                         case Binding::SampledIndex: value=p.sampled; break;
@@ -399,7 +428,7 @@ namespace Zero
                         case Binding::Width: value=l.width; break;
                         case Binding::Height: value=l.height; break;
                         }
-                        if(value==Invalid) return node.name + ": missing descriptor";
+                        if(value==Invalid) return fail(node.name, ": missing descriptor");
                         std::memcpy(c.constants.data()+patch.offset,&value,sizeof(value));
                     }
                     if(c.covering.resource!=Invalid) {
@@ -408,23 +437,27 @@ namespace Zero
                     }
                 }
                 if(c.op==Op::FillBuffer && (node.uses.size()!=1 || node.uses[0].access!=Access::TransferDst ||
-                    !physical[node.uses[0].value.resource].buffer)) return node.name + ": invalid fill";
+                    !physical[node.uses[0].value.resource].buffer)) return fail(node.name, ": invalid fill");
                 if(c.op==Op::Copy) {
-                    if(node.uses.size()!=2 || node.uses[0].access!=Access::TransferSrc || node.uses[1].access!=Access::TransferDst) return node.name + ": invalid copy";
+                    if(node.uses.size()!=2 || node.uses[0].access!=Access::TransferSrc || node.uses[1].access!=Access::TransferDst) return fail(node.name, ": invalid copy");
                     auto* src=physical[node.uses[0].value.resource].buffer; auto* dst=physical[node.uses[1].value.resource].buffer;
-                    if(!src || !dst || src->GetSize()!=dst->GetSize()) return node.name + ": incompatible copy";
+                    if(!src || !dst || src->GetSize()!=dst->GetSize()) return fail(node.name, ": incompatible copy");
                 }
             }
-            return {};
+            return true;
         };
-        if(auto error=prepare();!error.empty()) {
-            ZERO_CORE_ERROR("Render graph rejected: {}",error);
+        if(!prepare()) {
+            std::string error = std::move(plan.error);
+            ZERO_CORE_ERROR("Render graph rejected: {}", error);
             impl.rgFallbackCount.fetch_add(1, std::memory_order_relaxed);
             // A rejected frame must not redirect its capture to a later submission.
             m_captureBuffer.armed = false;
             empty.Clear(); frame=&empty;
             finishGraph(empty,false);
-            if(auto fallback=prepare();!fallback.empty()) throw std::runtime_error(fallback);
+            if(!prepare()) {
+                std::string fallback = std::move(plan.error);
+                throw std::runtime_error(fallback);
+            }
         }
         uint32_t totalScopes = 0, totalBarriers = static_cast<uint32_t>(beforeTransfers.size());
         for (const auto& s : plan.steps) {
@@ -545,9 +578,9 @@ namespace Zero
             auto& d=graph.resources()[r].desc;
             if(d.source==Source::SceneDepth) m_nextDepthState=plan.finalStates[r];
             if(d.kind==Kind::Buffer && d.source==Source::External && plan.lifetimes[r].first!=Invalid)
-                m_nextBufferStates[physical[r].buffer->GetHandle()]=plan.finalStates[r];
+                getOrAddFlatState(m_nextBufferStates, physical[r].buffer->GetHandle())=plan.finalStates[r];
             if(d.kind==Kind::Image && d.source==Source::External && plan.lifetimes[r].first!=Invalid) {
-                m_nextTextureStates[d.handle]=plan.finalStates[r];
+                getOrAddFlatState(m_nextTextureStates, d.handle)=plan.finalStates[r];
                 if(physical[r].texture)
                     m_nextTextureLayouts.emplace_back(physical[r].texture, imageLayout(plan.finalStates[r].layout));
             }

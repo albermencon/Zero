@@ -2,7 +2,6 @@
 #include <array>
 #include <atomic>
 #include <span>
-#include <unordered_set>
 #include <Engine/Graphics/RenderGraph.h>
 #include <vector>
 #include <Engine/Graphics/RHITypes.h>
@@ -113,7 +112,7 @@ namespace Zero
         void recreateSwapChain();
 
         void recordCommandBuffer(uint32_t imageIndex, class FrameData* frame);
-        void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers = {});
+        void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, std::span<const VkBuffer> graphSyncedBuffers = {});
         void flushStagingSlab();
         struct ComputeBindState {
             uint32_t pipelineId = ~0u;
@@ -164,8 +163,9 @@ namespace Zero
         // Transfers are queued by physical buffer, including uploads to resources
         // that are absent from this frame's graph.
         std::unordered_map<VkBuffer, SubmittedBuffer> m_bufferStates;
-        std::unordered_map<VkBuffer, RG::State> m_nextBufferStates;
-        std::unordered_map<uint32_t,RG::State> m_textureStates, m_nextTextureStates;
+        std::vector<std::pair<VkBuffer, RG::State>> m_nextBufferStates;
+        std::unordered_map<uint32_t,RG::State> m_textureStates;
+        std::vector<std::pair<uint32_t, RG::State>> m_nextTextureStates;
         std::vector<std::pair<class VulkanTexture*, vk::ImageLayout>> m_nextTextureLayouts;
         std::vector<GraphBuffer> m_graphBuffers[MAX_FRAMES_IN_FLIGHT];
         uint32_t m_transientStoragePerSlot = 0;
@@ -176,13 +176,14 @@ namespace Zero
         void recordUI(vk::raii::CommandBuffer&, FrameData*, RG::Op);
         void recordGraphBarriers(vk::raii::CommandBuffer& cmd, const RG::Step& step);
         std::vector<vk::BufferMemoryBarrier2> m_rgScratchBeforeTransfers;
-        std::unordered_set<VkBuffer> m_rgScratchSyncedBuffers;
-        std::unordered_set<class VulkanTexture*> m_rgScratchUploadedImages;
+        std::vector<VkBuffer> m_rgScratchSyncedBuffers;
+        std::vector<class VulkanTexture*> m_rgScratchUploadedImages;
         std::vector<RGPhysical> m_rgScratchPhysical;
         std::vector<RG::Command> m_rgScratchCommands;
         std::vector<RG::State> m_rgScratchInitialStates;
         std::vector<vk::ImageMemoryBarrier2> m_rgScratchImageBarriers;
         std::vector<vk::BufferMemoryBarrier2> m_rgScratchBufferBarriers;
+        RG::Plan m_rgScratchPlan;
         bool prepareCapture();
         void createDepthResources();
         void destroyDepthResources();

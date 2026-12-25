@@ -4,7 +4,7 @@
 #include <array>
 #include <span>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -117,11 +117,11 @@ namespace Zero::RG
         Graph(Graph&&);
         Graph& operator=(Graph&&);
         void clear();
-        Image image(std::string name, Desc desc);
-        Buffer buffer(std::string name, Desc desc);
+        Image image(std::string_view name, Desc desc);
+        Buffer buffer(std::string_view name, Desc desc);
         Image importTexture(TextureHandle handle, Format format = Format::RGBA16F, Extent extent = {}, bool initialized = true);
         Buffer importBuffer(BufferHandle handle, uint64_t bytes = 0, bool initialized = true);
-        Pass add(std::string name, Command command, bool sideEffect = false);
+        Pass add(std::string_view name, Command command, bool sideEffect = false);
         Pass passAt(uint32_t index) const { return {generation_, index}; }
         void after(Pass pass, Pass predecessor);
         void read(Pass pass, Image value, Access access, Stage stage = Stage::Fixed);
@@ -134,10 +134,14 @@ namespace Zero::RG
         void exportBuffer(Buffer value);
         void present(Image color);
         Plan compile(uint32_t viewWidth, uint32_t viewHeight, std::span<const State> initial = {}) const;
+        bool compileInto(uint32_t viewWidth, uint32_t viewHeight, std::span<const State> initial, Plan& out) const;
         std::string dump(const Plan&) const;
-        const auto& nodes() const { return nodes_; }
-        const auto& resources() const { return resources_; }
+        std::span<const Node> activeNodes() const noexcept { return {nodes_.data(), activeNodeCount_}; }
+        std::span<const Resource> activeResources() const noexcept { return {resources_.data(), activeResourceCount_}; }
+        std::span<const Node> nodes() const noexcept { return activeNodes(); }
+        std::span<const Resource> resources() const noexcept { return activeResources(); }
     private:
+        struct ImportEntry { uint64_t key = 0, gen = 0; uint32_t resourceId = Invalid; };
         struct List { uint32_t head = Invalid, tail = Invalid; };
         struct Link { uint32_t value = Invalid, next = Invalid; };
         struct Value { uint32_t writer = Invalid; List readers{}; };
@@ -168,15 +172,21 @@ namespace Zero::RG
             std::vector<std::pair<uint32_t, Demand>> demands;
             std::vector<uint32_t> demandIndex;
             std::vector<uint8_t> needed;
+            std::vector<Step> recycledSteps;
         };
-        Version declare(std::string name, Desc desc);
+        void rehashImports();
+        Version declare(std::string_view name, Desc desc);
         Version use(Pass, Version, Kind, Access, Stage, bool write, Load);
         bool check(Pass);
         uint64_t generation_;
+        uint64_t importGen_ = 1;
+        uint32_t activeResourceCount_ = 0;
+        uint32_t activeNodeCount_ = 0;
+        uint32_t importCount_ = 0;
         std::string error_;
         std::vector<Resource> resources_;
         std::vector<Node> nodes_;
-        std::unordered_map<uint64_t, uint32_t> imports_;
+        std::vector<ImportEntry> imports_;
         mutable CompileScratch scratch_;
     };
 }

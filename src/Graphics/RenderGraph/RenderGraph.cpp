@@ -1,6 +1,7 @@
 #include <Engine/Graphics/RenderGraph.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -59,6 +60,19 @@ namespace Zero::RG
             }
         }
         uint32_t ceilDiv(uint32_t n, uint32_t divisor) { return n / divisor + (n % divisor != 0); }
+        uint64_t hashImportKey(uint64_t k) noexcept {
+            k ^= k >> 30;
+            k *= 0xbf58476d1ce4e5b9ull;
+            k ^= k >> 27;
+            k *= 0x94d049bb133111ebull;
+            k ^= k >> 31;
+            return k;
+        }
+        std::string_view formatHandleName(char (&buf)[32], std::string_view prefix, uint32_t value) noexcept {
+            std::memcpy(buf, prefix.data(), prefix.size());
+            auto [ptr, ec] = std::to_chars(buf + prefix.size(), buf + sizeof(buf), value);
+            return {buf, static_cast<size_t>(ptr - buf)};
+        }
     }
 
     Graph::Graph() : generation_(nextGeneration++) {}
@@ -66,6 +80,10 @@ namespace Zero::RG
     Graph& Graph::operator=(Graph&& other) {
         if (this != &other) {
             generation_ = other.generation_;
+            importGen_ = other.importGen_;
+            activeResourceCount_ = other.activeResourceCount_;
+            activeNodeCount_ = other.activeNodeCount_;
+            importCount_ = other.importCount_;
             nodes_ = std::move(other.nodes_);
             resources_ = std::move(other.resources_);
             imports_ = std::move(other.imports_);
@@ -77,49 +95,102 @@ namespace Zero::RG
     }
     void Graph::clear() {
         generation_ = nextGeneration++;
-        resources_.clear(); nodes_.clear(); imports_.clear(); error_.clear();
+        activeResourceCount_ = 0;
+        activeNodeCount_ = 0;
+        importCount_ = 0;
+        if (++importGen_ == 0) {
+            importGen_ = 1;
+            for (auto& e : imports_) e.gen = 0;
+        }
+        error_.clear();
     }
-    Version Graph::declare(std::string name, Desc desc) {
-        uint32_t id = static_cast<uint32_t>(resources_.size());
+    void Graph::rehashImports() {
+        const size_t newCap = imports_.empty() ? 32u : imports_.size() * 2u;
+        std::vector<ImportEntry> next(newCap);
+        const size_t mask = newCap - 1u;
+        for (const auto& entry : imports_) {
+            if (entry.gen != importGen_) continue;
+            size_t idx = static_cast<size_t>(hashImportKey(entry.key)) & mask;
+            while (next[idx].gen == importGen_)
+                idx = (idx + 1u) & mask;
+            next[idx] = entry;
+        }
+        imports_ = std::move(next);
+    }
+    Version Graph::declare(std::string_view name, Desc desc) {
+        const uint32_t id = activeResourceCount_;
         if (desc.source != Source::Transient) {
             const auto key = uint64_t(desc.kind) << 48 | uint64_t(desc.source) << 32 | desc.handle;
-            auto [it, inserted] = imports_.emplace(key, id);
-            if (!inserted) {
-                if (resources_[it->second].desc != desc) error_ = name + ": inconsistent repeated import";
-                return {generation_, it->second, 0};
+            if ((static_cast<size_t>(importCount_) + 1u) * 2u > imports_.size())
+                rehashImports();
+            const size_t mask = imports_.size() - 1u;
+            size_t idx = static_cast<size_t>(hashImportKey(key)) & mask;
+            while (imports_[idx].gen == importGen_) {
+                if (imports_[idx].key == key) {
+                    const uint32_t existing = imports_[idx].resourceId;
+                    if (resources_[existing].desc != desc) {
+                        error_.assign(name);
+                        error_.append(": inconsistent repeated import");
+                    }
+                    return {generation_, existing, 0};
+                }
+                idx = (idx + 1u) & mask;
             }
+            imports_[idx] = {key, importGen_, id};
+            ++importCount_;
         }
-        resources_.push_back({std::move(name), desc});
+        if (activeResourceCount_ == resources_.size())
+            resources_.emplace_back();
+        auto& r = resources_[activeResourceCount_++];
+        r.name.assign(name);
+        r.desc = desc;
+        r.versions = 1;
         return {generation_, id, 0};
     }
-    Image Graph::image(std::string n, Desc d) { d.kind = Kind::Image; return {declare(std::move(n), d)}; }
-    Buffer Graph::buffer(std::string n, Desc d) { d.kind = Kind::Buffer; return {declare(std::move(n), d)}; }
+    Image Graph::image(std::string_view n, Desc d) { d.kind = Kind::Image; return {declare(n, d)}; }
+    Buffer Graph::buffer(std::string_view n, Desc d) { d.kind = Kind::Buffer; return {declare(n, d)}; }
     Image Graph::importTexture(TextureHandle h, Format format, Extent extent, bool valid) {
-        return image("Texture " + std::to_string(h.value),
+        char buf[32];
+        return image(formatHandleName(buf, "Texture ", h.value),
             {.source=Source::External, .format=format, .extent=extent, .handle=h.value, .initialized=valid});
     }
     Buffer Graph::importBuffer(BufferHandle h, uint64_t bytes, bool valid) {
-        return buffer("Buffer " + std::to_string(h.value),
+        char buf[32];
+        return buffer(formatHandleName(buf, "Buffer ", h.value),
             {.source=Source::External, .bytes=bytes, .handle=h.value, .initialized=valid});
     }
-    Pass Graph::add(std::string n, Command cmd, bool effect) {
-        nodes_.push_back({std::move(n), cmd, effect});
-        return {generation_, static_cast<uint32_t>(nodes_.size()-1)};
+    Pass Graph::add(std::string_view n, Command cmd, bool effect) {
+        const uint32_t idx = activeNodeCount_++;
+        if (idx == nodes_.size())
+            nodes_.emplace_back();
+        auto& node = nodes_[idx];
+        node.name.assign(n);
+        node.command = cmd;
+        node.sideEffect = effect;
+        node.uses.clear();
+        node.after.clear();
+        node.patches.clear();
+        return {generation_, idx};
     }
     bool Graph::check(Pass p) {
-        if (p.generation == generation_ && p.index < nodes_.size()) return true;
+        if (p.generation == generation_ && p.index < activeNodeCount_) return true;
         error_ = "stale or invalid pass"; return false;
     }
     void Graph::after(Pass p, Pass prev) { if (check(p) && check(prev)) nodes_[p.index].after.push_back(prev); }
     Version Graph::use(Pass p, Version v, Kind kind, Access a, Stage s, bool write, Load load) {
         if (!check(p)) return {};
-        if (v.generation != generation_ || v.resource >= resources_.size() ||
+        if (v.generation != generation_ || v.resource >= activeResourceCount_ ||
             resources_[v.resource].desc.kind != kind || v.number >= resources_[v.resource].versions) {
-            error_ = nodes_[p.index].name + ": stale or invalid version"; return {};
+            error_.assign(nodes_[p.index].name);
+            error_.append(": stale or invalid version");
+            return {};
         }
         auto& r = resources_[v.resource];
         if (write && v.number + 1 != r.versions) {
-            error_ = nodes_[p.index].name + ": competing writes to " + r.name; return {};
+            error_.assign(nodes_[p.index].name);
+            error_.append(": competing writes to ");
+            error_.append(r.name);
+            return {};
         }
         if (write) ++r.versions;
         nodes_[p.index].uses.push_back({v,a,s,write,load});
@@ -145,10 +216,34 @@ namespace Zero::RG
 
     Plan Graph::compile(uint32_t width, uint32_t height, std::span<const State> initial) const {
         Plan plan;
-        plan.error = error_;
-        if (!plan) return plan;
-        auto fail = [&](std::string message) { plan.error = std::move(message); return std::move(plan); };
+        (void)compileInto(width, height, initial, plan);
+        return plan;
+    }
+
+    bool Graph::compileInto(uint32_t width, uint32_t height, std::span<const State> initial, Plan& plan) const {
         auto& scratch = scratch_;
+        auto recycleSteps = [&]() {
+            for (auto& s : plan.steps)
+                scratch.recycledSteps.push_back(std::move(s));
+            plan.steps.clear();
+        };
+        plan.lifetimes.clear();
+        plan.finalStates.clear();
+        plan.edges.clear();
+        plan.live.clear();
+        plan.error.clear();
+        recycleSteps();
+        if (!error_.empty()) {
+            plan.error.assign(error_);
+            return false;
+        }
+        auto fail = [&](std::string_view a, std::string_view b = {}, std::string_view c = {}) {
+            plan.error.assign(a);
+            plan.error.append(b);
+            plan.error.append(c);
+            recycleSteps();
+            return false;
+        };
         auto appendLink = [](List& list, std::vector<Link>& pool, uint32_t val) {
             const uint32_t idx = static_cast<uint32_t>(pool.size());
             pool.push_back({val, Invalid});
@@ -156,12 +251,13 @@ namespace Zero::RG
             else pool[list.tail].next = idx;
             list.tail = idx;
         };
+        const uint32_t resourceCount = activeResourceCount_;
         scratch.valueOffsets.clear();
-        scratch.valueOffsets.reserve(resources_.size());
+        scratch.valueOffsets.reserve(resourceCount);
         scratch.values.clear();
         scratch.readerLinks.clear();
-        plan.lifetimes.resize(resources_.size());
-        for (size_t rIdx = 0; rIdx < resources_.size(); ++rIdx) {
+        plan.lifetimes.assign(resourceCount, {});
+        for (uint32_t rIdx = 0; rIdx < resourceCount; ++rIdx) {
             const auto& r = resources_[rIdx];
             const auto& d = r.desc;
             if ((d.source == Source::Transient && (d.initialized || (d.kind == Kind::Image && d.format == Format::Surface))) ||
@@ -169,13 +265,13 @@ namespace Zero::RG
                 (d.source == Source::Swapchain && (d.format != Format::Surface || d.initialized)) ||
                 (d.source == Source::SceneDepth && d.format != Format::Depth32) ||
                 (d.kind == Kind::Buffer && d.source == Source::Transient && !d.bytes))
-                return fail(r.name + ": invalid descriptor");
+                return fail(r.name, ": invalid descriptor");
             if (d.kind == Kind::Image) {
-                if (!d.extent.divisor || (!d.extent.width != !d.extent.height)) return fail(r.name + ": invalid extent");
+                if (!d.extent.divisor || (!d.extent.width != !d.extent.height)) return fail(r.name, ": invalid extent");
                 auto& life = plan.lifetimes[rIdx];
                 life.width = d.extent.width ? d.extent.width : ceilDiv(width,d.extent.divisor);
                 life.height = d.extent.height ? d.extent.height : ceilDiv(height,d.extent.divisor);
-                if (!life.width || !life.height) return fail(r.name + ": zero extent");
+                if (!life.width || !life.height) return fail(r.name, ": zero extent");
             }
             if (r.versions == 1) {
                 scratch.valueOffsets.push_back(Invalid);
@@ -184,9 +280,9 @@ namespace Zero::RG
                 scratch.values.resize(scratch.values.size() + r.versions);
             }
         }
-        const uint32_t count = static_cast<uint32_t>(nodes_.size());
+        const uint32_t count = activeNodeCount_;
         uint32_t present = Invalid, capture = Invalid;
-        scratch.accesses.assign(resources_.size(), 0u);
+        scratch.accesses.assign(resourceCount, 0u);
         auto& accesses = scratch.accesses;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& n = nodes_[i];
@@ -194,20 +290,20 @@ namespace Zero::RG
             if (cmd.op == Op::Capture) {
                 if (capture != Invalid || n.uses.size() != 1 || n.uses.front().access != Access::TransferSrc ||
                     resources_[n.uses.front().value.resource].desc.source != Source::Swapchain)
-                    return fail(n.name + ": invalid capture source or duplicate capture");
+                    return fail(n.name, ": invalid capture source or duplicate capture");
                 capture = i;
             }
             if (cmd.op == Op::Present) {
                 if (present != Invalid || n.uses.size() != 1 || n.uses[0].access != Access::Present)
-                    return fail(n.name + ": invalid presentation");
+                    return fail(n.name, ": invalid presentation");
                 present = i;
             }
-            if (cmd.constantSize > cmd.constants.size() || cmd.constantSize % 4) return fail(n.name + ": invalid constants");
+            if (cmd.constantSize > cmd.constants.size() || cmd.constantSize % 4) return fail(n.name, ": invalid constants");
             if ((cmd.op == Op::Dispatch || cmd.op == Op::FullscreenTriangle) && !cmd.pipeline.IsValid())
-                return fail(n.name + ": missing pipeline");
+                return fail(n.name, ": missing pipeline");
             if (cmd.op == Op::Dispatch) {
-                for (auto v : cmd.groups) if (!v) return fail(n.name + ": empty dispatch");
-                for (auto v : cmd.localSize) if (!v) return fail(n.name + ": invalid workgroup size");
+                for (auto v : cmd.groups) if (!v) return fail(n.name, ": empty dispatch");
+                for (auto v : cmd.localSize) if (!v) return fail(n.name, ": invalid workgroup size");
             }
             for (const auto& u : n.uses) {
                 const auto& r = resources_[u.value.resource];
@@ -218,12 +314,12 @@ namespace Zero::RG
                     (cmd.op == Op::Dispatch && shader(u.access) && u.stage != Stage::Compute) ||
                     (u.access == Access::StorageReadWrite && u.load != Load::Preserve) ||
                     (u.load == Load::Clear && !attachment(u.access)))
-                    return fail(n.name + ": invalid access to " + r.name);
+                    return fail(n.name, ": invalid access to ", r.name);
                 if ((!u.write || u.load == Load::Preserve) && !u.value.number && !r.desc.initialized)
-                    return fail(n.name + ": undefined contents of " + r.name);
+                    return fail(n.name, ": undefined contents of ", r.name);
                 auto& mask = accesses[u.value.resource];
                 if (mask && (u.write || (mask & writeMask)))
-                    return fail(n.name + ": conflicting simultaneous uses of " + r.name);
+                    return fail(n.name, ": conflicting simultaneous uses of ", r.name);
                 mask |= bit(u.access);
                 const uint32_t base = scratch.valueOffsets[u.value.resource];
                 if (base == Invalid) continue;
@@ -235,13 +331,13 @@ namespace Zero::RG
             if (cmd.covering.resource != Invalid && !std::ranges::any_of(n.uses,[&](const Use& u){
                 auto out = u.value; ++out.number;
                 return u.write && u.access == Access::StorageWrite && out == cmd.covering;
-            })) return fail(n.name + ": dispatch extent has no matching output");
+            })) return fail(n.name, ": dispatch extent has no matching output");
             std::array<bool,128> occupied{};
             for (const auto& patch : n.patches) {
                 const auto size = patch.binding == Binding::Address ? 8u : 4u;
                 if (patch.offset % size || patch.offset > cmd.constantSize || size > cmd.constantSize-patch.offset)
-                    return fail(n.name + ": invalid patch offset");
-                for (uint32_t b=0;b<size;++b) if (std::exchange(occupied[patch.offset+b],true)) return fail(n.name + ": overlapping patches");
+                    return fail(n.name, ": invalid patch offset");
+                for (uint32_t b=0;b<size;++b) if (std::exchange(occupied[patch.offset+b],true)) return fail(n.name, ": overlapping patches");
                 const bool found = std::ranges::any_of(n.uses,[&](const Use& u){
                     auto v = u.value;
                     if (u.write) ++v.number;
@@ -254,12 +350,12 @@ namespace Zero::RG
                     default: return kind == Kind::Image;
                     }
                 });
-                if (!found) return fail(n.name + ": unbound constant patch");
+                if (!found) return fail(n.name, ": unbound constant patch");
             }
         }
         if (capture != Invalid && (present == Invalid ||
             nodes_[capture].uses.front().value != nodes_[present].uses.front().value))
-            return fail(nodes_[capture].name + ": capture must read the presented color version");
+            return fail(nodes_[capture].name, ": capture must read the presented color version");
 
         scratch.deps.assign(count, {});
         scratch.depLinks.clear();
@@ -267,7 +363,7 @@ namespace Zero::RG
         scratch.nextLinks.clear();
         scratch.degree.assign(count, 0u);
         scratch.stack.clear();
-        plan.live.resize(count);
+        plan.live.assign(count, false);
         for (uint32_t i=0;i<count;++i) {
             const auto& n=nodes_[i];
             if (n.sideEffect || output(n.command.op)) scratch.stack.push_back(i);
@@ -296,7 +392,7 @@ namespace Zero::RG
             if(i!=present) edge(i,present,{},"terminal");
         }
         auto& readers = scratch.readers;
-        for (uint32_t r=0;r<resources_.size();++r) {
+        for (uint32_t r=0;r<resourceCount;++r) {
             const uint32_t base = scratch.valueOffsets[r];
             if (base == Invalid) continue;
             const uint32_t verCount = resources_[r].versions;
@@ -349,9 +445,9 @@ namespace Zero::RG
             life.first=std::min(life.first,i); life.last=i; life.usages|=bit(u.access);
         }
 
-        scratch.history.assign(resources_.size(), {});
+        scratch.history.assign(resourceCount, {});
         auto& history = scratch.history;
-        if (!initial.empty() && initial.size()!=resources_.size()) return fail("invalid initial states");
+        if (!initial.empty() && initial.size()!=resourceCount) return fail("invalid initial states");
         for (size_t r = 0; r < history.size(); ++r) {
             auto& h = history[r];
             const auto prior = initial.empty() ? State{} : initial[r];
@@ -366,12 +462,13 @@ namespace Zero::RG
         }
         auto combine=[](State& into,State s){into.accesses|=s.accesses; into.stages|=s.stages;};
         scratch.demands.clear();
-        scratch.demandIndex.assign(resources_.size(), Invalid);
+        scratch.demandIndex.assign(resourceCount, Invalid);
         auto& demands = scratch.demands;
         auto& demandIndex = scratch.demandIndex;
         for(auto id:order) {
             const auto& node=nodes_[id];
-            Step step; step.rendering=graphics(node.command.op);
+            Attachment stepColor{}, stepDepth{};
+            const bool stepRendering=graphics(node.command.op);
             demands.clear();
             demands.reserve(node.uses.size());
             for (const auto& u : node.uses) accesses[u.value.resource] |= bit(u.access);
@@ -386,28 +483,28 @@ namespace Zero::RG
                 bool sampled = (accesses[r] & bit(Access::Sample)) != 0;
                 bool ro=sampled || history[r].layout==Layout::DepthReadOnly;
                 auto layout=layoutFor(resources_[r].desc,u.access,history[r].sampleInGeneral,ro);
-                if(demand.state.accesses && layout!=demand.state.layout) return fail(node.name + ": incompatible simultaneous layouts");
+                if(demand.state.accesses && layout!=demand.state.layout) return fail(node.name, ": incompatible simultaneous layouts");
                 demand.state.layout=layout; demand.state.accesses|=bit(u.access); demand.state.stages|=bit(u.stage);
                 demand.write|=u.write; demand.local=attachment(u.access) && !sampled;
                 if(attachment(u.access)) {
-                    auto& att=u.access==Access::Color ? step.color : step.depth;
-                    if(att.resource!=Invalid) return fail(node.name + ": multiple attachments of the same kind");
+                    auto& att=u.access==Access::Color ? stepColor : stepDepth;
+                    if(att.resource!=Invalid) return fail(node.name, ": multiple attachments of the same kind");
                     att={r,u.load,false,layout==Layout::DepthReadOnly};
                 }
             }
-            if(step.rendering && step.color.resource==Invalid && step.depth.resource==Invalid) return fail(node.name + ": missing attachments");
-            if(step.color.resource!=Invalid && step.depth.resource!=Invalid) {
-                auto& c=plan.lifetimes[step.color.resource]; auto& d=plan.lifetimes[step.depth.resource];
-                if(c.width!=d.width || c.height!=d.height) return fail(node.name + ": incompatible attachment extents");
+            if(stepRendering && stepColor.resource==Invalid && stepDepth.resource==Invalid) return fail(node.name, ": missing attachments");
+            if(stepColor.resource!=Invalid && stepDepth.resource!=Invalid) {
+                auto& c=plan.lifetimes[stepColor.resource]; auto& d=plan.lifetimes[stepDepth.resource];
+                if(c.width!=d.width || c.height!=d.height) return fail(node.name, ": incompatible attachment extents");
             }
-            bool merge=step.rendering && !plan.steps.empty() && plan.steps.back().rendering;
+            bool merge=stepRendering && !plan.steps.empty() && plan.steps.back().rendering;
             if(merge) {
                 const auto curIdx = static_cast<uint32_t>(plan.steps.size() - 1);
                 const auto& prev=plan.steps.back();
-                merge=prev.color.resource==step.color.resource && prev.depth.resource==step.depth.resource &&
-                    prev.depth.readOnly==step.depth.readOnly &&
-                    (step.color.resource==Invalid || step.color.load==Load::Preserve) &&
-                    (step.depth.resource==Invalid || step.depth.load==Load::Preserve);
+                merge=prev.color.resource==stepColor.resource && prev.depth.resource==stepDepth.resource &&
+                    prev.depth.readOnly==stepDepth.readOnly &&
+                    (stepColor.resource==Invalid || stepColor.load==Load::Preserve) &&
+                    (stepDepth.resource==Invalid || stepDepth.load==Load::Preserve);
                 for(auto& [r,d]:demands) {
                     const auto& h=history[r];
                     if(!d.local && h.step==curIdx &&
@@ -415,7 +512,24 @@ namespace Zero::RG
                        (readScopes(d.state) & ~h.visible)))) merge=false;
                 }
             }
-            if(!merge) plan.steps.push_back(std::move(step));
+            if(!merge) {
+                if (!scratch.recycledSteps.empty()) {
+                    Step recycled = std::move(scratch.recycledSteps.back());
+                    scratch.recycledSteps.pop_back();
+                    recycled.barriers.clear();
+                    recycled.passes.clear();
+                    recycled.color = stepColor;
+                    recycled.depth = stepDepth;
+                    recycled.rendering = stepRendering;
+                    plan.steps.push_back(std::move(recycled));
+                } else {
+                    Step fresh{};
+                    fresh.color = stepColor;
+                    fresh.depth = stepDepth;
+                    fresh.rendering = stepRendering;
+                    plan.steps.push_back(std::move(fresh));
+                }
+            }
             auto& current=plan.steps.back();
             const auto index=static_cast<uint32_t>(plan.steps.size()-1);
             for(auto& [r,d]:demands) {
@@ -463,7 +577,7 @@ namespace Zero::RG
             state.sampleInGeneral = h.sampleInGeneral;
             plan.finalStates.push_back(state);
         }
-        scratch.needed.assign(resources_.size(), 0u);
+        scratch.needed.assign(resourceCount, 0u);
         auto& needed = scratch.needed;
         for(auto it=plan.steps.rbegin();it!=plan.steps.rend();++it) {
             for(auto* a:{&it->color,&it->depth}) if(a->resource!=Invalid) a->store=needed[a->resource] != 0;
@@ -474,7 +588,7 @@ namespace Zero::RG
                     if(!u.write || u.load==Load::Preserve) needed[u.value.resource]=1;
             }
         }
-        return plan;
+        return true;
     }
     std::string Graph::dump(const Plan& plan) const {
         std::ostringstream out;

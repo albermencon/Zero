@@ -675,7 +675,7 @@ namespace Zero
                 for (const auto& [buffer, state] : m_nextBufferStates)
                     m_bufferStates[buffer] = {state, nextEpoch, currentFrame};
                 m_nextBufferStates.clear();
-                for (auto& [handle,state] : m_nextTextureStates) m_textureStates[handle] = state;
+                for (const auto& [handle, state] : m_nextTextureStates) m_textureStates[handle] = state;
                 m_nextTextureStates.clear();
                 for (auto& [tex, layout] : m_nextTextureLayouts) if (tex) tex->SetLayout(layout);
                 m_nextTextureLayouts.clear();
@@ -1665,7 +1665,15 @@ namespace Zero
         {
             const auto handle = static_cast<VulkanBuffer*>(buffer)->GetHandle();
             m_bufferStates.erase(handle);
-            m_nextBufferStates.erase(handle);
+            for (size_t i = 0; i < m_nextBufferStates.size(); ++i)
+            {
+                if (m_nextBufferStates[i].first == handle)
+                {
+                    m_nextBufferStates[i] = m_nextBufferStates.back();
+                    m_nextBufferStates.pop_back();
+                    break;
+                }
+            }
             delete buffer;
         }
     }
@@ -1783,8 +1791,7 @@ namespace Zero
         vk::raii::CommandBuffer& cmd = cmds[0];
 
         cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
-        static const std::unordered_set<VkBuffer> kEmptySynced;
-        recordPendingTransfers(cmd, kEmptySynced);
+        recordPendingTransfers(cmd);
         cmd.end();
 
         vk::raii::Fence fence(m_device.Get(), vk::FenceCreateInfo{});
@@ -1797,7 +1804,7 @@ namespace Zero
         m_slabCursor = 0;
     }
 
-    void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, const std::unordered_set<VkBuffer>& graphSyncedBuffers)
+    void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, std::span<const VkBuffer> graphSyncedBuffers)
     {
         if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
@@ -1806,7 +1813,7 @@ namespace Zero
 
         for (const auto& copy : m_pendingStagingCopies)
         {
-            if (!graphSyncedBuffers.contains(copy.dstBuffer))
+            if (std::ranges::find(graphSyncedBuffers, copy.dstBuffer) == graphSyncedBuffers.end())
                 hasUnsyncedBufferTransfers = true;
             vk::BufferCopy region{};
             region.srcOffset = copy.srcOffset;
@@ -1818,7 +1825,7 @@ namespace Zero
 
         for (const auto& copy : m_pendingBufferCopies)
         {
-            if (!graphSyncedBuffers.contains(copy.dstBuffer))
+            if (std::ranges::find(graphSyncedBuffers, copy.dstBuffer) == graphSyncedBuffers.end())
                 hasUnsyncedBufferTransfers = true;
             vk::BufferCopy region{};
             region.srcOffset = copy.srcOffset;
