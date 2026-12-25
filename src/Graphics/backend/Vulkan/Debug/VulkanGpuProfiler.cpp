@@ -127,8 +127,7 @@ namespace Zero
             return;
 
         std::array<uint64_t, MAX_QUERIES_PER_FRAME> timestamps{};
-        constexpr vk::QueryResultFlags resultFlags =
-            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait;
+        constexpr vk::QueryResultFlags resultFlags = vk::QueryResultFlagBits::e64;
 
         if (frame.queryPool.getDispatcher()->vkGetQueryPoolResults(
                 static_cast<VkDevice>(frame.queryPool.getDevice()),
