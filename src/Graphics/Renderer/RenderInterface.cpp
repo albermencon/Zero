@@ -604,6 +604,11 @@ namespace Zero
         return RenderInterfaceImpl::Get().supportsStorageImages;
     }
 
+    bool RenderInterface::SupportsMeshShaders() const noexcept
+    {
+        return RenderInterfaceImpl::Get().supportsMeshShaders;
+    }
+
     RHI::FrameTimingStats RenderInterface::GetFrameTimings() const
     {
         return Renderer::Get().GetFrameTimings();

@@ -386,6 +386,10 @@ namespace Zero::Vulkan
             out |= vk::ShaderStageFlagBits::eFragment;
         if (static_cast<uint8_t>(flags) & static_cast<uint8_t>(ShaderStageFlag::Compute))
             out |= vk::ShaderStageFlagBits::eCompute;
+        if (static_cast<uint8_t>(flags) & static_cast<uint8_t>(ShaderStageFlag::Task))
+            out |= vk::ShaderStageFlagBits::eTaskEXT;
+        if (static_cast<uint8_t>(flags) & static_cast<uint8_t>(ShaderStageFlag::Mesh))
+            out |= vk::ShaderStageFlagBits::eMeshEXT;
         return out;
     }
 

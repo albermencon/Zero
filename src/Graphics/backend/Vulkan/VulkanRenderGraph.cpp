@@ -22,6 +22,8 @@ namespace Zero
             if (s.stages & bit(Stage::Compute)) m.stages |= PS::eComputeShader;
             if (s.stages & bit(Stage::Vertex)) m.stages |= PS::eVertexShader;
             if (s.stages & bit(Stage::Fragment)) m.stages |= PS::eFragmentShader;
+            if (s.stages & bit(Stage::Task)) m.stages |= PS::eTaskShaderEXT;
+            if (s.stages & bit(Stage::Mesh)) m.stages |= PS::eMeshShaderEXT;
             auto add=[&](Access a,vk::PipelineStageFlags2 stage,vk::AccessFlags2 access,bool write){
                 if(s.accesses & bit(a)) {
                     m.stages |= stage;
@@ -431,7 +433,14 @@ namespace Zero
                         auto* gp=static_cast<VulkanGraphicsPipeline*>(pipe);
                         if(!compatible(gp) || gp->GetPushConstantSize()<c.constantSize) return fail(node.name, ": graphics layout mismatch");
                         for(auto& patch:node.patches) {
-                            auto stage=patch.stage==Stage::Vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment;
+                            vk::ShaderStageFlagBits stage{};
+                            switch(patch.stage) {
+                            case Stage::Vertex:   stage = vk::ShaderStageFlagBits::eVertex; break;
+                            case Stage::Fragment: stage = vk::ShaderStageFlagBits::eFragment; break;
+                            case Stage::Task:     stage = vk::ShaderStageFlagBits::eTaskEXT; break;
+                            case Stage::Mesh:     stage = vk::ShaderStageFlagBits::eMeshEXT; break;
+                            default:              return fail(node.name, ": unsupported push constant stage");
+                            }
                             if(!(gp->GetPushConstantStages() & stage)) return fail(node.name, ": unavailable push constant stage");
                         }
                     }

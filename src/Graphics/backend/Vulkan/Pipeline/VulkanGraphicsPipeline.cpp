@@ -33,25 +33,43 @@ namespace Zero
         std::vector<ShaderModule> ownedModules;
         ownedModules.reserve(8);
 
-        if (desc.shaders.hasVertex())
+        const bool usesMesh = desc.shaders.hasMesh();
+        const bool usesTask = desc.shaders.hasTask();
+        if ((usesMesh || usesTask) && !m_device->SupportsMeshShaders())
         {
-            auto vertSource = (desc.shaders.vertex.spvData && desc.shaders.vertex.spvSize > 0)
-                ? SpirVSource::fromEmbedded({ static_cast<const char*>(desc.shaders.vertex.spvData), desc.shaders.vertex.spvSize })
-                : SpirVSource::fromFile(desc.shaders.vertex.path);
-            ownedModules.emplace_back(m_device->Get(), std::move(vertSource));
-            const char* ep = desc.shaders.vertex.entryPoint ? desc.shaders.vertex.entryPoint : "main";
-            shaderProgram.addStage(ShaderStage::vertex(ownedModules.back(), ep));
+            throw std::runtime_error("Mesh/task shader pipeline requested, but VK_EXT_mesh_shader is not supported by the device.");
+        }
+        if (usesTask && !m_device->SupportsTaskShaders())
+        {
+            throw std::runtime_error("Task shader pipeline requested, but taskShader feature is not supported by the device.");
+        }
+        if (usesTask && !usesMesh)
+        {
+            throw std::runtime_error("Task shader pipeline requires a mesh shader stage.");
+        }
+        if (usesMesh && desc.shaders.hasVertex())
+        {
+            throw std::runtime_error("Mesh shader pipeline cannot also specify a vertex shader stage.");
         }
 
+        auto loadStage = [&](const ShaderDesc& sd, auto stageFactory) {
+            auto source = (sd.spvData && sd.spvSize > 0)
+                ? SpirVSource::fromEmbedded({ static_cast<const char*>(sd.spvData), sd.spvSize })
+                : SpirVSource::fromFile(sd.path);
+            ownedModules.emplace_back(m_device->Get(), std::move(source));
+            const char* ep = sd.entryPoint ? sd.entryPoint : "main";
+            shaderProgram.addStage(stageFactory(ownedModules.back(), ep));
+        };
+
+        if (usesTask)
+            loadStage(desc.shaders.task, ShaderStage::task);
+        if (usesMesh)
+            loadStage(desc.shaders.mesh, ShaderStage::mesh);
+        else if (desc.shaders.hasVertex())
+            loadStage(desc.shaders.vertex, ShaderStage::vertex);
+
         if (desc.shaders.hasFragment())
-        {
-            auto fragSource = (desc.shaders.fragment.spvData && desc.shaders.fragment.spvSize > 0)
-                ? SpirVSource::fromEmbedded({ static_cast<const char*>(desc.shaders.fragment.spvData), desc.shaders.fragment.spvSize })
-                : SpirVSource::fromFile(desc.shaders.fragment.path);
-            ownedModules.emplace_back(m_device->Get(), std::move(fragSource));
-            const char* ep = desc.shaders.fragment.entryPoint ? desc.shaders.fragment.entryPoint : "main";
-            shaderProgram.addStage(ShaderStage::fragment(ownedModules.back(), ep));
-        }
+            loadStage(desc.shaders.fragment, ShaderStage::fragment);
 
         if (shaderProgram.stageCount() == 0)
         {
@@ -237,8 +255,8 @@ namespace Zero
         pipelineInfo.pNext = &pipelineRenderingCreateInfo;
         pipelineInfo.stageCount = shaderProgram.stageCount();
         pipelineInfo.pStages = shaderProgram.stageInfos().data();
-        pipelineInfo.pVertexInputState = &vertexInputInfo;
-        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pVertexInputState = usesMesh ? nullptr : &vertexInputInfo;
+        pipelineInfo.pInputAssemblyState = usesMesh ? nullptr : &inputAssembly;
         pipelineInfo.pViewportState = &viewportState;
         pipelineInfo.pRasterizationState = &rasterizer;
         pipelineInfo.pMultisampleState = &multisampling;

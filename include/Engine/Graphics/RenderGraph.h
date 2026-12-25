@@ -19,7 +19,7 @@ namespace Zero::RG
         DepthWrite, Indirect, Vertex, Index, Uniform, TransferSrc, TransferDst,
         HostRead, Present, External
     };
-    enum class Stage : uint8_t { Fixed, Vertex, Fragment, Compute };
+    enum class Stage : uint8_t { Fixed, Vertex, Fragment, Compute, Task, Mesh };
     enum class Load { Preserve, Clear, Discard };
     enum class Op { DrawList, FullscreenTriangle, Dispatch, FillBuffer, Copy,
                     NativeUI, ImGui, Capture, Present, Export, LegacyPre, LegacyPost };

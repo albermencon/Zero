@@ -13,6 +13,12 @@ namespace Zero
     ShaderStage ShaderStage::compute(const ShaderModule& m, const char* ep) noexcept {
         return { &m, vk::ShaderStageFlagBits::eCompute, ep };
     }
+    ShaderStage ShaderStage::task(const ShaderModule& m, const char* ep) noexcept {
+        return { &m, vk::ShaderStageFlagBits::eTaskEXT, ep };
+    }
+    ShaderStage ShaderStage::mesh(const ShaderModule& m, const char* ep) noexcept {
+        return { &m, vk::ShaderStageFlagBits::eMeshEXT, ep };
+    }
 
     void ShaderProgram::addStage(ShaderStage stage) {
         m_stages.push_back(stage);

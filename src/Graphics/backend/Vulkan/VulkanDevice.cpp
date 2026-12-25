@@ -170,7 +170,7 @@ namespace Zero
         : m_instance()
         , m_surface(m_instance.Get(), *window)
         , m_physicaldevice(m_instance.Get())
-        , m_device(m_surface.Get(), m_physicaldevice.Get())
+        , m_device(m_surface.Get(), m_physicaldevice.Get(), m_physicaldevice.GetCapabilities())
         , m_swapchain(&m_device, &m_physicaldevice, &m_surface, window, window->GetPresentModePolicy())
         , m_commandcontext(&m_device)
         , m_syncobjects(&m_device, &m_swapchain)
@@ -874,12 +874,18 @@ namespace Zero
                     continue;
 
                 const auto type = static_cast<RHI::DrawCmdType>(packet.cmdType);
-                const bool hasIndexBuffer = packet.geometryId < frame->geometryTable.size() &&
+                const bool isMeshDraw = (type == RHI::DrawCmdType::MultiDrawMeshTasksIndirect ||
+                                         type == RHI::DrawCmdType::MultiDrawMeshTasksIndirectCount);
+                if (isMeshDraw && !m_device.SupportsMeshShaders())
+                    continue;
+
+                const bool hasIndexBuffer = !isMeshDraw &&
+                    packet.geometryId < frame->geometryTable.size() &&
                     frame->geometryTable[packet.geometryId].indexBuffer.IsValid();
                 if (type == RHI::DrawCmdType::Indexed && !hasIndexBuffer)
                     continue;
 
-                if (packet.geometryId < frame->geometryTable.size())
+                if (!isMeshDraw && packet.geometryId < frame->geometryTable.size())
                 {
                     const auto& geom = frame->geometryTable[packet.geometryId];
 
@@ -1010,6 +1016,41 @@ namespace Zero
                                 stride
                             );
                         }
+                    }
+                    break;
+                }
+
+                case RHI::DrawCmdType::MultiDrawMeshTasksIndirect:
+                {
+                    vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdi.indirectBufferId);
+                    if (indirectBuffer)
+                    {
+                        constexpr uint32_t stride = sizeof(vk::DrawMeshTasksIndirectCommandEXT);
+                        commandBuffer.drawMeshTasksIndirectEXT(
+                            indirectBuffer,
+                            packet.mdi.offset,
+                            packet.mdi.drawCount,
+                            stride
+                        );
+                    }
+                    break;
+                }
+
+                case RHI::DrawCmdType::MultiDrawMeshTasksIndirectCount:
+                {
+                    vk::Buffer indirectBuffer = getVkBufferByIndex(packet.mdiCount.indirectBufferId);
+                    vk::Buffer countBuffer = getVkBufferByIndex(packet.mdiCount.countBufferId);
+                    if (indirectBuffer && countBuffer)
+                    {
+                        constexpr uint32_t stride = sizeof(vk::DrawMeshTasksIndirectCommandEXT);
+                        commandBuffer.drawMeshTasksIndirectCountEXT(
+                            indirectBuffer,
+                            packet.mdiCount.indirectOffset,
+                            countBuffer,
+                            packet.mdiCount.countOffset,
+                            packet.mdiCount.maxDrawCount,
+                            stride
+                        );
                     }
                     break;
                 }

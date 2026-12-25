@@ -23,6 +23,8 @@ namespace Zero {
         static ShaderStage vertex(const ShaderModule& m, const char* ep = "vertMain") noexcept;
         static ShaderStage fragment(const ShaderModule& m, const char* ep = "fragMain") noexcept;
         static ShaderStage compute(const ShaderModule& m, const char* ep = "compMain") noexcept;
+        static ShaderStage task(const ShaderModule& m, const char* ep = "taskMain") noexcept;
+        static ShaderStage mesh(const ShaderModule& m, const char* ep = "meshMain") noexcept;
     };
 
     // Owns ShaderModules for a complete program (vert + frag, or compute, etc.)

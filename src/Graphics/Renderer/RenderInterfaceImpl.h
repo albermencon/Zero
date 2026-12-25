@@ -134,6 +134,7 @@ namespace Zero
         uint32_t bindlessCapacity = 0;
         bool supportsSceneDepthSampling = false;
         bool supportsStorageImages = false;
+        bool supportsMeshShaders = false;
         ResourceRegistry<Texture*, TextureHandle, 16384> textureRegistry;
         ResourceRegistry<Pipeline*, PipelineHandle, 4096> pipelineRegistry;
 
@@ -184,6 +185,7 @@ namespace Zero
             liveNativeTextures.store(0, std::memory_order_relaxed);
             supportsSceneDepthSampling = false;
             supportsStorageImages = false;
+            supportsMeshShaders = false;
             rgLastScopeCount.store(0, std::memory_order_relaxed);
             rgLastBarrierCount.store(0, std::memory_order_relaxed);
             rgLastTransientBytes.store(0, std::memory_order_relaxed);

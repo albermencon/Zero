@@ -245,6 +245,8 @@ namespace Zero
         Vertex   = 1 << 0,
         Fragment = 1 << 1,
         Compute  = 1 << 2,
+        Task     = 1 << 3,
+        Mesh     = 1 << 4,
         AllGraphics = Vertex | Fragment,
         All      = Vertex | Fragment | Compute
     };

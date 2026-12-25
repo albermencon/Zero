@@ -23,10 +23,25 @@ namespace Zero::RG
 
         uint64_t readScopes(const State& state) {
             static_assert(static_cast<unsigned>(Access::External) < 16);
+            static_assert(static_cast<unsigned>(Stage::Mesh) == 5);
+            constexpr uint32_t shaderBits = bit(Access::Sample) | bit(Access::StorageRead) |
+                bit(Access::StorageWrite) | bit(Access::StorageReadWrite) | bit(Access::Uniform);
+            auto packShaderAccess = [](uint32_t a) constexpr -> uint64_t {
+                uint64_t out = 0;
+                if (a & bit(Access::Sample)) out |= 1u << 0;
+                if (a & bit(Access::StorageRead)) out |= 1u << 1;
+                if (a & bit(Access::StorageWrite)) out |= 1u << 2;
+                if (a & bit(Access::StorageReadWrite)) out |= 1u << 3;
+                if (a & bit(Access::Uniform)) out |= 1u << 4;
+                return out;
+            };
             uint64_t scopes = 0;
-            for (unsigned stage = 0; stage <= static_cast<unsigned>(Stage::Compute); ++stage)
+            if (state.stages & bit(Stage::Fixed))
+                scopes |= uint64_t(state.accesses & ~shaderBits);
+            const uint64_t packed = packShaderAccess(state.accesses);
+            for (unsigned stage = 1; stage <= static_cast<unsigned>(Stage::Mesh); ++stage)
                 if (state.stages & (1u << stage))
-                    scopes |= uint64_t(state.accesses) << (16 * stage);
+                    scopes |= packed << (16 + 5 * (stage - 1));
             return scopes;
         }
         bool shader(Access a) {

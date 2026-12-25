@@ -98,6 +98,7 @@ namespace Zero
         [[nodiscard]] RenderGraphStats GetRenderGraphStats() const noexcept;
         [[nodiscard]] bool SupportsSceneDepthSampling() const noexcept;
         [[nodiscard]] bool SupportsStorageImages() const noexcept;
+        [[nodiscard]] bool SupportsMeshShaders() const noexcept;
 
         // Pipelines
 

@@ -45,6 +45,7 @@ namespace Zero
 		riImpl.bindlessCapacity = m_backend->GetBindlessCapacity();
 		riImpl.supportsSceneDepthSampling = m_backend->SupportsSceneDepthSampling();
 		riImpl.supportsStorageImages = m_backend->SupportsStorageImages();
+		riImpl.supportsMeshShaders = m_backend->SupportsMeshShaders();
 
 		// 
 		m_running.store(true, std::memory_order_release);

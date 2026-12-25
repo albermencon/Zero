@@ -26,7 +26,9 @@ namespace Zero::RHI
 		Indexed = 1,
 		Instanced = 2,
 		MultiDrawIndirect = 3,
-		MultiDrawIndirectCount = 4
+		MultiDrawIndirectCount = 4,
+		MultiDrawMeshTasksIndirect = 5,
+		MultiDrawMeshTasksIndirectCount = 6
 	};
 
 	[[nodiscard]] static constexpr uint32_t QuantizeDepth(float ndcDepth)
@@ -145,6 +147,14 @@ namespace Zero::RHI
 		uint32_t firstInstance;
 	};
 	static_assert(sizeof(DrawIndexedIndirectCommand) == 20);
+
+	struct DrawMeshTasksIndirectCommand
+	{
+		uint32_t groupCountX;
+		uint32_t groupCountY;
+		uint32_t groupCountZ;
+	};
+	static_assert(sizeof(DrawMeshTasksIndirectCommand) == 12);
 
 	enum class ComputeBarrier : uint8_t
 	{

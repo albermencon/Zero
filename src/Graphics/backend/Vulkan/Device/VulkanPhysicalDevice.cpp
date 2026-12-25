@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "VulkanPhysicalDevice.h"
 #include <Engine/Log.h>
+#include <algorithm>
+#include <string_view>
 #if defined(__INTELLISENSE__) || !defined(USE_CPP20_MODULES)
 #include <vulkan/vulkan_raii.hpp>
 #else
@@ -9,6 +11,30 @@ import vulkan_hpp;
 
 namespace Zero 
 {
+	namespace
+	{
+		constexpr DeviceExtensionSpec kDeviceExtensions[] = {
+			{ VK_KHR_SWAPCHAIN_EXTENSION_NAME, true },
+			{ VK_EXT_MESH_SHADER_EXTENSION_NAME, false },
+		};
+
+		[[nodiscard]] bool hasAvailableExtension(
+			const std::vector<vk::ExtensionProperties>& available,
+			std::string_view name) noexcept
+		{
+			return std::ranges::any_of(available, [name](const vk::ExtensionProperties& ext) {
+				return std::string_view(ext.extensionName.data()) == name;
+			});
+		}
+	}
+
+	bool DeviceCapabilities::hasExtension(std::string_view name) const noexcept
+	{
+		return std::ranges::any_of(enabledExtensions, [name](const char* ext) {
+			return ext && std::string_view(ext) == name;
+		});
+	}
+
 	VulkanPhysicalDevice::VulkanPhysicalDevice(const vk::raii::Instance& instance)
 	{
 		pickPhysicalDevice(instance);
@@ -23,6 +49,27 @@ namespace Zero
             uint32_t score = 0;
 
             if (deviceProperties.apiVersion < VK_API_VERSION_1_3)
+            {
+                continue;
+            }
+
+            const auto availableExtensions = device.enumerateDeviceExtensionProperties();
+            DeviceCapabilities candidateCaps{};
+            candidateCaps.enabledExtensions.reserve(std::size(kDeviceExtensions));
+            bool missingRequired = false;
+            for (const auto& spec : kDeviceExtensions)
+            {
+                if (hasAvailableExtension(availableExtensions, spec.name))
+                {
+                    candidateCaps.enabledExtensions.push_back(spec.name);
+                }
+                else if (spec.required)
+                {
+                    missingRequired = true;
+                    break;
+                }
+            }
+            if (missingRequired)
             {
                 continue;
             }
@@ -64,6 +111,7 @@ namespace Zero
                 m_physicalDevice = device;
                 m_maxBindlessSampledImages = capacity;
                 m_storageCapacity = storageSlots;
+                m_capabilities = std::move(candidateCaps);
             }
         }
 
@@ -72,9 +120,30 @@ namespace Zero
             throw std::runtime_error("failed to find a suitable GPU!");
         }
 
+        if (m_capabilities.hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME))
+        {
+            const auto meshFeaturesChain = m_physicalDevice.getFeatures2<
+                vk::PhysicalDeviceFeatures2,
+                vk::PhysicalDeviceMeshShaderFeaturesEXT>();
+            const auto& meshFeatures = meshFeaturesChain.get<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
+            m_capabilities.meshShaderSupported = (meshFeatures.meshShader == VK_TRUE);
+            m_capabilities.taskShaderSupported = (meshFeatures.taskShader == VK_TRUE);
+
+            const auto meshPropsChain = m_physicalDevice.getProperties2<
+                vk::PhysicalDeviceProperties2,
+                vk::PhysicalDeviceMeshShaderPropertiesEXT>();
+            const auto& meshProps = meshPropsChain.get<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
+            for (uint32_t i = 0; i < 3; ++i)
+            {
+                m_capabilities.maxMeshWorkGroupCount[i] = meshProps.maxMeshWorkGroupCount[i];
+                m_capabilities.maxTaskWorkGroupCount[i] = meshProps.maxTaskWorkGroupCount[i];
+            }
+            m_capabilities.maxMeshOutputVertices = meshProps.maxMeshOutputVertices;
+            m_capabilities.maxMeshOutputPrimitives = meshProps.maxMeshOutputPrimitives;
+        }
+
         auto props = m_physicalDevice.getProperties();
         auto memProps = m_physicalDevice.getMemoryProperties();
-        auto limits = props.limits;
 
         uint64_t deviceLocalBytes = 0;
         for (uint32_t i = 0; i < memProps.memoryHeapCount; i++)
@@ -112,5 +181,23 @@ namespace Zero
             VK_VERSION_PATCH(driverVersion));
         ZERO_CORE_INFO("VRAM: {:.0f} GB", vramGB);
         ZERO_CORE_INFO("Vendor: {0}", vendorName);
+        if (m_capabilities.meshShaderSupported)
+        {
+            ZERO_CORE_INFO("VK_EXT_mesh_shader: supported (taskShader={}, maxMeshWorkGroupCount=[{},{},{}], maxMeshOutputVertices={}, maxMeshOutputPrimitives={})",
+                m_capabilities.taskShaderSupported,
+                m_capabilities.maxMeshWorkGroupCount[0],
+                m_capabilities.maxMeshWorkGroupCount[1],
+                m_capabilities.maxMeshWorkGroupCount[2],
+                m_capabilities.maxMeshOutputVertices,
+                m_capabilities.maxMeshOutputPrimitives);
+        }
+        else if (m_capabilities.hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME))
+        {
+            ZERO_CORE_WARN("VK_EXT_mesh_shader: advertised, but meshShader feature is unsupported");
+        }
+        else
+        {
+            ZERO_CORE_INFO("VK_EXT_mesh_shader: not supported");
+        }
 	}
 }

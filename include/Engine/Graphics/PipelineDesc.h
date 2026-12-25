@@ -30,12 +30,16 @@ namespace Zero
         ShaderDesc hull;                 // tessellation control  (DX12: HS, Vulkan: TCS)
         ShaderDesc domain;               // tessellation eval     (DX12: DS, Vulkan: TES)
         ShaderDesc geometry;             // geometry shader
+        ShaderDesc task;
+        ShaderDesc mesh;
 
         [[nodiscard]] constexpr bool hasVertex()   const { return vertex.path != nullptr || (vertex.spvData != nullptr && vertex.spvSize > 0); }
         [[nodiscard]] constexpr bool hasFragment() const { return fragment.path != nullptr || (fragment.spvData != nullptr && fragment.spvSize > 0); }
         [[nodiscard]] constexpr bool hasHull()     const { return hull.path != nullptr || (hull.spvData != nullptr && hull.spvSize > 0); }
         [[nodiscard]] constexpr bool hasDomain()   const { return domain.path != nullptr || (domain.spvData != nullptr && domain.spvSize > 0); }
         [[nodiscard]] constexpr bool hasGeometry() const { return geometry.path != nullptr || (geometry.spvData != nullptr && geometry.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasTask()     const { return task.path != nullptr || (task.spvData != nullptr && task.spvSize > 0); }
+        [[nodiscard]] constexpr bool hasMesh()     const { return mesh.path != nullptr || (mesh.spvData != nullptr && mesh.spvSize > 0); }
     };
 
     struct PushConstantDesc

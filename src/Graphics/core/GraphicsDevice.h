@@ -30,6 +30,7 @@ namespace Zero
         virtual uint32_t GetBindlessCapacity() const { return 0; }
         virtual bool SupportsSceneDepthSampling() const noexcept { return false; }
         virtual bool SupportsStorageImages() const noexcept { return false; }
+        virtual bool SupportsMeshShaders() const noexcept { return false; }
         virtual void RegisterBindlessTexture(uint32_t, Texture*) {}
         virtual void UnregisterBindlessTexture(uint32_t, Texture*) {}
         [[nodiscard]] virtual uint32_t GetStorageBindlessIndex(Texture*, uint32_t = 0) const noexcept { return UINT32_MAX; }

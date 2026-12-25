@@ -4,7 +4,8 @@
 
 namespace Zero 
 {
-	VulkanLogicalDevice::VulkanLogicalDevice(const vk::raii::SurfaceKHR& surface, const vk::raii::PhysicalDevice& physicalDevice)
+	VulkanLogicalDevice::VulkanLogicalDevice(const vk::raii::SurfaceKHR& surface, const vk::raii::PhysicalDevice& physicalDevice, const DeviceCapabilities& capabilities)
+		: m_capabilities(capabilities)
 	{
 		createLogicalDevice(surface, physicalDevice);
 	}
@@ -85,10 +86,7 @@ namespace Zero
         featureChain.get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering = VK_TRUE; // Enable dynamic rendering from Vulkan 1.3
         featureChain.get<vk::PhysicalDeviceVulkan13Features>().synchronization2 = VK_TRUE;
         featureChain.get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState = VK_TRUE; // Enable extended dynamic state from the extension
-        std::vector<const char*> deviceExtensions = {
-            vk::KHRSwapchainExtensionName
-            //,vk::KHRPresentModeFifoLatestReadyExtensionName
-        };
+        const auto& deviceExtensions = m_capabilities.enabledExtensions;
 
         std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
         std::set<uint32_t> uniqueQueueFamilies = { graphicsIndex, presentIndex };
@@ -106,6 +104,16 @@ namespace Zero
 
         vk::DeviceCreateInfo deviceCreateInfo{};
         deviceCreateInfo.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>();
+
+        vk::PhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures{};
+        if (m_capabilities.hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME) && m_capabilities.meshShaderSupported)
+        {
+            meshShaderFeatures.meshShader = VK_TRUE;
+            meshShaderFeatures.taskShader = m_capabilities.taskShaderSupported ? VK_TRUE : VK_FALSE;
+            meshShaderFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+            deviceCreateInfo.pNext = &meshShaderFeatures;
+        }
+
         deviceCreateInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
         deviceCreateInfo.pQueueCreateInfos = queueCreateInfos.data();
         deviceCreateInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
