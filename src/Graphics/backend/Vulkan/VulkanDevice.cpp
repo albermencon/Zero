@@ -827,6 +827,7 @@ namespace Zero
             VulkanGraphicsPipeline* currentPipeline = nullptr;
             BufferHandle currentVb{};
             BufferHandle currentIb{};
+            RHI::IndexType currentIndexType = RHI::IndexType::UInt32;
 #ifdef ZERO_ENABLE_PROFILING
             std::optional<VulkanGpuZoneScope> activePipelineZone;
 #endif
@@ -901,10 +902,14 @@ namespace Zero
                         if (!ib)
                             continue;
 
-                        if (geom.indexBuffer != currentIb)
+                        if (geom.indexBuffer != currentIb || geom.indexType != currentIndexType)
                         {
-                            commandBuffer.bindIndexBuffer(ib, 0, vk::IndexType::eUint32);
+                            const vk::IndexType vkIndexType = (geom.indexType == RHI::IndexType::UInt16)
+                                ? vk::IndexType::eUint16
+                                : vk::IndexType::eUint32;
+                            commandBuffer.bindIndexBuffer(ib, 0, vkIndexType);
                             currentIb = geom.indexBuffer;
+                            currentIndexType = geom.indexType;
                         }
                     }
                 }

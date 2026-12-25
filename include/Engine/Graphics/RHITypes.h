@@ -73,10 +73,17 @@ namespace Zero::RHI
 		return static_cast<uint16_t>((key >> 40) & 0xFFFFu);
 	}
 
+	enum class IndexType : uint8_t
+	{
+		UInt32 = 0,
+		UInt16 = 1
+	};
+
 	struct GeometryBinding
 	{
 		BufferHandle vertexBuffer;
 		BufferHandle indexBuffer;
+		IndexType indexType = IndexType::UInt32;
 	};
 
 	struct DrawPacket
