@@ -222,7 +222,7 @@ namespace Zero
             desc.depth != 1 ||
             desc.arrayLayers == 0 || desc.arrayLayers > kMaxArrayLayers ||
             desc.samples != SampleCount::Count1 ||
-            desc.isCubeCompatible ||
+            (desc.isCubeCompatible && (desc.width != desc.height || desc.arrayLayers != 6 || desc.isArray || hasUsage(desc.usage, ImageUsage::Storage))) ||
             desc.isDepthFormat() ||
             !hasUsage(desc.usage, ImageUsage::Sampled) ||
             bpp == 0)

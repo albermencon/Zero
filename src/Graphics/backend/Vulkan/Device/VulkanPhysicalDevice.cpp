@@ -102,9 +102,9 @@ namespace Zero
             const uint32_t storageSlots = storage && resources > 8196 ? std::min({96u, resources-8196,
                 limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages}) : 0;
             // Both sampled-image arrays share the set and per-stage budgets.
-            const uint32_t capacity = std::min({16384u, (resources - 4 - storageSlots) / 2,
-                limits.maxDescriptorSetUpdateAfterBindSampledImages / 2,
-                limits.maxPerStageDescriptorUpdateAfterBindSampledImages / 2});
+            const uint32_t capacity = std::min({16384u, (resources - 4 - storageSlots) / 3,
+                limits.maxDescriptorSetUpdateAfterBindSampledImages / 3,
+                limits.maxPerStageDescriptorUpdateAfterBindSampledImages / 3});
             if (capacity >= 4096 && score > bestScore)
             {
                 bestScore = score;

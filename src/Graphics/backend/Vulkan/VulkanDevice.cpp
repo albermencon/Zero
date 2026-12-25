@@ -242,29 +242,42 @@ namespace Zero
         }
 
         constexpr auto stages = vk::ShaderStageFlagBits::eAll;
-        const vk::DescriptorSetLayoutBinding bindings[] = {
-            { 0, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
-            { 1, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages },
-            { 2, vk::DescriptorType::eSampler, 4, stages, samplers.data() },
-            { 3, vk::DescriptorType::eStorageImage, m_physicaldevice.GetStorageCapacity(), vk::ShaderStageFlagBits::eCompute }
-        };
+        const uint32_t storageCapacity = m_physicaldevice.GetStorageCapacity();
+        std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
+        std::array<vk::DescriptorBindingFlags, 5> flags{};
+        uint32_t bindingCount = 0;
+
         constexpr auto images = vk::DescriptorBindingFlagBits::ePartiallyBound |
                                 vk::DescriptorBindingFlagBits::eUpdateAfterBind;
-        const vk::DescriptorBindingFlags flags[] = { images, images, {}, images };
-        const uint32_t bindingCount = m_physicaldevice.GetStorageCapacity() ? 4 : 3;
-        vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ bindingCount, flags };
+
+        bindings[bindingCount] = { 0, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages };
+        flags[bindingCount++] = images;
+        bindings[bindingCount] = { 1, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages };
+        flags[bindingCount++] = images;
+        bindings[bindingCount] = { 2, vk::DescriptorType::eSampler, 4, stages, samplers.data() };
+        flags[bindingCount++] = {};
+        if (storageCapacity > 0)
+        {
+            bindings[bindingCount] = { 3, vk::DescriptorType::eStorageImage, storageCapacity, vk::ShaderStageFlagBits::eCompute };
+            flags[bindingCount++] = images;
+        }
+        bindings[bindingCount] = { 4, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages };
+        flags[bindingCount++] = images;
+
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ bindingCount, flags.data() };
         vk::DescriptorSetLayoutCreateInfo layoutInfo{
-            vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool, bindingCount, bindings, &bindingFlags };
+            vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool, bindingCount, bindings.data(), &bindingFlags };
         m_bindlessSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
 
         const vk::DescriptorPoolSize sizes[] = {
-            { vk::DescriptorType::eSampledImage, 2 * m_bindlessCapacity },
+            { vk::DescriptorType::eSampledImage, 3 * m_bindlessCapacity },
             { vk::DescriptorType::eSampler, 4 },
-            { vk::DescriptorType::eStorageImage, m_physicaldevice.GetStorageCapacity() }
+            { vk::DescriptorType::eStorageImage, storageCapacity }
         };
+        const uint32_t poolSizeCount = storageCapacity > 0 ? 3u : 2u;
         vk::DescriptorPoolCreateInfo poolInfo{
             vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind | vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-            1, bindingCount - 1, sizes };
+            1, poolSizeCount, sizes };
         m_bindlessDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
         vk::DescriptorSetAllocateInfo alloc{ *m_bindlessDescriptorPool, 1, &*m_bindlessSetLayout };
         m_bindlessDescriptorSet = std::move(vk::raii::DescriptorSets(device, alloc).front());
@@ -347,7 +360,13 @@ namespace Zero
             return;
         }
 
-        const uint32_t binding = tex->GetViewType() == ImageViewType::View2DArray ? 1u : 0u;
+        uint32_t binding = 0u;
+        switch (tex->GetViewType())
+        {
+        case ImageViewType::View2DArray: binding = 1u; break;
+        case ImageViewType::ViewCube:    binding = 4u; break;
+        default:                         binding = 0u; break;
+        }
         vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal };
         vk::WriteDescriptorSet write{ *m_bindlessDescriptorSet, binding, slotIndex, 1,
                                       vk::DescriptorType::eSampledImage, &image };
@@ -1272,7 +1291,7 @@ namespace Zero
             desc.depth != 1 ||
             desc.arrayLayers == 0 || desc.arrayLayers > maxLayers ||
             desc.samples != SampleCount::Count1 ||
-            desc.isCubeCompatible ||
+            (desc.isCubeCompatible && (desc.width != desc.height || desc.arrayLayers != 6 || desc.isArray || hasUsage(desc.usage, ImageUsage::Storage))) ||
             desc.isDepthFormat() || !hasUsage(desc.usage, ImageUsage::Sampled))
         {
             ZERO_CORE_ERROR("Unsupported ImageDesc in VulkanDevice::CreateTexture");
@@ -1303,6 +1322,7 @@ namespace Zero
 
         VkImageCreateInfo imageInfo{};
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.flags = desc.isCubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.extent.width = desc.width;
         imageInfo.extent.height = desc.height;
@@ -1335,9 +1355,11 @@ namespace Zero
             return nullptr;
         }
 
-        const vk::ImageViewType viewType = (desc.isArray || desc.arrayLayers > 1)
-            ? vk::ImageViewType::e2DArray
-            : vk::ImageViewType::e2D;
+        const vk::ImageViewType viewType = desc.isCubeCompatible
+            ? vk::ImageViewType::eCube
+            : ((desc.isArray || desc.arrayLayers > 1)
+                ? vk::ImageViewType::e2DArray
+                : vk::ImageViewType::e2D);
 
         vk::raii::ImageView imageView{ nullptr };
         std::vector<vk::raii::ImageView> mipStorageViews;

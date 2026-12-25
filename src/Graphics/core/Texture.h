@@ -14,7 +14,9 @@ namespace Zero
             , m_arrayLayers(desc.arrayLayers)
             , m_format(desc.format)
             , m_usage(desc.usage)
-            , m_viewType((desc.isArray || desc.arrayLayers > 1) ? ImageViewType::View2DArray : ImageViewType::View2D)
+            , m_viewType((desc.isCubeCompatible && !desc.isArray && desc.arrayLayers == 6)
+                ? ImageViewType::ViewCube
+                : ((desc.isArray || desc.arrayLayers > 1) ? ImageViewType::View2DArray : ImageViewType::View2D))
             , m_version(version)
         {
         }
@@ -29,6 +31,7 @@ namespace Zero
         [[nodiscard]] ImageUsage GetUsage() const noexcept { return m_usage; }
         [[nodiscard]] ImageViewType GetViewType() const noexcept { return m_viewType; }
         [[nodiscard]] bool IsArray() const noexcept { return m_viewType == ImageViewType::View2DArray; }
+        [[nodiscard]] bool IsCube() const noexcept { return m_viewType == ImageViewType::ViewCube; }
         [[nodiscard]] uint64_t GetVersion() const noexcept { return m_version; }
 
     protected:

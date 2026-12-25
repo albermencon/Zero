@@ -76,13 +76,120 @@ TEST_CASE("Vulkan - Texture validation rejects unsupported requests")
         ImageDesc d = ImageDesc::Texture2DArray(8, 8, 2049, PixelFormat::RGBA8_UNorm);
         CHECK(!ri.CreateTexture(d).IsValid());
     }
-    // Cubemap (not supported yet)
+    // Invalid cubemap shapes
     {
         ImageDesc d = ImageDesc::Cubemap(8, PixelFormat::RGBA8_UNorm);
+        d.width = 4;
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+    {
+        ImageDesc d = ImageDesc::Cubemap(8, PixelFormat::RGBA8_UNorm);
+        d.arrayLayers = 12;
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+    {
+        ImageDesc d = ImageDesc::Cubemap(8, PixelFormat::RGBA8_UNorm);
+        d.isArray = true;
+        CHECK(!ri.CreateTexture(d).IsValid());
+    }
+    {
+        ImageDesc d = ImageDesc::Cubemap(8, PixelFormat::RGBA8_UNorm);
+        d.usage = d.usage | ImageUsage::Storage;
         CHECK(!ri.CreateTexture(d).IsValid());
     }
 
-    CHECK(ri.GetTextureResourceStats().failedRequests == afterFailed + 3);
+    CHECK(ri.GetTextureResourceStats().failedRequests == afterFailed + 6);
+}
+
+TEST_CASE("Vulkan - Cubemap upload, ViewCube metadata, and 6-face readback")
+{
+    WindowProps props("VulkanCubemapTest", BackendType::Vulkan, 128, 128, false, false, false, false);
+    Window window(props);
+
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    auto& ri = RenderInterface::Get();
+
+    constexpr uint32_t FaceSize = 8;
+    constexpr uint32_t Faces = 6;
+    constexpr size_t FaceBytes = static_cast<size_t>(FaceSize) * FaceSize * 4;
+
+    ImageDesc cubeDesc = ImageDesc::Cubemap(FaceSize, PixelFormat::RGBA8_UNorm);
+    cubeDesc.usage = ImageUsage::Sampled | ImageUsage::CopyDst | ImageUsage::CopySrc;
+    cubeDesc.debugName = "TestCubemap";
+
+    TextureHandle cube = ri.CreateTexture(cubeDesc);
+    REQUIRE(cube.IsValid());
+
+    std::vector<uint8_t> expected(FaceBytes * Faces, 0);
+    std::vector<std::vector<uint8_t>> faceInputs(Faces);
+    for (uint32_t face = 0; face < Faces; ++face)
+    {
+        faceInputs[face].resize(FaceBytes);
+        for (uint32_t y = 0; y < FaceSize; ++y)
+        {
+            for (uint32_t x = 0; x < FaceSize; ++x)
+            {
+                const uint8_t r = static_cast<uint8_t>(20 + face * 35 + x * 4);
+                const uint8_t g = static_cast<uint8_t>(10 + face * 30 + y * 6);
+                const uint8_t b = static_cast<uint8_t>(200 - face * 28);
+                const uint8_t a = 255;
+
+                const size_t fIdx = (static_cast<size_t>(y) * FaceSize + x) * 4;
+                faceInputs[face][fIdx + 0] = r;
+                faceInputs[face][fIdx + 1] = g;
+                faceInputs[face][fIdx + 2] = b;
+                faceInputs[face][fIdx + 3] = a;
+
+                const size_t eIdx = face * FaceBytes + fIdx;
+                expected[eIdx + 0] = r;
+                expected[eIdx + 1] = g;
+                expected[eIdx + 2] = b;
+                expected[eIdx + 3] = a;
+            }
+        }
+
+        TextureUpdate upd{};
+        upd.data = faceInputs[face].data();
+        upd.dataSize = faceInputs[face].size();
+        upd.arrayLayer = face;
+        upd.width = FaceSize;
+        upd.height = FaceSize;
+        ri.UpdateTexture(cube, upd);
+    }
+
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(cube));
+    CHECK(ri.GetStagedTextureUpdateCount(cube) == Faces);
+    CHECK(ri.GetTextureBindlessIndex(cube) == cube.GetIndex());
+
+    {
+        const Texture* native = RenderInterfaceImpl::Get().textureRegistry.GetBackendResource(cube);
+        REQUIRE(native != nullptr);
+        CHECK(native->GetArrayLayers() == Faces);
+        CHECK(native->GetViewType() == ImageViewType::ViewCube);
+        CHECK(native->IsCube());
+        CHECK(!native->IsArray());
+    }
+
+    std::vector<uint8_t> readback;
+    REQUIRE(ri.ReadbackTexture(cube, readback));
+    REQUIRE(readback.size() == expected.size());
+    CHECK(std::memcmp(readback.data(), expected.data(), expected.size()) == 0);
+
+    ri.DestroyTexture(cube);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
+
+    Renderer::Get().WaitIdle();
+    Renderer::Get().Shutdown();
+    SceneManager::Get().Shutdown();
+
+    const TextureResourceStats finalStats = ri.GetTextureResourceStats();
+    CHECK(finalStats.liveNativeTextures == 0);
+    CHECK(finalStats.retiredPendingFence == 0);
+    CHECK(finalStats.pendingTextures == 0);
 }
 
 TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, cancellation, stale gen, and shutdown")
