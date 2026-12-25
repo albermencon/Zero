@@ -13,18 +13,19 @@ namespace Zero
 
 	void FrameQueue::Push(FrameData* frame)
 	{
-		//m_availableSlots.acquire(); // blocks if no slots remaining
-		//m_queue.wait_enqueue(std::move(frame));
-
 		bool ok = m_queue.try_enqueue(std::move(frame));
 		ZERO_CORE_ASSERT(ok, "Invariant broken: queue must have space after acquire");
+		Notify();
 	}
 
 	bool FrameQueue::TryPush(FrameData* frame)
 	{
 		if (!m_availableSlots.try_acquire())
 			return false;
-		return m_queue.try_enqueue(std::move(frame));
+		const bool ok = m_queue.try_enqueue(std::move(frame));
+		if (ok)
+			Notify();
+		return ok;
 	}
 
 	bool FrameQueue::Pop(FrameData*& out)
@@ -45,5 +46,21 @@ namespace Zero
 	void FrameQueue::Adquire()
 	{
 		m_availableSlots.acquire();
+	}
+
+	void FrameQueue::Notify() noexcept
+	{
+		m_wakeEpoch.fetch_add(1u, std::memory_order_release);
+		m_wakeEpoch.notify_one();
+	}
+
+	uint32_t FrameQueue::GetWakeEpoch() const noexcept
+	{
+		return m_wakeEpoch.load(std::memory_order_acquire);
+	}
+
+	void FrameQueue::WaitForWake(uint32_t observedEpoch) const noexcept
+	{
+		m_wakeEpoch.wait(observedEpoch, std::memory_order_acquire);
 	}
 }

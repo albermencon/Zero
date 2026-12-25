@@ -74,6 +74,7 @@ namespace Zero
 		Thread m_renderThread;
 		std::atomic<bool> m_running{false};
 		std::atomic<bool> m_initialized{ false };
+		std::atomic<bool> m_hasPendingCommands{false};
 
 		struct DeferredDestroy {
 			uint32_t handleValue;

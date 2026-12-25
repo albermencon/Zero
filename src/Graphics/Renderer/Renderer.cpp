@@ -59,6 +59,7 @@ namespace Zero
 		if (!m_initialized.load(std::memory_order_acquire)) return;
 
 		m_running.store(false, std::memory_order_release);
+		m_queue.Notify();
 
 		if (m_renderThread.Joinable())
 			m_renderThread.Join();
@@ -144,16 +145,24 @@ namespace Zero
 
 	void Renderer::SubmitRenderCommand(std::move_only_function<void()> cmd)
 	{
-		Zero::ScopedLock lock(m_CommandMutex);
-		m_RenderCommands.push_back(std::move(cmd));
+		{
+			Zero::ScopedLock lock(m_CommandMutex);
+			m_RenderCommands.push_back(std::move(cmd));
+			m_hasPendingCommands.store(true, std::memory_order_release);
+		}
+		m_queue.Notify();
 	}
 
 	void Renderer::ExecuteRenderCommands()
 	{
+		if (!m_hasPendingCommands.load(std::memory_order_acquire))
+			return;
+
 		m_scratchRenderCommands.clear();
 		{
 			Zero::ScopedLock lock(m_CommandMutex);
 			m_scratchRenderCommands.swap(m_RenderCommands);
+			m_hasPendingCommands.store(false, std::memory_order_release);
 		}
 		for (auto& cmd : m_scratchRenderCommands)
 		{
@@ -249,33 +258,58 @@ namespace Zero
 	{
 		m_renderThread.SetName("RendererThread");
 		m_renderThread.SetPriority(ThreadPriority::High);
-		m_renderThread.SetAffinity(1ull << 1); // temp pinned to core 1
 		ZERO_CORE_INFO("Initialized render thread");
 
 		ZERO_PROFILE_THREAD("RendererThread");
 		ZERO_PROFILE_FUNCTION();
-		size_t idleCount = 0;
 #ifdef ZERO_ENABLE_PROFILING
 		using Clock = std::chrono::steady_clock;
 		auto elapsedMs = [](Clock::time_point start, Clock::time_point end) -> float {
 			return std::chrono::duration<float, std::milli>(end - start).count();
 		};
 #endif
-		while (m_running.load())
+		constexpr int kSpinIterations = 48;
+		while (m_running.load(std::memory_order_acquire))
 		{
 			ExecuteRenderCommands();
 
 			FrameData* frame = nullptr;
-			if (!m_queue.Pop(frame))
+			bool gotFrame = m_queue.Pop(frame);
+			if (!gotFrame)
 			{
-				if (idleCount < 50) 
-					Thread::Yield();
-				else 
-					Thread::Sleep(1); // Sleep 1 ms
-				++idleCount;
-				continue;
+				for (int i = 0; i < kSpinIterations; ++i)
+				{
+					Thread::CpuRelax();
+					if (m_queue.Pop(frame))
+					{
+						gotFrame = true;
+						break;
+					}
+					if (m_hasPendingCommands.load(std::memory_order_acquire) ||
+						!m_running.load(std::memory_order_acquire))
+						break;
+				}
 			}
-			idleCount = 0;
+			if (!gotFrame)
+			{
+				if (m_hasPendingCommands.load(std::memory_order_acquire) ||
+					!m_running.load(std::memory_order_acquire))
+					continue;
+
+				const uint32_t observedEpoch = m_queue.GetWakeEpoch();
+				if (m_queue.Pop(frame))
+				{
+					gotFrame = true;
+				}
+				else if (!m_hasPendingCommands.load(std::memory_order_acquire) &&
+					m_running.load(std::memory_order_acquire))
+				{
+					m_queue.WaitForWake(observedEpoch);
+					continue;
+				}
+			}
+			if (!gotFrame)
+				continue;
 
 #ifdef ZERO_ENABLE_PROFILING
 			const auto tFrameStart = Clock::now();
@@ -292,7 +326,7 @@ namespace Zero
 				AdvanceRetiredTextureSubmits(false);
 				ReclaimRetiredTextures(false);
 				m_queue.FrameConsumed();
-				Thread::Sleep(1); // Yield while the backend is unready
+				Thread::Sleep(1);
 				continue;
 			}
 
@@ -333,10 +367,9 @@ namespace Zero
 			m_backend->SwapBuffers();
 #endif
 
-            if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
-			AdvanceRetiredTextureSubmits(true);
-			Thread::Yield();
+			if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
 			m_queue.FrameConsumed();
+			AdvanceRetiredTextureSubmits(true);
 			ZERO_PROFILE_FRAME_NAME("Render");
 		}
 	}

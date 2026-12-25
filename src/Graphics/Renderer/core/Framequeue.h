@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <semaphore>
 #include <readerwritercircularbuffer.h>
@@ -29,8 +31,13 @@ namespace Zero
         bool TryAdquire();
         void Adquire();
 
+        void Notify() noexcept;
+        [[nodiscard]] uint32_t GetWakeEpoch() const noexcept;
+        void WaitForWake(uint32_t observedEpoch) const noexcept;
+
     private:
         moodycamel::BlockingReaderWriterCircularBuffer<FrameData*> m_queue;
         std::counting_semaphore<MAX_FRAMES_IN_FLIGHT> m_availableSlots;
+        std::atomic<uint32_t> m_wakeEpoch{0};
     };
 }

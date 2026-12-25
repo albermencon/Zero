@@ -13,6 +13,10 @@
 #undef Yield
 #endif
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace Zero
 {
     using ThreadId = uint64_t;
@@ -90,6 +94,31 @@ namespace Zero
 
         static void Sleep(uint32_t ms);
         static void Yield();
+
+        static inline void CpuRelax() noexcept
+        {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    #if defined(_MSC_VER)
+            _mm_pause();
+    #else
+            __builtin_ia32_pause();
+    #endif
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+    #if defined(_MSC_VER)
+            __isb(_ARM64_BARRIER_SY);
+    #else
+            __asm__ __volatile__("isb" ::: "memory");
+    #endif
+#elif defined(__arm__) || defined(_M_ARM)
+    #if defined(_MSC_VER)
+            __yield();
+    #else
+            __asm__ __volatile__("yield" ::: "memory");
+    #endif
+#elif defined(__riscv) && defined(__riscv_zihintpause)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
 
     private:
         void Start(size_t stackSize, void*(*threadFunc)(void*), void* param);
