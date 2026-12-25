@@ -5,6 +5,7 @@
 #include "Scene/SceneData.h"
 #include <Engine/Graphics/FrameData.h>
 #include <Engine/Graphics/RenderInterface.h>
+#include "Graphics/core/GraphicsCore.h"
 #include <Engine/Math/Frustum.h>
 #include <vector>
 #include <memory>
@@ -20,7 +21,7 @@ namespace Zero
         std::vector<std::unique_ptr<Scene>> scenes;
         std::vector<SceneId>                activeIds;
         uint32_t                            nextSceneId = 1;
-        static constexpr int BUFFER = 3;
+        static constexpr uint32_t BUFFER = MAX_FRAMES_IN_FLIGHT + 1;
         FrameData                           frames[BUFFER];
         std::vector<uint32_t>               visibleIndices;
     };

@@ -5,6 +5,7 @@
 #include "Graphics/backend/Vulkan/Device/VulkanPhysicalDevice.h"
 #include "Graphics/backend/Vulkan/Device/VulkanLogicalDevice.h"
 #include "Graphics/backend/Vulkan/Device/VulkanSurface.h"
+#include "Graphics/core/GraphicsCore.h"
 #include <Engine/Log.h>
 #include <Engine/Thread/Thread.h>
 
@@ -64,7 +65,7 @@ namespace Zero
         // Request triple buffering when possible
         // Ensures at least 3 images unless the surface requires more
         uint32_t imageCount = std::max(
-            3u,
+            MAX_FRAMES_IN_FLIGHT + 1u,
             surfaceCapabilities.minImageCount
         );
 

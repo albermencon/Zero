@@ -95,10 +95,10 @@ namespace Zero::RG::Stress
             drain(2 * MAX_FRAMES_IN_FLIGHT + 1);
         }
 
-        // Two-frame slot rotation sees a different size and effect count on every reuse.
+        // Slot rotation sees a different size on every reuse for any MAX_FRAMES_IN_FLIGHT.
         uint64_t churn(uint32_t frame, uint32_t count) {
-            constexpr Extent sizes[] = {{127, 95}, {257, 129}, {63, 37}};
-            auto size = sizes[frame % 3];
+            constexpr Extent sizes[] = {{127, 95}, {257, 129}, {63, 37}, {191, 73}};
+            auto size = sizes[frame % (MAX_FRAMES_IN_FLIGHT + 1)];
             auto* f = begin();
             for (uint32_t i = 0; i < count; ++i)
                 dispatch(*f, f->graph.image("Scratch", {.extent = size}), float(i + 1));

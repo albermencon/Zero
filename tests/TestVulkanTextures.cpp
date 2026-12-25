@@ -219,7 +219,7 @@ TEST_CASE("Vulkan - Asymmetric checkerboard upload, offset update, readback, can
     // 4. Stale generation protection after destroy + slot reuse
     const TextureHandle oldHandle = tex;
     ri.DestroyTexture(oldHandle);
-    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
     CHECK(ri.GetTextureResourceStats().liveNativeTextures == 0);
     CHECK(ri.GetTextureResourceStats().retiredPendingFence == 0);
 
@@ -429,7 +429,7 @@ TEST_CASE("Vulkan - Texture2DArray multi-layer upload, partial layer update, and
 
     ri.DestroyTexture(singleLayerTex);
     ri.DestroyTexture(arrayTex);
-    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
 
     Renderer::Get().WaitIdle();
     Renderer::Get().Shutdown();
@@ -543,7 +543,7 @@ TEST_CASE("Vulkan - Bindless Texture2D and Texture2DArray compute sampling via B
     ri.DestroyTexture(flat);
     ri.DestroyTexture(array);
     CHECK(ri.GetTextureBindlessIndex(flat) == 0);
-    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
     renderer.Shutdown();
     SceneManager::Get().Shutdown();
     const auto stats = ri.GetTextureResourceStats();
@@ -643,7 +643,7 @@ TEST_CASE("Vulkan - Mip-chain R32_Float resolution, storage descriptors, and inv
     ri.DestroyTexture(nonPow2Full);
     ri.DestroyTexture(arrStorage);
 
-    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
 
     const TextureHandle stale{ (static_cast<uint32_t>(oddGen) << 16) | oddIndex };
     CHECK(ri.GetTextureMipCount(stale) == 0u);
@@ -824,7 +824,7 @@ TEST_CASE("Vulkan - Multi-mip UpdateTexture validation and Texture2DArray full m
     CHECK(std::memcmp(readback.data(), expectedMip0.data(), expectedMip0.size()) == 0);
 
     ri.DestroyTexture(tex);
-    PumpFrames(frameIndex, MAX_FRAMES_IN_FLIGHT + 2);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
     Renderer::Get().Shutdown();
     SceneManager::Get().Shutdown();
 
