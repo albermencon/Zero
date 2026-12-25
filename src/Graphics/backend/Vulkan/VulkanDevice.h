@@ -193,14 +193,6 @@ namespace Zero
         vk::raii::ImageView m_depthImageView{nullptr};
         vk::Format m_depthFormat = vk::Format::eD32Sfloat;
     private:
-        struct PendingStagingCopy
-        {
-            VkBuffer dstBuffer = VK_NULL_HANDLE;
-            VkDeviceSize srcOffset = 0;
-            VkDeviceSize dstOffset = 0;
-            VkDeviceSize size = 0;
-        };
-
         struct PendingBufferCopy
         {
             VkBuffer srcBuffer = VK_NULL_HANDLE;
@@ -231,8 +223,15 @@ namespace Zero
         size_t m_slabCursor = 0;
         uint32_t m_stagingFlushCount = 0;
 
-        std::vector<PendingStagingCopy> m_pendingStagingCopies;
+        struct WrittenBufferRange
+        {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceSize offset = 0;
+            VkDeviceSize size = 0;
+        };
+
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
+        std::vector<WrittenBufferRange> m_scratchWrittenRanges;
         std::vector<PendingImageUpload> m_pendingImageUploads;
         std::vector<class VulkanTexture*> m_uploadedTexturesToTransition;
     private:

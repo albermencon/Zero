@@ -96,7 +96,7 @@ namespace Zero
 			m_carriedTextureOps.clear();
 			m_scratchRenderCommands.clear();
 			m_scratchBufferCreates.clear();
-			m_scratchBufferUpdates.clear();
+			m_scratchBufferOps.clear();
 			m_scratchPipelineCreates.clear();
 			m_scratchComputePipelineCreates.clear();
 			m_scratchResourceDestroys.clear();
@@ -475,7 +475,7 @@ namespace Zero
 		auto& impl = RenderInterfaceImpl::Get();
 
 		m_scratchBufferCreates.clear();
-		m_scratchBufferUpdates.clear();
+		m_scratchBufferOps.clear();
 		m_scratchPipelineCreates.clear();
 		m_scratchComputePipelineCreates.clear();
 		m_scratchResourceDestroys.clear();
@@ -483,7 +483,7 @@ namespace Zero
 		{
 			Zero::ScopedLock lock(impl.queueMutex);
 			m_scratchBufferCreates.swap(impl.pendingBuffers);
-			m_scratchBufferUpdates.swap(impl.pendingBufferUpdates);
+			m_scratchBufferOps.swap(impl.pendingBufferOps);
 			m_scratchPipelineCreates.swap(impl.pendingPipelines);
 			m_scratchComputePipelineCreates.swap(impl.pendingComputePipelines);
 			m_scratchResourceDestroys.swap(impl.pendingDestroys);
@@ -531,13 +531,46 @@ namespace Zero
 			}
 		}
 
-		// Process Buffer Updates
-		for (const auto& req : m_scratchBufferUpdates)
+		// Process Buffer Updates and Copies in FIFO order
+		for (const auto& req : m_scratchBufferOps)
 		{
-			Buffer* buffer = impl.bufferRegistry.GetBackendResource(req.handle);
-			if (buffer)
+			if (req.type == BufferOpRequest::Type::Update)
 			{
-				m_backend->UpdateBuffer(buffer, req.dstOffset, req.data.data(), req.data.size());
+				Buffer* buffer = impl.bufferRegistry.GetBackendResource(req.dst);
+				if (buffer)
+				{
+					m_backend->UpdateBuffer(buffer, req.dstOffset, req.data.data(), req.data.size());
+				}
+			}
+			else
+			{
+				Buffer* src = impl.bufferRegistry.GetBackendResource(req.src);
+				Buffer* dst = impl.bufferRegistry.GetBackendResource(req.dst);
+				if (!src || !dst)
+				{
+					ZERO_CORE_ERROR("CopyBuffer dropped: missing backend buffer (src={}, dst={})",
+									req.src.GetId(), req.dst.GetId());
+					continue;
+				}
+				if (req.srcOffset > src->GetSize() || req.size > src->GetSize() - req.srcOffset ||
+					req.dstOffset > dst->GetSize() || req.size > dst->GetSize() - req.dstOffset)
+				{
+					ZERO_CORE_ERROR("CopyBuffer out of bounds (srcOffset={}, dstOffset={}, size={}, srcSize={}, dstSize={})",
+									req.srcOffset, req.dstOffset, req.size, src->GetSize(), dst->GetSize());
+					continue;
+				}
+				if (src == dst && req.srcOffset < req.dstOffset + req.size && req.dstOffset < req.srcOffset + req.size)
+				{
+					ZERO_CORE_ERROR("CopyBuffer rejected overlapping self-copy");
+					continue;
+				}
+				if (!hasUsage(src->GetUsage(), BufferUsage::TransferSrc) ||
+					(!hasUsage(dst->GetUsage(), BufferUsage::TransferDst) && dst->GetMemoryDomain() != MemoryDomain::GPU))
+				{
+					ZERO_CORE_ERROR("CopyBuffer missing TransferSrc/TransferDst usage flags");
+					continue;
+				}
+				m_backend->CopyBuffer(src, req.srcOffset, dst, req.dstOffset, req.size);
 			}
 		}
 
@@ -634,7 +667,7 @@ namespace Zero
 		}
 
 		m_scratchBufferCreates.clear();
-		m_scratchBufferUpdates.clear();
+		m_scratchBufferOps.clear();
 		m_scratchPipelineCreates.clear();
 		m_scratchComputePipelineCreates.clear();
 		m_scratchResourceDestroys.clear();

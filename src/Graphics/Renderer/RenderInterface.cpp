@@ -121,14 +121,57 @@ namespace Zero
         if (!handle.IsValid() || !update.data || update.size == 0) return;
 
         auto& impl = RenderInterfaceImpl::Get();
-        BufferUpdateRequest req;
-        req.handle = handle;
+        BufferOpRequest req;
+        req.type = BufferOpRequest::Type::Update;
+        req.dst = handle;
         req.dstOffset = update.dstOffset;
+        req.size = update.size;
         const auto* src = static_cast<const uint8_t*>(update.data);
         req.data.assign(src, src + update.size);
 
         Zero::ScopedLock lock(impl.queueMutex);
-        impl.pendingBufferUpdates.push_back(std::move(req));
+        impl.pendingBufferOps.push_back(std::move(req));
+    }
+
+    void RenderInterface::CopyBuffer(BufferHandle src, BufferHandle dst, uint64_t byteSize, uint64_t srcOffset, uint64_t dstOffset)
+    {
+        if (!src.IsValid() || !dst.IsValid() || byteSize == 0)
+            return;
+
+        if (srcOffset > (std::numeric_limits<uint64_t>::max)() - byteSize ||
+            dstOffset > (std::numeric_limits<uint64_t>::max)() - byteSize)
+        {
+            ZERO_CORE_ERROR("RenderInterface::CopyBuffer offset/size overflow");
+            return;
+        }
+
+        if (src == dst && srcOffset < dstOffset + byteSize && dstOffset < srcOffset + byteSize)
+        {
+            ZERO_CORE_ERROR("RenderInterface::CopyBuffer rejected overlapping self-copy");
+            return;
+        }
+
+        auto& impl = RenderInterfaceImpl::Get();
+        const ResourceState srcState = impl.bufferRegistry.GetState(src);
+        const ResourceState dstState = impl.bufferRegistry.GetState(dst);
+        if ((srcState != ResourceState::Pending && srcState != ResourceState::Ready) ||
+            (dstState != ResourceState::Pending && dstState != ResourceState::Ready))
+        {
+            ZERO_CORE_ERROR("RenderInterface::CopyBuffer called on non-live handle (src={}, dst={})",
+                            src.GetId(), dst.GetId());
+            return;
+        }
+
+        BufferOpRequest req;
+        req.type = BufferOpRequest::Type::Copy;
+        req.src = src;
+        req.dst = dst;
+        req.srcOffset = srcOffset;
+        req.dstOffset = dstOffset;
+        req.size = byteSize;
+
+        Zero::ScopedLock lock(impl.queueMutex);
+        impl.pendingBufferOps.push_back(std::move(req));
     }
 
     void RenderInterface::DestroyBuffer(BufferHandle handle)

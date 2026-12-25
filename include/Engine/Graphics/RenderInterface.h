@@ -50,6 +50,10 @@ namespace Zero
         // the upload will execute after creation if both land in the same frame).
         void UpdateBuffer(BufferHandle handle, const BufferUpdate& update);
 
+        // Enqueue a GPU→GPU copy. Both handles must be valid (not necessarily Ready —
+        // the copy executes after creation if created earlier in the same frame).
+        void CopyBuffer(BufferHandle src, BufferHandle dst, uint64_t byteSize, uint64_t srcOffset = 0, uint64_t dstOffset = 0);
+
         void DestroyBuffer(BufferHandle handle);
 
         // Meshes

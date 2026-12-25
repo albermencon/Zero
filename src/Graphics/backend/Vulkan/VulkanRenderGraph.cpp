@@ -204,10 +204,9 @@ namespace Zero
         }
         // The transfer prologue consumes submitted states before it produces
         // the initial states used by graph compilation, even on a fallback frame.
-        for (const auto& copy : m_pendingStagingCopies)
-            getOrAddFlatState(m_nextBufferStates, copy.dstBuffer).accesses |= bit(Access::TransferDst);
         for (const auto& copy : m_pendingBufferCopies) {
-            getOrAddFlatState(m_nextBufferStates, copy.srcBuffer).accesses |= bit(Access::TransferSrc);
+            if (copy.srcBuffer != m_stagingBuffer)
+                getOrAddFlatState(m_nextBufferStates, copy.srcBuffer).accesses |= bit(Access::TransferSrc);
             getOrAddFlatState(m_nextBufferStates, copy.dstBuffer).accesses |= bit(Access::TransferDst);
         }
         auto& beforeTransfers = m_rgScratchBeforeTransfers;

@@ -1757,7 +1757,8 @@ namespace Zero
                     memcpy(m_stagingMappedPtr + slabOffset, srcBytes + srcOff, chunkSize);
                     vmaFlushAllocation(m_memoryAllocator.GetAllocator(), m_stagingAllocation, slabOffset, alignedSize);
 
-                    m_pendingStagingCopies.push_back({
+                    m_pendingBufferCopies.push_back({
+                        m_stagingBuffer,
                         vkDst->GetHandle(),
                         static_cast<VkDeviceSize>(slabOffset),
                         static_cast<VkDeviceSize>(dstOffset + srcOff),
@@ -1800,7 +1801,7 @@ namespace Zero
 
     void VulkanDevice::flushStagingSlab()
     {
-        if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
+        if (m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
         {
             m_slabCursor = 0;
             return;
@@ -1819,6 +1820,21 @@ namespace Zero
         vk::raii::CommandBuffer& cmd = cmds[0];
 
         cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+        const bool hasDeviceCopy = std::ranges::any_of(m_pendingBufferCopies, [this](const PendingBufferCopy& c) {
+            return c.srcBuffer != m_stagingBuffer;
+        });
+        if (hasDeviceCopy)
+        {
+            vk::MemoryBarrier2 preBarrier{};
+            preBarrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader;
+            preBarrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderStorageWrite;
+            preBarrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+            preBarrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+            vk::DependencyInfo preDep{};
+            preDep.memoryBarrierCount = 1;
+            preDep.pMemoryBarriers = &preBarrier;
+            cmd.pipelineBarrier2(preDep);
+        }
         recordPendingTransfers(cmd);
         cmd.end();
 
@@ -1834,25 +1850,46 @@ namespace Zero
 
     void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, std::span<const VkBuffer> graphSyncedBuffers)
     {
-        if (m_pendingStagingCopies.empty() && m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
+        if (m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
 
         bool hasUnsyncedBufferTransfers = false;
+        m_scratchWrittenRanges.clear();
+        constexpr size_t kMaxTrackedWriteRanges = 256;
 
-        for (const auto& copy : m_pendingStagingCopies)
-        {
-            if (std::ranges::find(graphSyncedBuffers, copy.dstBuffer) == graphSyncedBuffers.end())
-                hasUnsyncedBufferTransfers = true;
-            vk::BufferCopy region{};
-            region.srcOffset = copy.srcOffset;
-            region.dstOffset = copy.dstOffset;
-            region.size = copy.size;
-            commandBuffer.copyBuffer(m_stagingBuffer, copy.dstBuffer, region);
-        }
-        m_pendingStagingCopies.clear();
+        auto rangesOverlap = [](VkDeviceSize aOff, VkDeviceSize aSize, VkDeviceSize bOff, VkDeviceSize bSize) noexcept {
+            return aOff < bOff + bSize && bOff < aOff + aSize;
+        };
 
         for (const auto& copy : m_pendingBufferCopies)
         {
+            bool needsBarrier = false;
+            for (const auto& w : m_scratchWrittenRanges)
+            {
+                const bool srcHazard = (copy.srcBuffer != m_stagingBuffer) &&
+                    (copy.srcBuffer == w.buffer) && rangesOverlap(copy.srcOffset, copy.size, w.offset, w.size);
+                const bool dstHazard =
+                    (copy.dstBuffer == w.buffer) && rangesOverlap(copy.dstOffset, copy.size, w.offset, w.size);
+                if (srcHazard || dstHazard)
+                {
+                    needsBarrier = true;
+                    break;
+                }
+            }
+            if (needsBarrier || m_scratchWrittenRanges.size() >= kMaxTrackedWriteRanges)
+            {
+                vk::MemoryBarrier2 transferBarrier{};
+                transferBarrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                transferBarrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+                transferBarrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                transferBarrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+                vk::DependencyInfo dep{};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &transferBarrier;
+                commandBuffer.pipelineBarrier2(dep);
+                m_scratchWrittenRanges.clear();
+            }
+
             if (std::ranges::find(graphSyncedBuffers, copy.dstBuffer) == graphSyncedBuffers.end())
                 hasUnsyncedBufferTransfers = true;
             vk::BufferCopy region{};
@@ -1860,7 +1897,10 @@ namespace Zero
             region.dstOffset = copy.dstOffset;
             region.size = copy.size;
             commandBuffer.copyBuffer(copy.srcBuffer, copy.dstBuffer, region);
+
+            m_scratchWrittenRanges.push_back({ copy.dstBuffer, copy.dstOffset, copy.size });
         }
+        m_scratchWrittenRanges.clear();
         m_pendingBufferCopies.clear();
 
         if (hasUnsyncedBufferTransfers)

@@ -18,10 +18,15 @@ namespace Zero
         std::vector<uint8_t> ownedInitialData;
     };
 
-    struct BufferUpdateRequest
+    struct BufferOpRequest
     {
-        BufferHandle handle;
+        enum class Type : uint8_t { Update, Copy };
+        Type type = Type::Update;
+        BufferHandle src;
+        BufferHandle dst;
+        uint64_t srcOffset = 0;
         uint64_t dstOffset = 0;
+        uint64_t size = 0;
         std::vector<uint8_t> data;
     };
 
@@ -134,7 +139,7 @@ namespace Zero
 
         Zero::Mutex queueMutex;
         std::vector<BufferCreateRequest> pendingBuffers;
-        std::vector<BufferUpdateRequest> pendingBufferUpdates;
+        std::vector<BufferOpRequest> pendingBufferOps;
         std::vector<TextureOpRequest> pendingTextureOps;
         std::array<TextureMetadata, 16384> textureMeta{};
         std::vector<PipelineCreateRequest> pendingPipelines;
@@ -161,7 +166,7 @@ namespace Zero
             {
                 Zero::ScopedLock lock(queueMutex);
                 pendingBuffers.clear();
-                pendingBufferUpdates.clear();
+                pendingBufferOps.clear();
                 pendingTextureOps.clear();
                 for (auto& meta : textureMeta)
                     meta.Reset();

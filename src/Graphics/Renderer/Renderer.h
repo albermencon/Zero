@@ -99,7 +99,7 @@ namespace Zero
 		std::vector<TextureOpRequest> m_carriedTextureOps;
 		std::vector<std::move_only_function<void()>> m_scratchRenderCommands;
 		std::vector<BufferCreateRequest> m_scratchBufferCreates;
-		std::vector<BufferUpdateRequest> m_scratchBufferUpdates;
+		std::vector<BufferOpRequest> m_scratchBufferOps;
 		std::vector<PipelineCreateRequest> m_scratchPipelineCreates;
 		std::vector<ComputePipelineCreateRequest> m_scratchComputePipelineCreates;
 		std::vector<ResourceDestroyRequest> m_scratchResourceDestroys;
