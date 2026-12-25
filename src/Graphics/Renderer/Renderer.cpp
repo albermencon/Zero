@@ -445,6 +445,20 @@ namespace Zero
 #endif
 	}
 
+	uint64_t Renderer::GetLastSubmittedEpoch() const noexcept
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_backend)
+			return 0;
+		return m_backend->GetLastSubmittedEpoch();
+	}
+
+	uint64_t Renderer::GetCompletedGpuEpoch() const noexcept
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_backend)
+			return 0;
+		return m_backend->GetCompletedGpuEpoch();
+	}
+
 	void Renderer::ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept
 	{
 #ifdef ZERO_ENABLE_PROFILING

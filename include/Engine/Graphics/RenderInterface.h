@@ -138,6 +138,8 @@ namespace Zero
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
         void SetGpuProfilerEnabled(bool enabled);
         [[nodiscard]] bool IsGpuProfilerEnabled() const noexcept;
+        [[nodiscard]] uint64_t GetLastSubmittedEpoch() const noexcept;
+        [[nodiscard]] uint64_t GetCompletedGpuEpoch() const noexcept;
 
     private:
         RenderInterface() = default;

@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <span>
 #include <unordered_set>
 #include <Engine/Graphics/RenderGraph.h>
@@ -95,8 +96,8 @@ namespace Zero
         virtual bool UpdateTexture(Texture* dst, const TextureUpdate& update) override;
         virtual bool ReadbackTexture(Texture* src, std::vector<uint8_t>& outBytes) override;
 
-        [[nodiscard]] virtual uint64_t GetLastSubmittedEpoch() const noexcept override { return m_submittedEpoch; }
-        [[nodiscard]] virtual uint64_t GetCompletedGpuEpoch() const noexcept override { return m_completedEpoch; }
+        [[nodiscard]] virtual uint64_t GetLastSubmittedEpoch() const noexcept override { return m_submittedEpoch.load(std::memory_order_acquire); }
+        [[nodiscard]] virtual uint64_t GetCompletedGpuEpoch() const noexcept override { return m_completedEpoch.load(std::memory_order_acquire); }
 
         virtual void ArmFrameCapture() override;
         virtual bool ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
@@ -252,8 +253,8 @@ namespace Zero
 
     private:
         uint32_t currentFrame = 0;
-        uint64_t m_submittedEpoch = 0;
-        uint64_t m_completedEpoch = 0;
+        std::atomic<uint64_t> m_submittedEpoch{0};
+        std::atomic<uint64_t> m_completedEpoch{0};
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
         uint64_t m_nextTextureVersion = 1;
         void initBindlessTextures();

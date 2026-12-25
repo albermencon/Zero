@@ -477,7 +477,7 @@ namespace Zero
         {
             m_SwapChainDirty = false;
             m_device.Get().waitIdle(); // Stall GPU
-            m_completedEpoch = m_submittedEpoch;
+            m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
             recreateSwapChain();
             return false;
         }
@@ -495,7 +495,7 @@ namespace Zero
         }
 
         ZERO_CORE_ASSERT(fenceResult == vk::Result::eSuccess, "failed to wait for fence");
-        m_completedEpoch = std::max(m_completedEpoch, m_frameEpochs[currentFrame]);
+        m_completedEpoch.store(std::max(m_completedEpoch.load(std::memory_order_relaxed), m_frameEpochs[currentFrame]), std::memory_order_release);
 
 #ifdef ZERO_ENABLE_PROFILING
         m_lastFrameTimings.cpuFenceWaitMs = Milliseconds(Clock::now() - frameWait).count();
@@ -507,8 +507,9 @@ namespace Zero
         m_lastFrameTimings.secondFenceWaitHit = 0;
         m_lastFrameTimings.stagingFlushCount = 0;
         m_lastFrameTimings.swapchainImageCount = static_cast<uint32_t>(m_swapchain.GetImages().size());
-        m_lastFrameTimings.gpuSlotFrameOffset = (m_frameEpochs[currentFrame] > 0 && m_submittedEpoch >= m_frameEpochs[currentFrame])
-            ? (m_submittedEpoch - m_frameEpochs[currentFrame]) : 0;
+        const uint64_t curSubmitted = m_submittedEpoch.load(std::memory_order_relaxed);
+        m_lastFrameTimings.gpuSlotFrameOffset = (m_frameEpochs[currentFrame] > 0 && curSubmitted >= m_frameEpochs[currentFrame])
+            ? (curSubmitted - m_frameEpochs[currentFrame]) : 0;
         {
             const char* modeStr = PresentModeName(m_swapchain.GetPresentMode());
             const size_t n = std::min(std::strlen(modeStr), sizeof(m_lastFrameTimings.presentModeName) - 1);
@@ -670,16 +671,17 @@ namespace Zero
                 m_device.GetGraphicsQueue().submit(submitInfo,
                     *m_syncobjects.GetInFlightFences()[currentFrame]);
                 m_depthState = m_nextDepthState;
+                const uint64_t nextEpoch = m_submittedEpoch.load(std::memory_order_relaxed) + 1;
                 for (const auto& [buffer, state] : m_nextBufferStates)
-                    m_bufferStates[buffer] = {state, m_submittedEpoch + 1, currentFrame};
+                    m_bufferStates[buffer] = {state, nextEpoch, currentFrame};
                 m_nextBufferStates.clear();
                 for (auto& [handle,state] : m_nextTextureStates) m_textureStates[handle] = state;
                 m_nextTextureStates.clear();
                 for (auto& [tex, layout] : m_nextTextureLayouts) if (tex) tex->SetLayout(layout);
                 m_nextTextureLayouts.clear();
                 if (m_recordedCapture) { m_captureBuffer.ready = true; m_captureBuffer.armed = false; }
-                ++m_submittedEpoch;
-                m_frameEpochs[currentFrame] = m_submittedEpoch;
+                m_submittedEpoch.store(nextEpoch, std::memory_order_release);
+                m_frameEpochs[currentFrame] = nextEpoch;
             }
 #ifdef ZERO_ENABLE_PROFILING
             m_gpuProfiler.MarkSubmitted(currentFrame);
@@ -695,7 +697,7 @@ namespace Zero
     void VulkanDevice::OnFinished()
     {
         m_device.Get().waitIdle();
-        m_completedEpoch = m_submittedEpoch;
+        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
     }
 
     void VulkanDevice::ArmFrameCapture()
@@ -707,7 +709,7 @@ namespace Zero
     bool VulkanDevice::ReadCapturedFrame(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight)
     {
         m_device.Get().waitIdle();
-        m_completedEpoch = m_submittedEpoch;
+        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
 
         if (!m_captureBuffer.ready || !m_captureBuffer.mapped ||
             m_captureBuffer.width == 0 || m_captureBuffer.height == 0)
@@ -1002,8 +1004,8 @@ namespace Zero
                 m_swapchain.GetFormat(),
                 m_depthFormat,
                 frame->ui,
-                m_completedEpoch,
-                m_submittedEpoch + 1
+                m_completedEpoch.load(std::memory_order_relaxed),
+                m_submittedEpoch.load(std::memory_order_relaxed) + 1
             );
         }
 
@@ -1491,7 +1493,7 @@ namespace Zero
 
         // Wait for queued GPU work so image contents are ready before copying
         m_device.Get().waitIdle();
-        m_completedEpoch = m_submittedEpoch;
+        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
 
         vk::CommandBufferAllocateInfo cmdAlloc{};
         cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
@@ -1678,12 +1680,12 @@ namespace Zero
             // A GPU barrier cannot delay this CPU write. Wait only for this
             // allocation's last submission if its frame slot is still in flight.
             const auto last = m_bufferStates.find(vkDst->GetHandle());
-            if (last != m_bufferStates.end() && last->second.epoch > m_completedEpoch)
+            if (last != m_bufferStates.end() && last->second.epoch > m_completedEpoch.load(std::memory_order_relaxed))
             {
                 const auto& fence = m_syncobjects.GetInFlightFences()[last->second.slot];
                 if (m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX) != vk::Result::eSuccess)
                     throw std::runtime_error("Failed to wait for mapped buffer users");
-                m_completedEpoch = last->second.epoch;
+                m_completedEpoch.store(last->second.epoch, std::memory_order_release);
             }
             VmaAllocationInfo allocResult{};
             vmaGetAllocationInfo(m_memoryAllocator.GetAllocator(), vkDst->GetAllocation(), &allocResult);

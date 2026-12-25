@@ -574,4 +574,14 @@ namespace Zero
     {
         return Renderer::Get().IsGpuProfilerEnabled();
     }
+
+    uint64_t RenderInterface::GetLastSubmittedEpoch() const noexcept
+    {
+        return Renderer::Get().GetLastSubmittedEpoch();
+    }
+
+    uint64_t RenderInterface::GetCompletedGpuEpoch() const noexcept
+    {
+        return Renderer::Get().GetCompletedGpuEpoch();
+    }
 }
