@@ -21,3 +21,6 @@ CMakeCache.txt
 .vscode/
 .idea/
 *.swp
+
+# Local documentation
+/docs/
