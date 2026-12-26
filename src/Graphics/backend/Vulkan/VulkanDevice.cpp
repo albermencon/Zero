@@ -225,17 +225,22 @@ namespace Zero
     {
         const auto& device = m_device.Get();
         m_bindlessCapacity = m_physicaldevice.GetMaxBindlessSampledImages();
+        const float maxSamplerAniso = m_physicaldevice.Get().getProperties().limits.maxSamplerAnisotropy;
+        const bool supportsAniso = m_physicaldevice.Get().getFeatures().samplerAnisotropy && (maxSamplerAniso >= 2.0f);
         std::array<vk::Sampler, 4> samplers{};
         for (uint32_t i = 0; i < samplers.size(); ++i)
         {
             const auto id = static_cast<SamplerId>(i);
             const bool linear = id == SamplerId::LinearClamp || id == SamplerId::LinearRepeat;
             const bool repeat = id == SamplerId::LinearRepeat || id == SamplerId::NearestRepeat;
+            const bool useAniso = (id == SamplerId::LinearRepeat) && supportsAniso;
             vk::SamplerCreateInfo info{};
             info.magFilter = info.minFilter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
             info.mipmapMode = linear ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest;
             info.addressModeU = info.addressModeV = info.addressModeW =
                 repeat ? vk::SamplerAddressMode::eRepeat : vk::SamplerAddressMode::eClampToEdge;
+            info.anisotropyEnable = useAniso ? VK_TRUE : VK_FALSE;
+            info.maxAnisotropy = useAniso ? std::min(maxSamplerAniso, 16.0f) : 1.0f;
             info.maxLod = VK_LOD_CLAMP_NONE;
             m_bindlessSamplers[i] = vk::raii::Sampler(device, info);
             samplers[i] = *m_bindlessSamplers[i];

@@ -79,6 +79,8 @@ namespace Zero
                              available.get<vk::PhysicalDeviceVulkan12Features>().descriptorBindingStorageImageUpdateAfterBind;
         featureChain.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageArrayDynamicIndexing = storage;
         features12.descriptorBindingStorageImageUpdateAfterBind = storage;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy =
+            available.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy;
         features12.runtimeDescriptorArray = VK_TRUE;
         features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         features12.drawIndirectCount = VK_TRUE;
