@@ -620,6 +620,11 @@ namespace Zero
         Renderer::Get().SetGpuProfilerEnabled(enabled);
     }
 
+    void RenderInterface::ToggleGpuProfilePipelineExpanded(uint32_t pipelineId)
+    {
+        Renderer::Get().ToggleGpuProfilePipelineExpanded(pipelineId);
+    }
+
     bool RenderInterface::IsGpuProfilerEnabled() const noexcept
     {
         return Renderer::Get().IsGpuProfilerEnabled();

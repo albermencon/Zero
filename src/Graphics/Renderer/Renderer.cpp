@@ -435,6 +435,12 @@ namespace Zero
 			m_backend->SetGpuProfilerEnabled(enabled);
 	}
 
+	void Renderer::ToggleGpuProfilePipelineExpanded(uint32_t pipelineId)
+	{
+		if (m_backend)
+			m_backend->ToggleGpuProfilePipelineExpanded(pipelineId);
+	}
+
 	bool Renderer::IsGpuProfilerEnabled() const noexcept
 	{
 #ifdef ZERO_ENABLE_PROFILING

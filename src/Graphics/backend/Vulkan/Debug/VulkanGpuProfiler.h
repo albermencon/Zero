@@ -30,6 +30,9 @@ namespace Zero
             uint16_t depth = 0;
             uint16_t startQuery = 0;
             uint16_t endQuery = 0;
+            uint16_t repeatCount = 1;
+            uint32_t pipelineId = 0xFFFFFFFFu;
+            bool expanded = false;
             bool valid = false;
         };
 
@@ -48,8 +51,18 @@ namespace Zero
         void BeginCommandBuffer(uint32_t frameIndex, vk::raii::CommandBuffer& cmd);
         void MarkSubmitted(uint32_t frameIndex);
 
-        void BeginZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd, const char* name);
+        void BeginZone(
+            uint32_t frameIndex,
+            vk::raii::CommandBuffer& cmd,
+            const char* name,
+            uint32_t pipelineId = 0xFFFFFFFFu,
+            uint16_t repeatCount = 1,
+            bool expanded = false);
+        void UpdateOpenZoneMeta(uint32_t frameIndex, uint16_t repeatCount, const char* name);
         void EndZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd);
+
+        void TogglePipelineExpanded(uint32_t pipelineId) noexcept;
+        [[nodiscard]] bool IsPipelineExpanded(uint32_t pipelineId) const noexcept;
 
         [[nodiscard]] bool IsSupported() const noexcept { return m_supported; }
 
@@ -80,6 +93,7 @@ namespace Zero
         uint64_t m_prevFrameEndTick = 0;
         uint64_t m_prevSubmitSeq = 0;
         std::atomic<uint64_t> m_gapResetVersion{0};
+        std::array<std::atomic<uint64_t>, 4> m_expandedPipelineMask{};
         uint64_t m_observedGapResetVersion = 0;
         std::atomic<bool> m_enabled{true};
         bool m_hasPrevFrameEndTick = false;

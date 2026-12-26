@@ -197,13 +197,16 @@ namespace Zero::RHI
 	static_assert(offsetof(CullPushConstants, countBufferAddress) == 112);
 	static_assert(offsetof(CullPushConstants, maxObjects) == 120);
 
-	inline constexpr uint32_t MAX_GPU_PROFILE_ZONES = 32;
+	inline constexpr uint32_t MAX_GPU_PROFILE_ZONES = 96;
 
 	struct GpuZoneTiming
 	{
 		char name[48]{};
 		float durationMs = 0.0f;
 		uint16_t depth = 0;
+		uint16_t repeatCount = 1;
+		uint32_t pipelineId = 0xFFFFFFFFu;
+		bool expanded = false;
 	};
 
 	struct FrameTimingStats

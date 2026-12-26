@@ -56,6 +56,7 @@ namespace Zero
 		[[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
 		void SetGpuProfilerEnabled(bool enabled);
 		[[nodiscard]] bool IsGpuProfilerEnabled() const noexcept;
+		void ToggleGpuProfilePipelineExpanded(uint32_t pipelineId);
 		[[nodiscard]] uint64_t GetLastSubmittedEpoch() const noexcept;
 		[[nodiscard]] uint64_t GetCompletedGpuEpoch() const noexcept;
 		void ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept;

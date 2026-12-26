@@ -109,6 +109,7 @@ namespace Zero
         virtual RHI::FrameTimingStats GetLastFrameTimings() const override { return m_lastFrameTimings; }
         virtual void SetGpuProfilerEnabled(bool enabled) override { m_gpuProfiler.SetEnabled(enabled); }
         [[nodiscard]] virtual bool IsGpuProfilerEnabled() const noexcept override { return m_gpuProfiler.IsEnabled(); }
+        virtual void ToggleGpuProfilePipelineExpanded(uint32_t pipelineId) override { m_gpuProfiler.TogglePipelineExpanded(pipelineId); }
 #endif
 
         void recreateSwapChain();
@@ -121,7 +122,7 @@ namespace Zero
             VulkanComputePipeline* pipeline = nullptr;
             vk::PipelineLayout boundDescriptorLayout{};
         };
-        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState = nullptr);
+        void executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState = nullptr, bool emitZones = true);
         void emitComputeBarrier(vk::raii::CommandBuffer& commandBuffer, RHI::ComputeBarrier barrier);
         void transition_image_layout(
             uint32_t imageIndex,

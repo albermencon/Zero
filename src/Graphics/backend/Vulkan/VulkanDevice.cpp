@@ -2158,7 +2158,7 @@ namespace Zero
         commandBuffer.pipelineBarrier2(depInfo);
     }
 
-    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState)
+    void VulkanDevice::executeComputeDispatches(vk::raii::CommandBuffer& commandBuffer, std::span<const RHI::ComputeDispatch> dispatches, const char* passPrefix, ComputeBindState* bindState, bool emitZones)
     {
         (void)passPrefix;
         if (dispatches.empty())
@@ -2202,7 +2202,7 @@ namespace Zero
 
             VulkanComputePipeline* currentPipeline = state.pipeline;
 #ifdef ZERO_ENABLE_PROFILING
-            if (pipelineId != activeZonePipelineId)
+            if (emitZones && pipelineId != activeZonePipelineId)
             {
                 activePipelineZone.reset();
                 activeZonePipelineId = pipelineId;

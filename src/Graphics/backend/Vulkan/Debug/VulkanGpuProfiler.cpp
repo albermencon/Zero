@@ -161,6 +161,9 @@ namespace Zero
                 std::memcpy(dst.name, zone.name, sizeof(dst.name));
                 dst.durationMs = durationMs;
                 dst.depth = zone.depth;
+                dst.repeatCount = zone.repeatCount;
+                dst.pipelineId = zone.pipelineId;
+                dst.expanded = zone.expanded;
             }
 
             if (std::strcmp(zone.name, "GPU::Frame") == 0)
@@ -242,7 +245,29 @@ namespace Zero
         frame.submitSeq = ++m_submitSeq;
     }
 
-    void VulkanGpuProfiler::BeginZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd, const char* name)
+    void VulkanGpuProfiler::TogglePipelineExpanded(uint32_t pipelineId) noexcept
+    {
+        if (pipelineId >= 256u)
+            return;
+        const uint64_t bit = uint64_t{1} << (pipelineId & 63u);
+        m_expandedPipelineMask[pipelineId >> 6u].fetch_xor(bit, std::memory_order_relaxed);
+    }
+
+    bool VulkanGpuProfiler::IsPipelineExpanded(uint32_t pipelineId) const noexcept
+    {
+        if (pipelineId >= 256u)
+            return false;
+        const uint64_t bit = uint64_t{1} << (pipelineId & 63u);
+        return (m_expandedPipelineMask[pipelineId >> 6u].load(std::memory_order_relaxed) & bit) != 0ULL;
+    }
+
+    void VulkanGpuProfiler::BeginZone(
+        uint32_t frameIndex,
+        vk::raii::CommandBuffer& cmd,
+        const char* name,
+        uint32_t pipelineId,
+        uint16_t repeatCount,
+        bool expanded)
     {
         if (!m_supported || !IsEnabled() || frameIndex >= MAX_FRAMES_IN_FLIGHT)
             return;
@@ -272,10 +297,32 @@ namespace Zero
         rec.depth = frame.activeRecordedDepth++;
         rec.startQuery = static_cast<uint16_t>(frame.allocatedQueryCount++);
         rec.endQuery = 0;
+        rec.repeatCount = repeatCount;
+        rec.pipelineId = pipelineId;
+        rec.expanded = expanded;
         rec.valid = false;
 
         cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *frame.queryPool, rec.startQuery);
         frame.openStack[frame.openDepth++] = zoneIdx;
+    }
+
+    void VulkanGpuProfiler::UpdateOpenZoneMeta(uint32_t frameIndex, uint16_t repeatCount, const char* name)
+    {
+        if (!m_supported || !IsEnabled() || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+            return;
+
+        FrameState& frame = m_frames[frameIndex];
+        if (!frame.recordingActive || frame.overflowDepth > 0 || frame.openDepth == 0)
+            return;
+
+        const uint16_t zoneIdx = frame.openStack[frame.openDepth - 1];
+        if (zoneIdx == INVALID_ZONE || zoneIdx >= frame.recordedZoneCount)
+            return;
+
+        ZoneRecord& rec = frame.zones[zoneIdx];
+        rec.repeatCount = repeatCount;
+        if (name && name[0] != '\0')
+            CopyZoneName(rec.name, name);
     }
 
     void VulkanGpuProfiler::EndZone(uint32_t frameIndex, vk::raii::CommandBuffer& cmd)

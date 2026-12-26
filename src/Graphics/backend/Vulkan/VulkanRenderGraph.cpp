@@ -539,9 +539,34 @@ namespace Zero
         auto& graph=frame->graph;
         uint32_t scopeIndex = 0;
         ComputeBindState computeState{};
+#ifdef ZERO_ENABLE_PROFILING
+        uint32_t coalescedPipelineId = ~0u;
+        uint16_t coalescedCount = 0;
+        const char* coalescedName = nullptr;
+        auto flushCoalescedZone = [&]() {
+            if (coalescedPipelineId == ~0u)
+                return;
+            if (gpuProfilerEnabled)
+            {
+                char label[48]{};
+                if (coalescedCount > 1)
+                    std::snprintf(label, sizeof(label), "%s (x%u)", coalescedName ? coalescedName : "Compute", static_cast<unsigned>(coalescedCount));
+                else
+                    std::snprintf(label, sizeof(label), "%s", coalescedName ? coalescedName : "Compute");
+                m_gpuProfiler.UpdateOpenZoneMeta(currentFrame, coalescedCount, label);
+                m_gpuProfiler.EndZone(currentFrame, cmd);
+            }
+            coalescedPipelineId = ~0u;
+            coalescedCount = 0;
+            coalescedName = nullptr;
+        };
+#endif
         for(auto& step:plan.steps) {
             recordGraphBarriers(cmd,step);
             if(step.rendering) {
+#ifdef ZERO_ENABLE_PROFILING
+                flushCoalescedZone();
+#endif
                 computeState = {};
                 auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true);
                 const auto& size=plan.lifetimes[step.color.resource!=Invalid ? step.color.resource : step.depth.resource];
@@ -593,14 +618,63 @@ namespace Zero
                     RHI::ComputeDispatch dispatch{}; dispatch.pipeline=c.pipeline;
                     dispatch.groupCountX=c.groups[0]; dispatch.groupCountY=c.groups[1]; dispatch.groupCountZ=c.groups[2];
                     dispatch.pushConstantSize=c.constantSize; std::memcpy(dispatch.pushConstants,c.constants.data(),c.constantSize);
-                    executeComputeDispatches(cmd,{&dispatch,1},n.name.c_str(),&computeState); break;
+#ifdef ZERO_ENABLE_PROFILING
+                    if (gpuProfilerEnabled && c.pipeline.IsValid())
+                    {
+                        const uint32_t pid = c.pipeline.GetIndex();
+                        const bool expanded = m_gpuProfiler.IsPipelineExpanded(pid);
+                        Pipeline* pBase = impl.pipelineRegistry.GetBackendResource(c.pipeline);
+                        const char* pName = (pBase && pBase->GetDebugName() && pBase->GetDebugName()[0] != '\0')
+                            ? pBase->GetDebugName() : n.name.c_str();
+                        if (!expanded)
+                        {
+                            if (coalescedPipelineId != pid)
+                            {
+                                flushCoalescedZone();
+                                coalescedPipelineId = pid;
+                                coalescedCount = 1;
+                                coalescedName = pName;
+                                m_gpuProfiler.BeginZone(currentFrame, cmd, pName, pid, 1, false);
+                            }
+                            else
+                            {
+                                ++coalescedCount;
+                            }
+                            executeComputeDispatches(cmd, {&dispatch, 1}, n.name.c_str(), &computeState, false);
+                        }
+                        else
+                        {
+                            flushCoalescedZone();
+                            char zoneLabel[48]{};
+                            std::snprintf(zoneLabel, sizeof(zoneLabel), "%s/%s", n.name.c_str(), pName);
+                            m_gpuProfiler.BeginZone(currentFrame, cmd, zoneLabel, pid, 1, true);
+                            executeComputeDispatches(cmd, {&dispatch, 1}, n.name.c_str(), &computeState, false);
+                            m_gpuProfiler.EndZone(currentFrame, cmd);
+                        }
+                    }
+                    else
+#endif
+                    {
+                        executeComputeDispatches(cmd,{&dispatch,1},n.name.c_str(),&computeState);
+                    }
+                    break;
                 }
-                case Op::FillBuffer: cmd.fillBuffer(physical[n.uses[0].value.resource].buffer->GetHandle(),0,VK_WHOLE_SIZE,c.fillValue); break;
+                case Op::FillBuffer:
+#ifdef ZERO_ENABLE_PROFILING
+                    flushCoalescedZone();
+#endif
+                    cmd.fillBuffer(physical[n.uses[0].value.resource].buffer->GetHandle(),0,VK_WHOLE_SIZE,c.fillValue); break;
                 case Op::Copy: {
+#ifdef ZERO_ENABLE_PROFILING
+                    flushCoalescedZone();
+#endif
                     auto* src=physical[n.uses[0].value.resource].buffer; auto* dst=physical[n.uses[1].value.resource].buffer;
                     cmd.copyBuffer(src->GetHandle(),dst->GetHandle(),vk::BufferCopy(0,0,src->GetSize())); break;
                 }
                 case Op::LegacyPre: {
+#ifdef ZERO_ENABLE_PROFILING
+                    flushCoalescedZone();
+#endif
                     if(frame->gpuDriven.enabled && frame->gpuDriven.countBuffer.IsValid()) {
                         auto* b=static_cast<VulkanBuffer*>(impl.bufferRegistry.GetBackendResource(frame->gpuDriven.countBuffer));
                         if(b) {
@@ -611,7 +685,11 @@ namespace Zero
                     }
                     executeComputeDispatches(cmd,frame->preComputeDispatches,"Pre",&computeState); break;
                 }
-                case Op::LegacyPost: executeComputeDispatches(cmd,frame->postComputeDispatches,"Post",&computeState); break;
+                case Op::LegacyPost:
+#ifdef ZERO_ENABLE_PROFILING
+                    flushCoalescedZone();
+#endif
+                    executeComputeDispatches(cmd,frame->postComputeDispatches,"Post",&computeState); break;
                 case Op::Capture: {
                     vk::BufferImageCopy copy{};
                     copy.imageSubresource={vk::ImageAspectFlagBits::eColor,0,0,1};
@@ -633,6 +711,7 @@ namespace Zero
             }
         }
 #ifdef ZERO_ENABLE_PROFILING
+        flushCoalescedZone();
         if (gpuProfilerEnabled)
             m_gpuProfiler.EndZone(currentFrame,cmd);
 #endif

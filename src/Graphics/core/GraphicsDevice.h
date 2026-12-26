@@ -82,6 +82,7 @@ namespace Zero
         virtual RHI::FrameTimingStats GetLastFrameTimings() const { return {}; }
         virtual void SetGpuProfilerEnabled(bool) {}
         [[nodiscard]] virtual bool IsGpuProfilerEnabled() const noexcept { return false; }
+        virtual void ToggleGpuProfilePipelineExpanded(uint32_t) {}
     };
 
 }
