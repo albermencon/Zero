@@ -7,7 +7,6 @@
 #include "Graphics/backend/Vulkan/Device/VulkanSurface.h"
 #include "Graphics/core/GraphicsCore.h"
 #include <Engine/Log.h>
-#include <Engine/Thread/Thread.h>
 
 namespace Zero 
 {
@@ -15,22 +14,18 @@ namespace Zero
         VulkanSurface* surface, Window* window, PresentModePolicy policy)
         : m_Device(device), m_PhysicalDevice(physicalDevice), m_Surface(surface), m_window(window)
 	{
-		createSwapChain(policy);
-        createImageViews();
+		const auto surfaceCapabilities = m_PhysicalDevice->Get().getSurfaceCapabilitiesKHR(*m_Surface->Get());
+		const vk::Extent2D extent = chooseSwapExtent(surfaceCapabilities);
+		createSwapChain(policy, surfaceCapabilities, extent);
+		createImageViews();
 	}
 
-    void VulkanSwapchain::recreateSwapChain(PresentModePolicy policy)
+    bool VulkanSwapchain::recreateSwapChain(PresentModePolicy policy)
     {
-        int width, height;
-        while (true)
-        {
-            std::tie(width, height) = m_window->GetFrameBufferSize();
-
-            if (width > 0 && height > 0)
-                break;
-
-            Thread::Sleep(10);
-        }
+        const auto surfaceCapabilities = m_PhysicalDevice->Get().getSurfaceCapabilitiesKHR(*m_Surface->Get());
+        const vk::Extent2D extent = chooseSwapExtent(surfaceCapabilities);
+        if (extent.width == 0 || extent.height == 0)
+            return false;
 
         m_Device->Get().waitIdle();
 
@@ -38,8 +33,9 @@ namespace Zero
         m_Swapchain = nullptr;
         m_ImageViews.clear();
 
-        createSwapChain(policy, *oldSwapchain);
+        createSwapChain(policy, surfaceCapabilities, extent, *oldSwapchain);
         createImageViews();
+        return true;
     }
 
     void VulkanSwapchain::cleanupSwapChain()
@@ -48,19 +44,13 @@ namespace Zero
         m_Swapchain = nullptr;
     }
 
-    void VulkanSwapchain::createSwapChain(PresentModePolicy policy, vk::SwapchainKHR oldSwapchain)
+    void VulkanSwapchain::createSwapChain(PresentModePolicy policy, const vk::SurfaceCapabilitiesKHR& surfaceCapabilities, vk::Extent2D extent, vk::SwapchainKHR oldSwapchain)
 	{
-        auto surfaceCapabilities = m_PhysicalDevice->Get().getSurfaceCapabilitiesKHR(*m_Surface->Get());
-
-        // temp
-        //ZERO_CORE_INFO("Surface supportedUsageFlags: {}",
-        //    vk::to_string(surfaceCapabilities.supportedUsageFlags));
-
         vk::SurfaceFormatKHR surfaceFormat = chooseSurfaceFormat(m_PhysicalDevice->Get().getSurfaceFormatsKHR(*m_Surface->Get()));
 
         m_ImageFormat = surfaceFormat.format;
         m_ColorSpace = surfaceFormat.colorSpace;
-        m_Extent = chooseSwapExtent(surfaceCapabilities);
+        m_Extent = extent;
 
         // Request triple buffering when possible
         // Ensures at least 3 images unless the surface requires more
@@ -208,12 +198,16 @@ namespace Zero
         // Otherwise, the surface allows the application to choose the swapchain extent
         // Query the current framebuffer size from the window system
         auto [width, height] = m_window->GetFrameBufferSize();
+        if (width <= 0 || height <= 0)
+        {
+            return { 0u, 0u };
+        }
 
         // Vulkan enforces limits defined in minImageExtent and MaxImageExtent
         // Clamp to valid values preventing swapchain creation failure or validation erros
         return {
-            std::clamp<uint32_t>(width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
-            std::clamp<uint32_t>(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height)
+            std::clamp<uint32_t>(static_cast<uint32_t>(width), capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
+            std::clamp<uint32_t>(static_cast<uint32_t>(height), capabilities.minImageExtent.height, capabilities.maxImageExtent.height)
         };
     }
 }

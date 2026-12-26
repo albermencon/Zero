@@ -112,7 +112,7 @@ namespace Zero
         virtual void ToggleGpuProfilePipelineExpanded(uint32_t pipelineId) override { m_gpuProfiler.TogglePipelineExpanded(pipelineId); }
 #endif
 
-        void recreateSwapChain();
+        bool recreateSwapChain();
 
         void recordCommandBuffer(uint32_t imageIndex, class FrameData* frame);
         void recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, std::span<const VkBuffer> graphSyncedBuffers = {});
@@ -289,6 +289,6 @@ namespace Zero
 #endif
     private:
         Window* m_Window;
-        bool m_SwapChainDirty = false;
+        std::atomic<bool> m_SwapChainDirty{false};
     };
 }

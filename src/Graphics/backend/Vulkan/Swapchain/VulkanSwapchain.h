@@ -20,7 +20,7 @@ namespace Zero
 			VulkanSurface* Surface, Window* window, PresentModePolicy policy);
 		~VulkanSwapchain() = default;
 
-		void recreateSwapChain(PresentModePolicy policy);
+		bool recreateSwapChain(PresentModePolicy policy);
 
 		bool canCapture() const { return m_canCapture; }
         // Getter
@@ -33,7 +33,7 @@ namespace Zero
 		vk::Extent2D GetExtent() const { return m_Extent; };
 
 	private:
-		void createSwapChain(PresentModePolicy policy, vk::SwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+		void createSwapChain(PresentModePolicy policy, const vk::SurfaceCapabilitiesKHR& surfaceCapabilities, vk::Extent2D extent, vk::SwapchainKHR oldSwapchain = VK_NULL_HANDLE);
 
 		void createImageViews();
 		void cleanupSwapChain();

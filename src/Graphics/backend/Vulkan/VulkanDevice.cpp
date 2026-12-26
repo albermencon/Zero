@@ -476,7 +476,7 @@ namespace Zero
         if (result == vk::Result::eErrorOutOfDateKHR ||
             result == vk::Result::eSuboptimalKHR)
         {
-            m_SwapChainDirty = true; // will be recreated in the next BeginFrame call
+            m_SwapChainDirty.store(true, std::memory_order_release);
         }
 
         currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
@@ -489,15 +489,14 @@ namespace Zero
         if (m_currentPolicy != requestedPolicy)
         {
             m_currentPolicy = requestedPolicy;
-            m_SwapChainDirty = true;
+            m_SwapChainDirty.store(true, std::memory_order_release);
         }
 
-        if (m_SwapChainDirty)
+        if (m_SwapChainDirty.load(std::memory_order_acquire) &&
+            m_SwapChainDirty.exchange(false, std::memory_order_acq_rel))
         {
-            m_SwapChainDirty = false;
-            m_device.Get().waitIdle(); // Stall GPU
-            m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
-            recreateSwapChain();
+            if (!recreateSwapChain())
+                m_SwapChainDirty.store(true, std::memory_order_release);
             return false;
         }
 
@@ -562,7 +561,7 @@ namespace Zero
 
         if (result == vk::Result::eErrorOutOfDateKHR)
         {
-            m_SwapChainDirty = true;
+            m_SwapChainDirty.store(true, std::memory_order_release);
             return false;
         }
 
@@ -791,12 +790,14 @@ namespace Zero
 
     void VulkanDevice::OnRenderSurfaceResize()
     {
-        m_SwapChainDirty = true;
+        m_SwapChainDirty.store(true, std::memory_order_release);
     }
 
-    void VulkanDevice::recreateSwapChain()
+    bool VulkanDevice::recreateSwapChain()
     {
-        m_swapchain.recreateSwapChain(m_currentPolicy);
+        if (!m_swapchain.recreateSwapChain(m_currentPolicy))
+            return false;
+        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
         m_syncobjects.recreateSyncObjects();
         destroyDepthResources();
         createDepthResources();
@@ -810,6 +811,7 @@ namespace Zero
             ImGui_ImplVulkan_SetMinImageCount(std::max(2u, swapchainImageCount));
         }
 #endif
+        return true;
     }
 
     void VulkanDevice::recordDrawList(vk::raii::CommandBuffer& commandBuffer, FrameData* frame,
@@ -2283,6 +2285,12 @@ namespace Zero
     {
         m_depthFormat = vk::Format::eD32Sfloat;
         const vk::Extent2D extent = m_swapchain.GetExtent();
+        if (extent.width == 0 || extent.height == 0)
+        {
+            m_depthSampleable = false;
+            m_depthState = {};
+            return;
+        }
 
         VkImageCreateInfo imageInfo{};
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -2315,7 +2323,13 @@ namespace Zero
             &m_depthAllocation,
             nullptr
         );
-        ZERO_CORE_ASSERT(res == VK_SUCCESS, "Failed to create depth image!");
+        if (res != VK_SUCCESS || m_depthImage == VK_NULL_HANDLE)
+        {
+            ZERO_CORE_ERROR("Failed to create depth image (VkResult={})", static_cast<int>(res));
+            m_depthSampleable = false;
+            m_depthState = {};
+            return;
+        }
 
         vk::ImageViewCreateInfo viewInfo{};
         viewInfo.image = m_depthImage;
