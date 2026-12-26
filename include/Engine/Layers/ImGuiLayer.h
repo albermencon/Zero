@@ -4,7 +4,7 @@
 
 namespace Zero
 {
-    class FrameData;
+    struct FrameData;
 
     class ZERO_API ImGuiLayer : public Layer
     {

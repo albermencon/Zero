@@ -5,7 +5,7 @@
 
 namespace Zero
 {
-    class FrameData;
+    struct FrameData;
     class UIBuilder;
 
     class ZERO_API Layer
