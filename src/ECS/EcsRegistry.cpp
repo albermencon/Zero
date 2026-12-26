@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <Engine/Ecs/EcsRegistry.h>
 #include <Engine/Ecs/CachedView.h>
 #include "EntityAllocator.h"
@@ -30,6 +31,10 @@ namespace Zero
 
             if (s_tokens[id] != nullptr && s_tokens[id] != typeToken)
             {
+                if (s_names[id] && typeName && std::strcmp(s_names[id], typeName) == 0)
+                {
+                    return s_tokens[id];
+                }
                 std::fprintf(stderr,
                     "ECS Error: Duplicate Component ID %u claimed by '%s' (already claimed by '%s')\n",
                     id,
