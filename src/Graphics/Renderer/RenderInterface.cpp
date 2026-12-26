@@ -27,6 +27,9 @@ namespace Zero
                 return 4;
             case PixelFormat::R8_UNorm:
                 return 1;
+            case PixelFormat::RG8_UNorm:
+            case PixelFormat::R16_Float:
+                return 2;
             case PixelFormat::RGBA8_UNorm:
             case PixelFormat::RGBA8_UNorm_sRGB:
             case PixelFormat::BGRA8_UNorm:
