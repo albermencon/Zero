@@ -118,11 +118,19 @@ namespace Zero
         m_ImageViews.clear();
         m_ImageViews.reserve(m_Images.size());
 
+        vk::ImageUsageFlags viewUsage = vk::ImageUsageFlagBits::eColorAttachment;
+        if (m_canCapture)
+            viewUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+
         for (size_t i = 0; i < m_Images.size(); ++i)
         {
+            vk::ImageViewUsageCreateInfo usageInfo{};
+            usageInfo.setUsage(viewUsage);
+
             vk::ImageViewCreateInfo createInfo{};
 
             createInfo
+                .setPNext(&usageInfo)
                 .setImage(m_Images[i])
                 .setViewType(vk::ImageViewType::e2D)
                 .setFormat(m_ImageFormat)
