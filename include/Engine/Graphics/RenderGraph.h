@@ -2,9 +2,11 @@
 
 #include <Engine/Graphics/RHITypes.h>
 #include <array>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -122,6 +124,31 @@ namespace Zero::RG
         Image importTexture(TextureHandle handle, Format format = Format::RGBA16F, Extent extent = {}, bool initialized = true);
         Buffer importBuffer(BufferHandle handle, uint64_t bytes = 0, bool initialized = true);
         Pass add(std::string_view name, Command command, bool sideEffect = false);
+        template <typename T>
+        static void setConstants(Command& cmd, const T& constants) noexcept {
+            static_assert(std::is_trivially_copyable_v<T>);
+            static_assert(sizeof(T) <= sizeof(Command::constants));
+            cmd.constantSize = static_cast<uint32_t>(sizeof(T));
+            std::memcpy(cmd.constants.data(), &constants, sizeof(T));
+        }
+        template <typename T>
+        static Command makeDispatch(PipelineHandle pipeline, const T& constants,
+                                    std::array<uint32_t, 3> localSize = {8, 8, 1}) noexcept {
+            Command cmd{};
+            cmd.op = Op::Dispatch;
+            cmd.pipeline = pipeline;
+            cmd.localSize = localSize;
+            setConstants(cmd, constants);
+            return cmd;
+        }
+        template <typename T>
+        static Command makeFullscreen(PipelineHandle pipeline, const T& constants) noexcept {
+            Command cmd{};
+            cmd.op = Op::FullscreenTriangle;
+            cmd.pipeline = pipeline;
+            setConstants(cmd, constants);
+            return cmd;
+        }
         Pass passAt(uint32_t index) const { return {generation_, index}; }
         void after(Pass pass, Pass predecessor);
         void read(Pass pass, Image value, Access access, Stage stage = Stage::Fixed);

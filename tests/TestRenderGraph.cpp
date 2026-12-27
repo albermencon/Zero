@@ -1,6 +1,7 @@
 #include <doctest.h>
 #include <Engine/Graphics/FrameData.h>
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 using namespace Zero::RG;
@@ -862,4 +863,91 @@ TEST_CASE("RenderGraph - repeated compile reuses scratch buffers identically acr
         REQUIRE_MESSAGE(bool(a), a.error);
         checkPlansIdentical(movedAssigned, a, fresh, b);
     }
+}
+
+TEST_CASE("RenderGraph - typed push constant command helpers") {
+    struct DispatchParams {
+        uint32_t dstIndex;
+        uint32_t width;
+        float scale;
+    };
+    struct FullscreenParams {
+        float exposure;
+        float gamma;
+    };
+    struct SmallParams {
+        uint32_t mode;
+    };
+
+    const DispatchParams dp{.dstIndex = 42u, .width = 1280u, .scale = 0.5f};
+    const Command dDefault = Graph::makeDispatch({11}, dp);
+    CHECK(dDefault.op == Op::Dispatch);
+    CHECK(dDefault.pipeline == Zero::PipelineHandle{11});
+    CHECK(dDefault.localSize == std::array<uint32_t, 3>{8, 8, 1});
+    CHECK(dDefault.constantSize == sizeof(DispatchParams));
+    DispatchParams dpOut{};
+    std::memcpy(&dpOut, dDefault.constants.data(), sizeof(dpOut));
+    CHECK(dpOut.dstIndex == dp.dstIndex);
+    CHECK(dpOut.width == dp.width);
+    CHECK(dpOut.scale == dp.scale);
+    for (size_t i = sizeof(DispatchParams); i < dDefault.constants.size(); ++i)
+        CHECK(dDefault.constants[i] == 0u);
+
+    const Command dCustom = Graph::makeDispatch({12}, dp, {16, 4, 2});
+    CHECK(dCustom.op == Op::Dispatch);
+    CHECK(dCustom.pipeline == Zero::PipelineHandle{12});
+    CHECK(dCustom.localSize == std::array<uint32_t, 3>{16, 4, 2});
+    CHECK(dCustom.constantSize == sizeof(DispatchParams));
+
+    const FullscreenParams fp{.exposure = 1.25f, .gamma = 2.2f};
+    const Command fs = Graph::makeFullscreen({21}, fp);
+    CHECK(fs.op == Op::FullscreenTriangle);
+    CHECK(fs.pipeline == Zero::PipelineHandle{21});
+    CHECK(fs.localSize == std::array<uint32_t, 3>{1, 1, 1});
+    CHECK(fs.constantSize == sizeof(FullscreenParams));
+    FullscreenParams fpOut{};
+    std::memcpy(&fpOut, fs.constants.data(), sizeof(fpOut));
+    CHECK(fpOut.exposure == fp.exposure);
+    CHECK(fpOut.gamma == fp.gamma);
+    for (size_t i = sizeof(FullscreenParams); i < fs.constants.size(); ++i)
+        CHECK(fs.constants[i] == 0u);
+
+    Command updated = dDefault;
+    const SmallParams sp{.mode = 7u};
+    Graph::setConstants(updated, sp);
+    CHECK(updated.constantSize == sizeof(SmallParams));
+    SmallParams spOut{};
+    std::memcpy(&spOut, updated.constants.data(), sizeof(spOut));
+    CHECK(spOut.mode == sp.mode);
+    std::array<uint8_t, sizeof(DispatchParams)> prevBytes{};
+    std::memcpy(prevBytes.data(), &dp, sizeof(dp));
+    for (size_t i = sizeof(SmallParams); i < sizeof(DispatchParams); ++i)
+        CHECK(updated.constants[i] == prevBytes[i]);
+
+    std::array<uint8_t, sizeof(Command::constants)> full{};
+    for (size_t i = 0; i < full.size(); ++i)
+        full[i] = static_cast<uint8_t>(i);
+    const Command fullCmd = Graph::makeDispatch({31}, full);
+    CHECK(fullCmd.constantSize == full.size());
+    CHECK(fullCmd.constants == full);
+
+    Graph g;
+    auto color = g.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+    auto work = g.image("Work", {.extent = {.divisor = 2}});
+    auto dispatch = g.add("Compute", Graph::makeDispatch({11}, dp));
+    work = g.write(dispatch, work, Access::StorageWrite, Load::Discard, Stage::Compute);
+    g.patch(dispatch, work, Binding::StorageIndex, 0, Stage::Compute);
+    g.dispatchCovering(dispatch, work, {8, 8, 1});
+
+    auto composite = g.add("Composite", Graph::makeFullscreen({21}, fp));
+    g.read(composite, work, Access::Sample, Stage::Fragment);
+    color = g.write(composite, color, Access::Color, Load::Clear);
+    g.present(color);
+
+    const auto plan = g.compile(128, 64);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+    CHECK(g.nodes()[dispatch.index].command.op == Op::Dispatch);
+    CHECK(g.nodes()[dispatch.index].command.constantSize == sizeof(DispatchParams));
+    CHECK(g.nodes()[composite.index].command.op == Op::FullscreenTriangle);
+    CHECK(g.nodes()[composite.index].command.constantSize == sizeof(FullscreenParams));
 }
