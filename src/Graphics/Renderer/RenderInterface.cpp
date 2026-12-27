@@ -217,13 +217,18 @@ namespace Zero
     {
         auto& impl = RenderInterfaceImpl::Get();
         constexpr uint32_t kMaxDimension = 16384;
+        constexpr uint32_t kMaxDimension3D = 2048;
         constexpr uint32_t kMaxArrayLayers = 2048;
 
         const uint32_t bpp = GetSupportedColorBpp(desc.format);
-        if (desc.type != ImageType::Image2D ||
-            desc.width == 0 || desc.height == 0 ||
-            desc.width > kMaxDimension || desc.height > kMaxDimension ||
-            desc.depth != 1 ||
+        const bool is2D = (desc.type == ImageType::Image2D);
+        const bool is3D = (desc.type == ImageType::Image3D);
+        const bool validDims = is2D
+            ? (desc.width > 0 && desc.height > 0 && desc.width <= kMaxDimension && desc.height <= kMaxDimension && desc.depth == 1)
+            : (is3D && desc.width > 0 && desc.height > 0 && desc.depth > 0 &&
+               desc.width <= kMaxDimension3D && desc.height <= kMaxDimension3D && desc.depth <= kMaxDimension3D &&
+               desc.arrayLayers == 1 && !desc.isArray && !desc.isCubeCompatible && !hasUsage(desc.usage, ImageUsage::Storage));
+        if (!validDims ||
             desc.arrayLayers == 0 || desc.arrayLayers > kMaxArrayLayers ||
             desc.samples != SampleCount::Count1 ||
             (desc.isCubeCompatible && (desc.width != desc.height || desc.arrayLayers != 6 || desc.isArray || hasUsage(desc.usage, ImageUsage::Storage))) ||
@@ -231,18 +236,20 @@ namespace Zero
             !hasUsage(desc.usage, ImageUsage::Sampled) ||
             bpp == 0)
         {
-            ZERO_CORE_ERROR("RenderInterface::CreateTexture rejected unsupported ImageDesc ({}x{}x{}, format={})",
-                            desc.width, desc.height, desc.arrayLayers, static_cast<uint32_t>(desc.format));
+            ZERO_CORE_ERROR("RenderInterface::CreateTexture rejected unsupported ImageDesc ({}x{}x{}, layers={}, format={})",
+                            desc.width, desc.height, desc.depth, desc.arrayLayers, static_cast<uint32_t>(desc.format));
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return TextureHandle{ 0 };
         }
 
-        const uint32_t maxMips = std::bit_width(std::max(desc.width, desc.height));
+        const uint32_t maxExtent = is3D ? std::max({ desc.width, desc.height, desc.depth }) : std::max(desc.width, desc.height);
+        const uint32_t maxMips = std::bit_width(maxExtent);
         const uint32_t resolvedMipLevels = desc.mipLevels == 0 ? maxMips : std::min(desc.mipLevels, maxMips);
 
-        const uint64_t pixelCount = static_cast<uint64_t>(desc.width) * static_cast<uint64_t>(desc.height);
-        if (pixelCount > (std::numeric_limits<uint64_t>::max() / desc.arrayLayers) ||
-            (pixelCount * desc.arrayLayers) > (std::numeric_limits<uint64_t>::max() / bpp))
+        const uint64_t slicePixels = static_cast<uint64_t>(desc.width) * static_cast<uint64_t>(desc.height);
+        const uint64_t sliceCount = is3D ? static_cast<uint64_t>(desc.depth) : static_cast<uint64_t>(desc.arrayLayers);
+        if (slicePixels > (std::numeric_limits<uint64_t>::max() / sliceCount) ||
+            (slicePixels * sliceCount) > (std::numeric_limits<uint64_t>::max() / bpp))
         {
             ZERO_CORE_ERROR("RenderInterface::CreateTexture size overflow");
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
@@ -276,6 +283,7 @@ namespace Zero
         auto& meta = impl.textureMeta[idx];
         meta.width = desc.width;
         meta.height = desc.height;
+        meta.depth = desc.depth;
         meta.mipLevels.store(resolvedMipLevels, std::memory_order_release);
         meta.arrayLayers = desc.arrayLayers;
         meta.format = desc.format;
@@ -293,7 +301,7 @@ namespace Zero
     {
         auto& impl = RenderInterfaceImpl::Get();
         if (!handle.IsValid() || !update.data || update.dataSize == 0 ||
-            update.width == 0 || update.height == 0)
+            update.width == 0 || update.height == 0 || update.depth == 0)
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture invalid parameters");
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
@@ -343,12 +351,15 @@ namespace Zero
 
         const uint32_t mipWidth = std::max(1u, meta.width >> update.mipLevel);
         const uint32_t mipHeight = std::max(1u, meta.height >> update.mipLevel);
-        if (update.dstX > mipWidth || update.dstY > mipHeight ||
+        const uint32_t mipDepth = std::max(1u, meta.depth >> update.mipLevel);
+        if (update.dstX > mipWidth || update.dstY > mipHeight || update.dstZ > mipDepth ||
             update.width > mipWidth - update.dstX ||
-            update.height > mipHeight - update.dstY)
+            update.height > mipHeight - update.dstY ||
+            update.depth > mipDepth - update.dstZ)
         {
-            ZERO_CORE_ERROR("RenderInterface::UpdateTexture rect out of bounds ({},{} {}x{} in mip {} {}x{})",
-                            update.dstX, update.dstY, update.width, update.height, update.mipLevel, mipWidth, mipHeight);
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture box out of bounds ({},{},{} {}x{}x{} in mip {} {}x{}x{})",
+                            update.dstX, update.dstY, update.dstZ, update.width, update.height, update.depth,
+                            update.mipLevel, mipWidth, mipHeight, mipDepth);
             impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -376,9 +387,28 @@ namespace Zero
             return;
         }
 
-        const uint64_t requiredInputBytes = update.height > 1
+        const uint64_t lastSliceBytes = update.height > 1
             ? (static_cast<uint64_t>(update.height - 1) * stride + rowBytes)
             : rowBytes;
+        uint64_t srcSliceBytes = 0;
+        uint64_t requiredInputBytes = lastSliceBytes;
+        if (update.depth > 1)
+        {
+            if (stride > (std::numeric_limits<uint64_t>::max() / update.height))
+            {
+                ZERO_CORE_ERROR("RenderInterface::UpdateTexture slice stride overflow");
+                impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            srcSliceBytes = stride * update.height;
+            if (static_cast<uint64_t>(update.depth - 1) > (std::numeric_limits<uint64_t>::max() - lastSliceBytes) / srcSliceBytes)
+            {
+                ZERO_CORE_ERROR("RenderInterface::UpdateTexture byte size overflow");
+                impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            requiredInputBytes = static_cast<uint64_t>(update.depth - 1) * srcSliceBytes + lastSliceBytes;
+        }
         if (update.dataSize < requiredInputBytes)
         {
             ZERO_CORE_ERROR("RenderInterface::UpdateTexture insufficient dataSize {} < required {}", update.dataSize, requiredInputBytes);
@@ -386,7 +416,14 @@ namespace Zero
             return;
         }
 
-        const uint64_t packedBytes = rowBytes * update.height;
+        const uint64_t packedSliceBytes = rowBytes * update.height;
+        if (packedSliceBytes > (std::numeric_limits<uint64_t>::max() / update.depth))
+        {
+            ZERO_CORE_ERROR("RenderInterface::UpdateTexture packed byte size overflow");
+            impl.failedTextureRequests.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const uint64_t packedBytes = packedSliceBytes * update.depth;
         TextureOpRequest req{};
         req.type = TextureOpRequest::Type::Update;
         req.handle = handle;
@@ -394,8 +431,10 @@ namespace Zero
         req.arrayLayer = update.arrayLayer;
         req.dstX = update.dstX;
         req.dstY = update.dstY;
+        req.dstZ = update.dstZ;
         req.width = update.width;
         req.height = update.height;
+        req.depth = update.depth;
         req.data.resize(static_cast<size_t>(packedBytes));
 
         const uint8_t* srcPtr = static_cast<const uint8_t*>(update.data);
@@ -405,11 +444,16 @@ namespace Zero
         }
         else
         {
-            for (uint32_t row = 0; row < update.height; ++row)
+            for (uint32_t z = 0; z < update.depth; ++z)
             {
-                std::memcpy(req.data.data() + static_cast<size_t>(row) * rowBytes,
-                            srcPtr + static_cast<size_t>(row) * stride,
-                            static_cast<size_t>(rowBytes));
+                uint8_t* dstSlice = req.data.data() + static_cast<size_t>(z) * packedSliceBytes;
+                const uint8_t* srcSlice = srcPtr + static_cast<size_t>(z) * srcSliceBytes;
+                for (uint32_t row = 0; row < update.height; ++row)
+                {
+                    std::memcpy(dstSlice + static_cast<size_t>(row) * rowBytes,
+                                srcSlice + static_cast<size_t>(row) * stride,
+                                static_cast<size_t>(rowBytes));
+                }
             }
         }
 
@@ -594,6 +638,7 @@ namespace Zero
         stats.fallbackCount = impl.rgFallbackCount.load(std::memory_order_relaxed);
         stats.transientStoragePerSlot = impl.rgTransientStoragePerSlot.load(std::memory_order_relaxed);
         stats.persistentStorageCapacity = impl.rgPersistentStorageCapacity.load(std::memory_order_relaxed);
+        stats.persistentStorageUsed = impl.rgPersistentStorageUsed.load(std::memory_order_relaxed);
         stats.transientImageAllocations = impl.rgTransientImageAllocations.load(std::memory_order_relaxed);
         return stats;
     }

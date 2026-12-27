@@ -44,6 +44,20 @@ import vulkan_hpp;
 
 namespace Zero
 {
+    namespace
+    {
+        constexpr uint64_t kFrameFenceTimeoutNs = 500'000'000ULL;
+        constexpr uint64_t kTransferFenceTimeoutNs = 2'000'000'000ULL;
+
+        void StorePersistentStorageUsed(size_t freeCount) noexcept
+        {
+            auto& stats = RenderInterfaceImpl::Get();
+            const uint32_t cap = stats.rgPersistentStorageCapacity.load(std::memory_order_relaxed);
+            const uint32_t freeSlots = static_cast<uint32_t>(freeCount);
+            stats.rgPersistentStorageUsed.store(cap >= freeSlots ? (cap - freeSlots) : 0u, std::memory_order_relaxed);
+        }
+    }
+
 #ifdef ZERO_ENABLE_PROFILING
     namespace
     {
@@ -248,8 +262,8 @@ namespace Zero
 
         constexpr auto stages = vk::ShaderStageFlagBits::eAll;
         const uint32_t storageCapacity = m_physicaldevice.GetStorageCapacity();
-        std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
-        std::array<vk::DescriptorBindingFlags, 5> flags{};
+        std::array<vk::DescriptorSetLayoutBinding, 6> bindings{};
+        std::array<vk::DescriptorBindingFlags, 6> flags{};
         uint32_t bindingCount = 0;
 
         constexpr auto images = vk::DescriptorBindingFlagBits::ePartiallyBound |
@@ -268,6 +282,8 @@ namespace Zero
         }
         bindings[bindingCount] = { 4, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages };
         flags[bindingCount++] = images;
+        bindings[bindingCount] = { 5, vk::DescriptorType::eSampledImage, m_bindlessCapacity, stages };
+        flags[bindingCount++] = images;
 
         vk::DescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{ bindingCount, flags.data() };
         vk::DescriptorSetLayoutCreateInfo layoutInfo{
@@ -275,7 +291,7 @@ namespace Zero
         m_bindlessSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
 
         const vk::DescriptorPoolSize sizes[] = {
-            { vk::DescriptorType::eSampledImage, 3 * m_bindlessCapacity },
+            { vk::DescriptorType::eSampledImage, 4 * m_bindlessCapacity },
             { vk::DescriptorType::eSampler, 4 },
             { vk::DescriptorType::eStorageImage, storageCapacity }
         };
@@ -297,6 +313,7 @@ namespace Zero
         auto& stats = RenderInterfaceImpl::Get();
         stats.rgTransientStoragePerSlot.store(m_transientStoragePerSlot, std::memory_order_relaxed);
         stats.rgPersistentStorageCapacity.store(totalStorage - persistentStart, std::memory_order_relaxed);
+        stats.rgPersistentStorageUsed.store(0u, std::memory_order_relaxed);
         for (uint32_t s = totalStorage; s > persistentStart; --s)
             m_freePersistentStorageSlots.push_back(s - 1u);
     }
@@ -339,6 +356,7 @@ namespace Zero
                     }
                     m_device.Get().updateDescriptorSets(writes, nullptr);
                     m_persistentStorageSlots[tex] = std::move(slots);
+                    StorePersistentStorageUsed(m_freePersistentStorageSlots.size());
                 }
                 else
                 {
@@ -352,6 +370,7 @@ namespace Zero
                 const uint32_t storageSlot = m_freePersistentStorageSlots.back();
                 m_freePersistentStorageSlots.pop_back();
                 m_persistentStorageSlots[tex] = { storageSlot };
+                StorePersistentStorageUsed(m_freePersistentStorageSlots.size());
                 vk::WriteDescriptorSet writes[] = {
                     sampleWrite,
                     { *m_bindlessDescriptorSet, 3, storageSlot, 1, vk::DescriptorType::eStorageImage, &image }
@@ -371,6 +390,7 @@ namespace Zero
         {
         case ImageViewType::View2DArray: binding = 1u; break;
         case ImageViewType::ViewCube:    binding = 4u; break;
+        case ImageViewType::View3D:      binding = 5u; break;
         default:                         binding = 0u; break;
         }
         vk::DescriptorImageInfo image{ nullptr, tex->GetImageView(), vk::ImageLayout::eShaderReadOnlyOptimal };
@@ -515,10 +535,16 @@ namespace Zero
         vk::Result fenceResult = vk::Result::eSuccess;
         {
             ZERO_PROFILE_SCOPE("WaitForFence");
-            fenceResult = m_device.Get().waitForFences(*m_syncobjects.GetInFlightFences()[currentFrame], vk::True, UINT64_MAX);
+            fenceResult = m_device.Get().waitForFences(*m_syncobjects.GetInFlightFences()[currentFrame], vk::True, kFrameFenceTimeoutNs);
         }
 
-        ZERO_CORE_ASSERT(fenceResult == vk::Result::eSuccess, "failed to wait for fence");
+        if (fenceResult != vk::Result::eSuccess)
+        {
+            ZERO_CORE_ERROR("VulkanDevice::BeginFrame waitForFences failed (VkResult={})", static_cast<int>(fenceResult));
+            if (fenceResult != vk::Result::eTimeout)
+                m_SwapChainDirty.store(true, std::memory_order_release);
+            return false;
+        }
         m_completedEpoch.store(std::max(m_completedEpoch.load(std::memory_order_relaxed), m_frameEpochs[currentFrame]), std::memory_order_release);
 
 #ifdef ZERO_ENABLE_PROFILING
@@ -557,12 +583,18 @@ namespace Zero
 #ifdef ZERO_ENABLE_PROFILING
             const auto acquireStart = Clock::now();
 #endif
-            auto acquired = m_swapchain.Get().acquireNextImage(UINT64_MAX, *m_syncobjects.GetImageAvailableSemaphores()[currentFrame], nullptr);
+            auto acquired = m_swapchain.Get().acquireNextImage(kFrameFenceTimeoutNs, *m_syncobjects.GetImageAvailableSemaphores()[currentFrame], nullptr);
 #ifdef ZERO_ENABLE_PROFILING
             m_lastFrameTimings.cpuAcquireImageMs = Milliseconds(Clock::now() - acquireStart).count();
 #endif
             result = acquired.result;
             imageIndex = acquired.value;
+        }
+
+        if (result == vk::Result::eTimeout)
+        {
+            ZERO_CORE_ERROR("VulkanDevice::BeginFrame acquireNextImage timed out ({} ms)", kFrameFenceTimeoutNs / 1'000'000ULL);
+            return false;
         }
 
         if (result == vk::Result::eErrorOutOfDateKHR)
@@ -573,8 +605,8 @@ namespace Zero
 
         if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR)
         {
-            ZERO_CORE_WARN("Failed to acquire swap chain image");
-            currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT; // avanza
+            ZERO_CORE_ERROR("VulkanDevice::BeginFrame acquireNextImage failed (VkResult={})", static_cast<int>(result));
+            currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
             return false;
         }
 
@@ -697,10 +729,16 @@ namespace Zero
                                 const auto imageWait = Clock::now();
                                 m_lastFrameTimings.secondFenceWaitHit = 1;
 #endif
-                                (void)m_device.Get().waitForFences(imgFence, vk::True, UINT64_MAX);
+                                const vk::Result imgWaitResult = m_device.Get().waitForFences(imgFence, vk::True, kFrameFenceTimeoutNs);
 #ifdef ZERO_ENABLE_PROFILING
                                 m_lastFrameTimings.cpuImageFenceWaitMs = Milliseconds(Clock::now() - imageWait).count();
 #endif
+                                if (imgWaitResult != vk::Result::eSuccess)
+                                {
+                                    ZERO_CORE_ERROR("VulkanDevice::RenderFrame waitForFences (swapchain image) failed (VkResult={})",
+                                                    static_cast<int>(imgWaitResult));
+                                    return;
+                                }
                                 m_completedEpoch.store(std::max(completed, imgEpoch), std::memory_order_release);
                             }
                             break;
@@ -1310,11 +1348,16 @@ namespace Zero
 
     Texture* VulkanDevice::CreateTexture(const ImageDesc& desc)
     {
-        const uint32_t maxLayers = m_physicaldevice.Get().getProperties().limits.maxImageArrayLayers;
-        if (desc.type != ImageType::Image2D ||
-            desc.width == 0 || desc.height == 0 ||
-            desc.depth != 1 ||
-            desc.arrayLayers == 0 || desc.arrayLayers > maxLayers ||
+        const auto& limits = m_physicaldevice.Get().getProperties().limits;
+        const bool is2D = (desc.type == ImageType::Image2D);
+        const bool is3D = (desc.type == ImageType::Image3D);
+        const bool validDims = is2D
+            ? (desc.width > 0 && desc.height > 0 && desc.width <= limits.maxImageDimension2D && desc.height <= limits.maxImageDimension2D &&
+               desc.depth == 1 && desc.arrayLayers > 0 && desc.arrayLayers <= limits.maxImageArrayLayers)
+            : (is3D && desc.width > 0 && desc.height > 0 && desc.depth > 0 &&
+               desc.width <= limits.maxImageDimension3D && desc.height <= limits.maxImageDimension3D && desc.depth <= limits.maxImageDimension3D &&
+               desc.arrayLayers == 1 && !desc.isArray && !desc.isCubeCompatible && !hasUsage(desc.usage, ImageUsage::Storage));
+        if (!validDims ||
             desc.samples != SampleCount::Count1 ||
             (desc.isCubeCompatible && (desc.width != desc.height || desc.arrayLayers != 6 || desc.isArray || hasUsage(desc.usage, ImageUsage::Storage))) ||
             desc.isDepthFormat() || !hasUsage(desc.usage, ImageUsage::Sampled))
@@ -1323,7 +1366,8 @@ namespace Zero
             return nullptr;
         }
 
-        const uint32_t maxMips = std::bit_width(std::max(desc.width, desc.height));
+        const uint32_t maxExtent = is3D ? std::max({ desc.width, desc.height, desc.depth }) : std::max(desc.width, desc.height);
+        const uint32_t maxMips = std::bit_width(maxExtent);
         const uint32_t mipCount = desc.mipLevels == 0 ? maxMips : std::min(desc.mipLevels, maxMips);
         ImageDesc resolvedDesc = desc;
         resolvedDesc.mipLevels = mipCount;
@@ -1348,10 +1392,10 @@ namespace Zero
         VkImageCreateInfo imageInfo{};
         imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         imageInfo.flags = desc.isCubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.imageType = is3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         imageInfo.extent.width = desc.width;
         imageInfo.extent.height = desc.height;
-        imageInfo.extent.depth = 1;
+        imageInfo.extent.depth = is3D ? desc.depth : 1;
         imageInfo.mipLevels = mipCount;
         imageInfo.arrayLayers = desc.arrayLayers;
         imageInfo.format = static_cast<VkFormat>(vkFormat);
@@ -1380,11 +1424,13 @@ namespace Zero
             return nullptr;
         }
 
-        const vk::ImageViewType viewType = desc.isCubeCompatible
-            ? vk::ImageViewType::eCube
-            : ((desc.isArray || desc.arrayLayers > 1)
-                ? vk::ImageViewType::e2DArray
-                : vk::ImageViewType::e2D);
+        const vk::ImageViewType viewType = is3D
+            ? vk::ImageViewType::e3D
+            : (desc.isCubeCompatible
+                ? vk::ImageViewType::eCube
+                : ((desc.isArray || desc.arrayLayers > 1)
+                    ? vk::ImageViewType::e2DArray
+                    : vk::ImageViewType::e2D));
 
         vk::raii::ImageView imageView{ nullptr };
         std::vector<vk::raii::ImageView> mipStorageViews;
@@ -1471,6 +1517,7 @@ namespace Zero
             for (uint32_t slot : it->second)
                 m_freePersistentStorageSlots.push_back(slot);
             m_persistentStorageSlots.erase(it);
+            StorePersistentStorageUsed(m_freePersistentStorageSlots.size());
         }
         m_pendingImageUploads.erase(
             std::remove_if(m_pendingImageUploads.begin(), m_pendingImageUploads.end(),
@@ -1482,7 +1529,7 @@ namespace Zero
 
     bool VulkanDevice::UpdateTexture(Texture* dst, const TextureUpdate& update)
     {
-        if (!dst || !update.data || update.dataSize == 0 || update.width == 0 || update.height == 0)
+        if (!dst || !update.data || update.dataSize == 0 || update.width == 0 || update.height == 0 || update.depth == 0)
             return false;
 
         VulkanTexture* vkTex = static_cast<VulkanTexture*>(dst);
@@ -1490,9 +1537,11 @@ namespace Zero
             return false;
         const uint32_t mipWidth = std::max(1u, vkTex->GetWidth() >> update.mipLevel);
         const uint32_t mipHeight = std::max(1u, vkTex->GetHeight() >> update.mipLevel);
-        if (update.dstX > mipWidth || update.dstY > mipHeight ||
+        const uint32_t mipDepth = std::max(1u, vkTex->GetDepth() >> update.mipLevel);
+        if (update.dstX > mipWidth || update.dstY > mipHeight || update.dstZ > mipDepth ||
             update.width > mipWidth - update.dstX ||
-            update.height > mipHeight - update.dstY)
+            update.height > mipHeight - update.dstY ||
+            update.depth > mipDepth - update.dstZ)
         {
             ZERO_CORE_ERROR("UpdateTexture region out of bounds");
             return false;
@@ -1510,13 +1559,27 @@ namespace Zero
         if (update.height > 1 && static_cast<uint64_t>(update.height - 1) > (std::numeric_limits<uint64_t>::max() - rowBytes) / srcPitch)
             return false;
 
-        const uint64_t requiredInputBytes = update.height > 1
+        const uint64_t lastSliceBytes = update.height > 1
             ? (static_cast<uint64_t>(update.height - 1) * srcPitch + rowBytes)
             : rowBytes;
+        uint64_t srcSliceBytes = 0;
+        uint64_t requiredInputBytes = lastSliceBytes;
+        if (update.depth > 1)
+        {
+            if (srcPitch > (std::numeric_limits<uint64_t>::max() / update.height))
+                return false;
+            srcSliceBytes = srcPitch * update.height;
+            if (static_cast<uint64_t>(update.depth - 1) > (std::numeric_limits<uint64_t>::max() - lastSliceBytes) / srcSliceBytes)
+                return false;
+            requiredInputBytes = static_cast<uint64_t>(update.depth - 1) * srcSliceBytes + lastSliceBytes;
+        }
         if (update.dataSize < requiredInputBytes)
             return false;
 
-        const uint64_t uploadBytes = rowBytes * update.height;
+        const uint64_t uploadSliceBytes = rowBytes * update.height;
+        if (uploadSliceBytes > (std::numeric_limits<uint64_t>::max() / update.depth))
+            return false;
+        const uint64_t uploadBytes = uploadSliceBytes * update.depth;
         if (!m_stagingMappedPtr || uploadBytes == 0)
             return false;
 
@@ -1542,11 +1605,16 @@ namespace Zero
         }
         else
         {
-            for (uint32_t row = 0; row < update.height; ++row)
+            for (uint32_t z = 0; z < update.depth; ++z)
             {
-                std::memcpy(dstPtr + static_cast<size_t>(row) * rowBytes,
-                            srcPtr + static_cast<size_t>(row) * srcPitch,
-                            static_cast<size_t>(rowBytes));
+                uint8_t* dstSlice = dstPtr + static_cast<size_t>(z) * uploadSliceBytes;
+                const uint8_t* srcSlice = srcPtr + static_cast<size_t>(z) * srcSliceBytes;
+                for (uint32_t row = 0; row < update.height; ++row)
+                {
+                    std::memcpy(dstSlice + static_cast<size_t>(row) * rowBytes,
+                                srcSlice + static_cast<size_t>(row) * srcPitch,
+                                static_cast<size_t>(rowBytes));
+                }
             }
         }
 
@@ -1557,8 +1625,10 @@ namespace Zero
             static_cast<VkDeviceSize>(slabOffset),
             update.dstX,
             update.dstY,
+            update.dstZ,
             update.width,
             update.height,
+            update.depth,
             update.mipLevel,
             update.arrayLayer
         });
@@ -1580,11 +1650,15 @@ namespace Zero
 
         const uint32_t bpp = GetTextureBpp(vkTex->GetFormat());
         const uint32_t layers = vkTex->GetArrayLayers();
-        if (bpp == 0 || layers == 0)
+        const uint32_t depth = vkTex->GetDepth();
+        if (bpp == 0 || layers == 0 || depth == 0)
             return false;
 
-        const uint64_t layerBytes = static_cast<uint64_t>(vkTex->GetWidth()) * vkTex->GetHeight() * bpp;
-        if (layerBytes == 0 || layerBytes > (std::numeric_limits<uint64_t>::max() / layers))
+        const uint64_t sliceBytes = static_cast<uint64_t>(vkTex->GetWidth()) * vkTex->GetHeight() * bpp;
+        if (sliceBytes == 0 || sliceBytes > (std::numeric_limits<uint64_t>::max() / depth))
+            return false;
+        const uint64_t layerBytes = sliceBytes * depth;
+        if (layerBytes > (std::numeric_limits<uint64_t>::max() / layers))
             return false;
         const uint64_t byteCount = layerBytes * layers;
 
@@ -1644,7 +1718,7 @@ namespace Zero
         region.bufferImageHeight = 0;
         region.imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, layers };
         region.imageOffset = vk::Offset3D{ 0, 0, 0 };
-        region.imageExtent = vk::Extent3D{ vkTex->GetWidth(), vkTex->GetHeight(), 1 };
+        region.imageExtent = vk::Extent3D{ vkTex->GetWidth(), vkTex->GetHeight(), depth };
         cmd.copyImageToBuffer(vkTex->GetHandle(), vk::ImageLayout::eTransferSrcOptimal, readbackBuffer, region);
 
         const vk::ImageLayout restoreLayout = (oldLayout == vk::ImageLayout::eUndefined)
@@ -1675,7 +1749,20 @@ namespace Zero
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &*cmd;
         m_device.GetGraphicsQueue().submit(submit, *fence);
-        (void)m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX);
+        const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kTransferFenceTimeoutNs);
+        if (waitResult != vk::Result::eSuccess)
+        {
+            ZERO_CORE_ERROR("VulkanDevice::ReadbackTexture waitForFences failed (VkResult={})",
+                            static_cast<int>(waitResult));
+            if (waitResult == vk::Result::eTimeout)
+            {
+                (void)cmd.release();
+                (void)fence.release();
+                return false;
+            }
+            vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), readbackBuffer, readbackAlloc);
+            return false;
+        }
 
         vmaInvalidateAllocation(m_memoryAllocator.GetAllocator(), readbackAlloc, 0, byteCount);
         outBytes.resize(static_cast<size_t>(byteCount));
@@ -1807,9 +1894,14 @@ namespace Zero
             if (last != m_bufferStates.end() && last->second.epoch > m_completedEpoch.load(std::memory_order_relaxed))
             {
                 const auto& fence = m_syncobjects.GetInFlightFences()[last->second.slot];
-                if (m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX) != vk::Result::eSuccess)
-                    throw std::runtime_error("Failed to wait for mapped buffer users");
-                m_completedEpoch.store(last->second.epoch, std::memory_order_release);
+                const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kFrameFenceTimeoutNs);
+                if (waitResult != vk::Result::eSuccess)
+                {
+                    ZERO_CORE_ERROR("VulkanDevice::UpdateBuffer waitForFences failed (VkResult={}); skipping mapped buffer write",
+                                    static_cast<int>(waitResult));
+                    return;
+                }
+                m_completedEpoch.store(std::max(m_completedEpoch.load(std::memory_order_relaxed), last->second.epoch), std::memory_order_release);
             }
             VmaAllocationInfo allocResult{};
             vmaGetAllocationInfo(m_memoryAllocator.GetAllocator(), vkDst->GetAllocation(), &allocResult);
@@ -1931,7 +2023,18 @@ namespace Zero
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &*cmd;
         m_device.GetGraphicsQueue().submit(submit, *fence);
-        (void)m_device.Get().waitForFences(*fence, vk::True, UINT64_MAX);
+        const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kTransferFenceTimeoutNs);
+        if (waitResult != vk::Result::eSuccess)
+        {
+            ZERO_CORE_ERROR("VulkanDevice::flushStagingSlab waitForFences failed (VkResult={})",
+                            static_cast<int>(waitResult));
+            if (waitResult == vk::Result::eTimeout)
+            {
+                (void)cmd.release();
+                (void)fence.release();
+            }
+            return;
+        }
 
         m_slabCursor = 0;
     }
@@ -2080,8 +2183,8 @@ namespace Zero
                 region.bufferRowLength = 0;
                 region.bufferImageHeight = 0;
                 region.imageSubresource = { vk::ImageAspectFlagBits::eColor, up.mipLevel, up.arrayLayer, 1 };
-                region.imageOffset = vk::Offset3D{ static_cast<int32_t>(up.dstX), static_cast<int32_t>(up.dstY), 0 };
-                region.imageExtent = vk::Extent3D{ up.width, up.height, 1 };
+                region.imageOffset = vk::Offset3D{ static_cast<int32_t>(up.dstX), static_cast<int32_t>(up.dstY), static_cast<int32_t>(up.dstZ) };
+                region.imageExtent = vk::Extent3D{ up.width, up.height, up.depth };
                 commandBuffer.copyBufferToImage(m_stagingBuffer, up.texture->GetHandle(), vk::ImageLayout::eTransferDstOptimal, region);
 
                 up.texture->SetLayout(vk::ImageLayout::eTransferDstOptimal);

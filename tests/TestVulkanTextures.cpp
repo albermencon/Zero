@@ -41,9 +41,9 @@ TEST_CASE("Vulkan - Texture validation rejects unsupported requests")
         ImageDesc d = ImageDesc::Texture2D(0, 8, PixelFormat::RGBA8_UNorm);
         CHECK(!ri.CreateTexture(d).IsValid());
     }
-    // 3D texture
+    // Invalid 3D texture (zero depth)
     {
-        ImageDesc d = ImageDesc::Volume(4, 4, 4, PixelFormat::RGBA8_UNorm);
+        ImageDesc d = ImageDesc::Volume(4, 4, 0, PixelFormat::RGBA8_UNorm);
         CHECK(!ri.CreateTexture(d).IsValid());
     }
     // Depth texture
@@ -939,4 +939,110 @@ TEST_CASE("Vulkan - Multi-mip UpdateTexture validation and Texture2DArray full m
     CHECK(stats.liveNativeTextures == 0);
     CHECK(stats.retiredPendingFence == 0);
     CHECK(stats.pendingTextures == 0);
+}
+
+
+TEST_CASE("Vulkan - Image3D volume upload, View3D metadata, and readback")
+{
+    WindowProps props("VulkanVolumeTest", BackendType::Vulkan, 128, 128, false, false, false, false);
+    Window window(props);
+
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    auto& ri = RenderInterface::Get();
+
+    constexpr uint32_t W = 4;
+    constexpr uint32_t H = 4;
+    constexpr uint32_t D = 4;
+
+    ImageDesc desc = ImageDesc::Volume(W, H, D, PixelFormat::RGBA8_UNorm);
+    desc.usage = ImageUsage::Sampled | ImageUsage::CopyDst | ImageUsage::CopySrc;
+    desc.debugName = "TestVolume3D";
+
+    TextureHandle vol = ri.CreateTexture(desc);
+    REQUIRE(vol.IsValid());
+
+    std::vector<uint8_t> expected(W * H * D * 4, 0);
+    for (uint32_t z = 0; z < D; ++z)
+    {
+        for (uint32_t y = 0; y < H; ++y)
+        {
+            for (uint32_t x = 0; x < W; ++x)
+            {
+                const size_t idx = ((z * H + y) * W + x) * 4;
+                expected[idx + 0] = static_cast<uint8_t>(x * 60 + 10);
+                expected[idx + 1] = static_cast<uint8_t>(y * 60 + 15);
+                expected[idx + 2] = static_cast<uint8_t>(z * 60 + 20);
+                expected[idx + 3] = 255;
+            }
+        }
+    }
+
+    TextureUpdate upd{};
+    upd.data = expected.data();
+    upd.dataSize = expected.size();
+    upd.width = W;
+    upd.height = H;
+    upd.depth = D;
+    ri.UpdateTexture(vol, upd);
+
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(vol));
+    CHECK(ri.GetStagedTextureUpdateCount(vol) == 1);
+    CHECK(ri.GetTextureBindlessIndex(vol) == vol.GetIndex());
+
+    {
+        const Texture* native = RenderInterfaceImpl::Get().textureRegistry.GetBackendResource(vol);
+        REQUIRE(native != nullptr);
+        CHECK(native->GetWidth() == W);
+        CHECK(native->GetHeight() == H);
+        CHECK(native->GetDepth() == D);
+        CHECK(native->GetViewType() == ImageViewType::View3D);
+        CHECK(native->IsVolume());
+    }
+
+    std::vector<uint8_t> readback;
+    REQUIRE(ri.ReadbackTexture(vol, readback));
+    REQUIRE(readback.size() == expected.size());
+    CHECK(std::memcmp(readback.data(), expected.data(), expected.size()) == 0);
+
+    ri.DestroyTexture(vol);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
+    Renderer::Get().WaitIdle();
+    Renderer::Get().Shutdown();
+    SceneManager::Get().Shutdown();
+}
+
+TEST_CASE("Vulkan - persistentStorageUsed tracks storage texture lifecycle")
+{
+    WindowProps props("VulkanPersistentStorageUsedTest", BackendType::Vulkan, 64, 64, false, false, false, false);
+    Window window(props);
+
+    Renderer::Get().Init(RHI::API::Vulkan, &window);
+    SceneManager::Get().Init();
+    uint64_t frameIndex = 0;
+
+    auto& ri = RenderInterface::Get();
+    REQUIRE(ri.SupportsStorageImages());
+
+    const uint32_t baseline = ri.GetRenderGraphStats().persistentStorageUsed;
+
+    ImageDesc desc = ImageDesc::StorageTarget(16, 16, PixelFormat::RGBA8_UNorm);
+    desc.debugName = "TestPersistentStorageTex";
+    TextureHandle tex = ri.CreateTexture(desc);
+    REQUIRE(tex.IsValid());
+
+    PumpFrames(frameIndex, 1);
+    REQUIRE(ri.IsReady(tex));
+    CHECK(ri.GetRenderGraphStats().persistentStorageUsed == baseline + 1);
+
+    ri.DestroyTexture(tex);
+    PumpFrames(frameIndex, 2 * MAX_FRAMES_IN_FLIGHT + 1);
+    CHECK(ri.GetRenderGraphStats().persistentStorageUsed == baseline);
+
+    Renderer::Get().WaitIdle();
+    Renderer::Get().Shutdown();
+    SceneManager::Get().Shutdown();
 }

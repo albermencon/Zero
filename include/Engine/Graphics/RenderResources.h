@@ -85,6 +85,8 @@ namespace Zero
         uint32_t    dstX = 0;
         uint32_t    dstY = 0;
         uint32_t    srcRowPitch = 0;  // 0 = tightly packed (width * bytesPerPixel)
+        uint32_t    depth = 1;
+        uint32_t    dstZ = 0;
     };
 
     struct ZERO_API TextureResourceStats

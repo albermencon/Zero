@@ -101,10 +101,10 @@ namespace Zero
             const bool storage = core.shaderStorageImageArrayDynamicIndexing && f.descriptorBindingStorageImageUpdateAfterBind;
             const uint32_t storageSlots = storage && resources > 8196 ? std::min({256u, resources-8196,
                 limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages}) : 0;
-            // Both sampled-image arrays share the set and per-stage budgets.
-            const uint32_t capacity = std::min({16384u, (resources - 4 - storageSlots) / 3,
-                limits.maxDescriptorSetUpdateAfterBindSampledImages / 3,
-                limits.maxPerStageDescriptorUpdateAfterBindSampledImages / 3});
+            // All sampled-image arrays (2D, 2DArray, Cube, 3D) share the set and per-stage budgets.
+            const uint32_t capacity = std::min({16384u, (resources - 4 - storageSlots) / 4,
+                limits.maxDescriptorSetUpdateAfterBindSampledImages / 4,
+                limits.maxPerStageDescriptorUpdateAfterBindSampledImages / 4});
             if (capacity >= 4096 && score > bestScore)
             {
                 bestScore = score;

@@ -41,8 +41,10 @@ namespace Zero
         uint32_t arrayLayer = 0;
         uint32_t dstX = 0;
         uint32_t dstY = 0;
+        uint32_t dstZ = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t depth = 1;
         std::vector<uint8_t> data;
     };
 
@@ -69,6 +71,7 @@ namespace Zero
     {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t depth = 1;
         std::atomic<uint32_t> mipLevels{ 0 };
         uint32_t arrayLayers = 1;
         PixelFormat format = PixelFormat::Undefined;
@@ -81,6 +84,7 @@ namespace Zero
         {
             width = 0;
             height = 0;
+            depth = 1;
             mipLevels.store(0, std::memory_order_relaxed);
             arrayLayers = 1;
             format = PixelFormat::Undefined;
@@ -160,6 +164,7 @@ namespace Zero
         std::atomic<uint64_t> rgFallbackCount{ 0 };
         std::atomic<uint32_t> rgTransientStoragePerSlot{ 0 };
         std::atomic<uint32_t> rgPersistentStorageCapacity{ 0 };
+        std::atomic<uint32_t> rgPersistentStorageUsed{ 0 };
         std::atomic<uint64_t> rgTransientImageAllocations{ 0 };
 
         void Clear()
@@ -193,6 +198,7 @@ namespace Zero
             rgFallbackCount.store(0, std::memory_order_relaxed);
             rgTransientStoragePerSlot.store(0, std::memory_order_relaxed);
             rgPersistentStorageCapacity.store(0, std::memory_order_relaxed);
+            rgPersistentStorageUsed.store(0, std::memory_order_relaxed);
             rgTransientImageAllocations.store(0, std::memory_order_relaxed);
         }
     };

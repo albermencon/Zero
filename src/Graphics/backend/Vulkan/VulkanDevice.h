@@ -211,8 +211,10 @@ namespace Zero
             VkDeviceSize srcOffset = 0;
             uint32_t dstX = 0;
             uint32_t dstY = 0;
+            uint32_t dstZ = 0;
             uint32_t width = 0;
             uint32_t height = 0;
+            uint32_t depth = 1;
             uint32_t mipLevel = 0;
             uint32_t arrayLayer = 0;
         };

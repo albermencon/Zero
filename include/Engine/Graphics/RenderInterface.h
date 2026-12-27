@@ -90,6 +90,7 @@ namespace Zero
             uint64_t fallbackCount = 0;
             uint32_t transientStoragePerSlot = 0;
             uint32_t persistentStorageCapacity = 0;
+            uint32_t persistentStorageUsed = 0;
             uint64_t transientImageAllocations = 0;
         };
 

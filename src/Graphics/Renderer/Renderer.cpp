@@ -772,6 +772,8 @@ namespace Zero
 				upd.height = op.height;
 				upd.dstX = op.dstX;
 				upd.dstY = op.dstY;
+				upd.dstZ = op.dstZ;
+				upd.depth = op.depth;
 				upd.srcRowPitch = 0;
 
 				if (m_backend->UpdateTexture(tex, upd))
