@@ -1249,3 +1249,87 @@ TEST_CASE("RenderGraph - R11G11B10_Float format and bpp")
     CHECK(ri.GetTextureResourceStats().failedRequests == failedBefore + 1);
     ri.DestroyTexture(tex);
 }
+
+TEST_CASE("Vulkan RenderGraph - rejects out-of-bounds push constant patch")
+{
+    RgTestFixture fx(64, 64, "RGPatchBounds");
+    auto& ri = RenderInterface::Get();
+
+    struct PatchPass
+    {
+        FrameData* frame;
+        Pass pass;
+        Image mask;
+    };
+    auto beginPass = [&](const char* name, DepthVisPush pc) -> PatchPass {
+        auto* frame = fx.BeginWithScene();
+        auto scene = frame->BeginSceneGraph();
+        auto& g = frame->graph;
+        auto mask = g.image("BoundsMask", { .format = Format::RGBA16F, .extent = { 16, 16, 1 } });
+        Command cmd{ .op = Op::Dispatch, .pipeline = fx.depthVisPipe, .constantSize = sizeof(pc) };
+        std::memcpy(cmd.constants.data(), &pc, sizeof(pc));
+        auto pass = g.add(name, cmd);
+        g.read(pass, scene.depth, Access::Sample, Stage::Compute);
+        mask = g.write(pass, mask, Access::StorageWrite, Load::Discard, Stage::Compute);
+        g.patch(pass, scene.depth, Binding::SampledIndex, offsetof(DepthVisPush, depthIndex), Stage::Compute);
+        g.patch(pass, mask, Binding::StorageIndex, offsetof(DepthVisPush, outputIndex), Stage::Compute);
+        g.patch(pass, mask, Binding::Width, offsetof(DepthVisPush, outWidth), Stage::Compute);
+        g.patch(pass, mask, Binding::Height, offsetof(DepthVisPush, outHeight), Stage::Compute);
+        g.dispatchCovering(pass, mask, { 8, 8, 1 });
+        g.exportImage(mask);
+        return { frame, pass, mask };
+    };
+
+    SUBCASE("32-bit binding patch past constantSize")
+    {
+        const uint64_t fallbacksBefore = ri.GetRenderGraphStats().fallbackCount;
+        auto [frame, pass, mask] = beginPass("BadPatch32", {});
+        frame->graph.patch(pass, mask, Binding::StorageIndex, sizeof(DepthVisPush), Stage::Compute);
+        Renderer::Get().SubmitFrame(frame);
+        Renderer::Get().WaitIdle();
+        CHECK(ri.GetRenderGraphStats().fallbackCount > fallbacksBefore);
+    }
+
+    SUBCASE("64-bit address patch straddling constantSize")
+    {
+        const auto bufDesc = BufferDesc::Storage(64, "PatchBoundsBuf");
+        auto buf = ri.CreateBuffer(bufDesc);
+        fx.SubmitEmpty();
+        Renderer::Get().WaitIdle();
+        REQUIRE(ri.IsReady(buf));
+
+        const uint64_t fallbacksBefore = ri.GetRenderGraphStats().fallbackCount;
+        auto [frame, pass, mask] = beginPass("BadPatch64", {});
+        auto bufRes = frame->graph.importBuffer(buf, 64, true);
+        frame->graph.read(pass, bufRes, Access::StorageRead, Stage::Compute);
+        frame->graph.patch(pass, bufRes, Binding::Address, sizeof(DepthVisPush) - 4u, Stage::Compute);
+        Renderer::Get().SubmitFrame(frame);
+        Renderer::Get().WaitIdle();
+        CHECK(ri.GetRenderGraphStats().fallbackCount > fallbacksBefore);
+        ri.DestroyBuffer(buf);
+    }
+
+    SUBCASE("patch offset past Command constants capacity")
+    {
+        const uint64_t fallbacksBefore = ri.GetRenderGraphStats().fallbackCount;
+        auto [frame, pass, mask] = beginPass("BadPatchPastCapacity", {});
+        frame->graph.patch(pass, mask, Binding::StorageIndex, 256u, Stage::Compute);
+        Renderer::Get().SubmitFrame(frame);
+        Renderer::Get().WaitIdle();
+        CHECK(ri.GetRenderGraphStats().fallbackCount > fallbacksBefore);
+    }
+
+    SUBCASE("64-bit address patch on image resource")
+    {
+        const uint64_t fallbacksBefore = ri.GetRenderGraphStats().fallbackCount;
+        auto [frame, pass, mask] = beginPass("BadPatchAddrOnImage", {});
+        frame->graph.patch(pass, mask, Binding::Address, static_cast<uint32_t>(offsetof(DepthVisPush, pad)) + 4u, Stage::Compute);
+        Renderer::Get().SubmitFrame(frame);
+        Renderer::Get().WaitIdle();
+        CHECK(ri.GetRenderGraphStats().fallbackCount > fallbacksBefore);
+    }
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT + 1; ++i)
+        fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+}

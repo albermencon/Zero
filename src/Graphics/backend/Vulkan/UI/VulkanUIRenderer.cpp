@@ -238,7 +238,13 @@ namespace Zero
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &*cmd;
         m_device->GetGraphicsQueue().submit(submit, *fence);
-        (void)m_device->Get().waitForFences(*fence, vk::True, UINT64_MAX);
+        constexpr uint64_t kFenceTimeoutNs = 2'000'000'000ULL;
+        const vk::Result waitResult = m_device->Get().waitForFences(*fence, vk::True, kFenceTimeoutNs);
+        if (waitResult != vk::Result::eSuccess)
+        {
+            ZERO_CORE_ERROR("VulkanUIRenderer: white texture upload fence wait failed: {}", vk::to_string(waitResult));
+            return;
+        }
 
         vmaDestroyBuffer(m_allocator->GetAllocator(), stagingBuf, stagingAlloc);
         m_whiteTexture->SetLayout(vk::ImageLayout::eShaderReadOnlyOptimal);

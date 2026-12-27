@@ -476,6 +476,7 @@ namespace Zero
                 if(c.op==Op::FullscreenTriangle || c.op==Op::Dispatch) {
                     auto* pipe=impl.pipelineRegistry.GetBackendResource(c.pipeline);
                     if(!pipe || pipe->IsCompute()!=(c.op==Op::Dispatch)) return fail(node.name, ": unavailable pipeline");
+                    if(c.constantSize>c.constants.size()) return fail(node.name, ": push constant size exceeds command buffer");
                     if(pipe->IsCompute()) {
                         if(static_cast<VulkanComputePipeline*>(pipe)->GetPushConstantSize()<c.constantSize) return fail(node.name, ": compute layout mismatch");
                     } else {
@@ -494,10 +495,22 @@ namespace Zero
                         }
                     }
                     for(auto& patch:node.patches) {
+                        const uint32_t patchSize = (patch.binding == Binding::Address)
+                            ? static_cast<uint32_t>(sizeof(uint64_t))
+                            : static_cast<uint32_t>(sizeof(uint32_t));
+                        if(patch.offset > c.constantSize || patchSize > c.constantSize - patch.offset) {
+                            char msg[96];
+                            std::snprintf(msg, sizeof(msg), ": push constant patch out of bounds (offset=%u size=%u limit=%u)",
+                                          patch.offset, patchSize, c.constantSize);
+                            return fail(node.name, msg);
+                        }
+                        if(patch.value.resource >= physical.size() || patch.value.resource >= plan.lifetimes.size())
+                            return fail(node.name, ": push constant patch resource out of bounds");
                         auto& p=physical[patch.value.resource]; auto& l=plan.lifetimes[patch.value.resource];
                         uint32_t value=0;
                         switch(patch.binding) {
                         case Binding::Address: {
+                            if(!p.buffer) return fail(node.name, ": missing buffer for device address");
                             auto addr=p.buffer->GetDeviceAddress();
                             if(!addr) return fail(node.name, ": missing device address");
                             std::memcpy(c.constants.data()+patch.offset,&addr,sizeof(addr)); continue;
