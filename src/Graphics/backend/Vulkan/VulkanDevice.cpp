@@ -360,6 +360,7 @@ namespace Zero
             }
             else
             {
+                ZERO_CORE_ERROR("Insufficient persistent storage descriptor slots (1 needed, 0 free)");
                 m_device.Get().updateDescriptorSets(sampleWrite, nullptr);
             }
             return;
