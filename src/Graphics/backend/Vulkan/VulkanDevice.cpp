@@ -212,6 +212,12 @@ namespace Zero
         for (auto& pool : m_graphTargets) for (auto& target : pool) DestroyTexture(target.texture);
         for (auto& pool : m_graphBuffers) for (auto& entry : pool) DestroyBuffer(entry.buffer);
         m_uiRenderer.Shutdown();
+        for (auto& slot : m_transferSlots)
+        {
+            slot.cmd.clear();
+            slot.fence.clear();
+        }
+        m_stagingSlab.resetAllSlots();
         m_commandcontext.GetCommandPool().reset();
         m_bindlessDescriptorSet.clear();
         m_bindlessDescriptorPool.clear();
@@ -576,7 +582,7 @@ namespace Zero
         }
 #endif
 
-        m_slabCursor = 0;
+        m_stagingSlab.resetFrame();
         m_stagingFlushCount = 0;
 
         // Grab an image from the framebuffer
@@ -815,7 +821,7 @@ namespace Zero
             m_textureUploadScratch.clear();
             m_pendingTextureUploadsScratch.clear();
             m_imageBarrierScratch.clear();
-            m_slabCursor = 0;
+            m_stagingSlab.resetCursor();
 
             for (auto& target : m_graphTargets[currentFrame])
             {
@@ -1713,18 +1719,18 @@ namespace Zero
             return false;
 
         const size_t alignedSize = static_cast<size_t>((uploadBytes + 15ull) & ~15ull);
-        if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE && m_slabCursor > 0)
+        if (m_stagingSlab.needsFlush(alignedSize))
         {
             flushStagingSlab();
         }
-        if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE)
+        if (!m_stagingSlab.canFit(alignedSize))
         {
             ZERO_CORE_ERROR("Staging slab exhausted for texture upload ({} bytes needed, {} available)",
-                            alignedSize, STAGING_SLAB_SIZE - m_slabCursor);
+                            alignedSize, STAGING_SLAB_SIZE - m_stagingSlab.slabCursor);
             return false;
         }
 
-        const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_slabCursor;
+        const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_stagingSlab.slabCursor;
         uint8_t* dstPtr = m_stagingMappedPtr + slabOffset;
         const uint8_t* srcPtr = static_cast<const uint8_t*>(update.data);
 
@@ -1761,7 +1767,7 @@ namespace Zero
             update.mipLevel,
             update.arrayLayer
         });
-        m_slabCursor += alignedSize;
+        m_stagingSlab.advanceCursor(alignedSize);
         return true;
     }
 
@@ -2057,12 +2063,12 @@ namespace Zero
                 {
                     const size_t chunkSize = (std::min)(remaining, STAGING_SLAB_SIZE);
                     const size_t alignedSize = (chunkSize + 15) & ~size_t(15);
-                    if (m_slabCursor + alignedSize > STAGING_SLAB_SIZE)
+                    if (!m_stagingSlab.canFit(alignedSize))
                     {
                         flushStagingSlab();
                     }
 
-                    const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_slabCursor;
+                    const size_t slabOffset = (currentFrame * STAGING_SLAB_SIZE) + m_stagingSlab.slabCursor;
                     memcpy(m_stagingMappedPtr + slabOffset, srcBytes + srcOff, chunkSize);
                     vmaFlushAllocation(m_memoryAllocator.GetAllocator(), m_stagingAllocation, slabOffset, alignedSize);
 
@@ -2073,7 +2079,7 @@ namespace Zero
                         static_cast<VkDeviceSize>(dstOffset + srcOff),
                         static_cast<VkDeviceSize>(chunkSize)
                     });
-                    m_slabCursor += alignedSize;
+                    m_stagingSlab.advanceCursor(alignedSize);
                     srcOff += chunkSize;
                     remaining -= chunkSize;
                 }
@@ -2110,24 +2116,39 @@ namespace Zero
 
     void VulkanDevice::flushStagingSlab()
     {
-        if (m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
-        {
-            m_slabCursor = 0;
+        const bool hasPendingWork = !m_pendingBufferCopies.empty() || !m_pendingImageUploads.empty();
+        const FlushAcquire acquire = m_stagingSlab.beginFlush(currentFrame, hasPendingWork);
+        if (!acquire.shouldFlush)
             return;
-        }
 
-        ++m_stagingFlushCount;
+        m_stagingFlushCount = m_stagingSlab.flushCount;
 #ifdef ZERO_ENABLE_PROFILING
         m_lastFrameTimings.stagingFlushCount = m_stagingFlushCount;
 #endif
 
-        vk::CommandBufferAllocateInfo cmdAlloc{};
-        cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
-        cmdAlloc.level = vk::CommandBufferLevel::ePrimary;
-        cmdAlloc.commandBufferCount = 1;
-        vk::raii::CommandBuffers cmds(m_device.Get(), cmdAlloc);
-        vk::raii::CommandBuffer& cmd = cmds[0];
+        TransferSlot& slot = m_transferSlots[currentFrame];
+        if (acquire.needsAllocate)
+        {
+            if (*slot.cmd)
+                (void)slot.cmd.release();
+            if (*slot.fence)
+                (void)slot.fence.release();
 
+            vk::CommandBufferAllocateInfo cmdAlloc{};
+            cmdAlloc.commandPool = *m_commandcontext.GetCommandPool();
+            cmdAlloc.level = vk::CommandBufferLevel::ePrimary;
+            cmdAlloc.commandBufferCount = 1;
+            vk::raii::CommandBuffers cmds(m_device.Get(), cmdAlloc);
+            slot.cmd = std::move(cmds[0]);
+            slot.fence = vk::raii::Fence(m_device.Get(), vk::FenceCreateInfo{});
+        }
+        else if (acquire.needsReset)
+        {
+            slot.cmd.reset();
+            m_device.Get().resetFences(*slot.fence);
+        }
+
+        vk::raii::CommandBuffer& cmd = slot.cmd;
         cmd.begin(vk::CommandBufferBeginInfo{ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
         const bool hasDeviceCopy = std::ranges::any_of(m_pendingBufferCopies, [this](const PendingBufferCopy& c) {
             return c.srcBuffer != m_stagingBuffer;
@@ -2147,25 +2168,29 @@ namespace Zero
         recordPendingTransfers(cmd);
         cmd.end();
 
-        vk::raii::Fence fence(m_device.Get(), vk::FenceCreateInfo{});
         vk::SubmitInfo submit{};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &*cmd;
-        m_device.GetGraphicsQueue().submit(submit, *fence);
-        const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kTransferFenceTimeoutNs);
+        m_device.GetGraphicsQueue().submit(submit, *slot.fence);
+        const vk::Result waitResult = m_device.Get().waitForFences(*slot.fence, vk::True, kTransferFenceTimeoutNs);
         if (waitResult != vk::Result::eSuccess)
         {
             ZERO_CORE_ERROR("VulkanDevice::flushStagingSlab waitForFences failed (VkResult={})",
                             static_cast<int>(waitResult));
             if (waitResult == vk::Result::eTimeout)
             {
-                (void)cmd.release();
-                (void)fence.release();
+                (void)slot.cmd.release();
+                (void)slot.fence.release();
+                m_stagingSlab.endFlush(currentFrame, FlushWaitResult::Timeout);
+            }
+            else
+            {
+                m_stagingSlab.endFlush(currentFrame, FlushWaitResult::Error);
             }
             return;
         }
 
-        m_slabCursor = 0;
+        m_stagingSlab.endFlush(currentFrame, FlushWaitResult::Success);
     }
 
     void VulkanDevice::recordPendingTransfers(vk::raii::CommandBuffer& commandBuffer, std::span<const VkBuffer> graphSyncedBuffers)

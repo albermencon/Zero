@@ -27,6 +27,7 @@ import vulkan_hpp;
 #include "Graphics/backend/Vulkan/UI/VulkanUIRenderer.h"
 #include "Graphics/backend/Vulkan/VulkanTransferBatch.h"
 #include "Graphics/Renderer/core/TextureUploadBatch.h"
+#include "Graphics/Renderer/core/StagingSlabState.h"
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -218,10 +219,17 @@ namespace Zero
         static constexpr size_t STAGING_SLAB_SIZE = 32 * 1024 * 1024;
         static constexpr size_t STAGING_BUFFER_SIZE = STAGING_SLAB_SIZE * MAX_FRAMES_IN_FLIGHT;
 
+        struct TransferSlot
+        {
+            vk::raii::CommandBuffer cmd{nullptr};
+            vk::raii::Fence fence{nullptr};
+        };
+
         VkBuffer m_stagingBuffer = VK_NULL_HANDLE;
         VmaAllocation m_stagingAllocation = VK_NULL_HANDLE;
         uint8_t* m_stagingMappedPtr = nullptr;
-        size_t m_slabCursor = 0;
+        StagingSlabState<MAX_FRAMES_IN_FLIGHT> m_stagingSlab{ STAGING_SLAB_SIZE };
+        std::array<TransferSlot, MAX_FRAMES_IN_FLIGHT> m_transferSlots{};
         uint32_t m_stagingFlushCount = 0;
 
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
