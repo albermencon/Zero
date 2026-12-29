@@ -16,7 +16,7 @@ namespace Zero
 	class VulkanGraphicsPipeline : public GraphicsPipeline
 	{
 	public:
-		VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout = nullptr);
+		VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout = nullptr, const vk::raii::PipelineCache* pipelineCache = nullptr);
 		~VulkanGraphicsPipeline() override = default;
 
 		[[nodiscard]] const vk::raii::PipelineLayout& GetPipelineLayout() const noexcept { return m_pipelineLayout; }
@@ -31,7 +31,7 @@ namespace Zero
     private:
         vk::Format m_color{}, m_depth{};
         bool m_writesDepth = false, m_singleSample = false;
-		void createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout);
+		void createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout, const vk::raii::PipelineCache* pipelineCache);
 
 	private:
 		vk::raii::DescriptorSetLayout m_descriptorSetLayout = nullptr;

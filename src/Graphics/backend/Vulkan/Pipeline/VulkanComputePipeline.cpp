@@ -9,16 +9,16 @@
 
 namespace Zero
 {
-    VulkanComputePipeline::VulkanComputePipeline(VulkanLogicalDevice* device, const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
+    VulkanComputePipeline::VulkanComputePipeline(VulkanLogicalDevice* device, const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout, const vk::raii::PipelineCache* pipelineCache)
         : m_device(device)
     {
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
         SetDebugName(desc.debugName, "ComputePipeline");
 #endif
-        createComputePipeline(desc, globalLayout);
+        createComputePipeline(desc, globalLayout, pipelineCache);
     }
 
-    void VulkanComputePipeline::createComputePipeline(const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
+    void VulkanComputePipeline::createComputePipeline(const ComputePipelineDesc& desc, vk::DescriptorSetLayout globalLayout, const vk::raii::PipelineCache* pipelineCache)
     {
         const auto& shader = desc.computeShader;
         const bool embedded = shader.spvData && shader.spvSize > 0;
@@ -92,7 +92,9 @@ namespace Zero
         computeInfo.stage = stageInfo;
         computeInfo.layout = *m_pipelineLayout;
 
-        m_pipeline = vk::raii::Pipeline(m_device->Get(), nullptr, computeInfo);
+        m_pipeline = (pipelineCache && **pipelineCache)
+            ? vk::raii::Pipeline(m_device->Get(), *pipelineCache, computeInfo)
+            : vk::raii::Pipeline(m_device->Get(), nullptr, computeInfo);
     }
 }
 

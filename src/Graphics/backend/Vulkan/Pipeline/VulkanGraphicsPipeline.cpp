@@ -12,7 +12,7 @@
 
 namespace Zero
 {
-    VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
+    VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanLogicalDevice* device, const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout, const vk::raii::PipelineCache* pipelineCache)
         : m_device(device)
     {
 #if defined(ZERO_DEBUG) || defined(ZERO_ENABLE_PROFILING)
@@ -24,10 +24,10 @@ namespace Zero
         m_depth = Vulkan::toVkFormat(desc.renderTargetLayout.depthStencilFormat);
         m_writesDepth = desc.depthStencilState.depthWriteEnable && desc.depthStencilState.depthTestEnable;
         m_singleSample = desc.multisampleState.sampleCount == SampleCount::Count1;
-        createFromDesc(desc, globalLayout);
+        createFromDesc(desc, globalLayout, pipelineCache);
     }
 
-    void VulkanGraphicsPipeline::createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout)
+    void VulkanGraphicsPipeline::createFromDesc(const GraphicsPipelineDesc& desc, vk::DescriptorSetLayout globalLayout, const vk::raii::PipelineCache* pipelineCache)
     {
         ShaderProgram shaderProgram;
         std::vector<ShaderModule> ownedModules;
@@ -266,7 +266,9 @@ namespace Zero
         pipelineInfo.layout = *m_pipelineLayout;
         pipelineInfo.renderPass = nullptr;
 
-        m_pipeline = vk::raii::Pipeline(m_device->Get(), nullptr, pipelineInfo);
+        m_pipeline = (pipelineCache && **pipelineCache)
+            ? vk::raii::Pipeline(m_device->Get(), *pipelineCache, pipelineInfo)
+            : vk::raii::Pipeline(m_device->Get(), nullptr, pipelineInfo);
     }
 }
 

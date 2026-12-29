@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <filesystem>
 #include <span>
 #include <string_view>
 #include <Engine/Graphics/RenderGraph.h>
@@ -28,6 +29,7 @@ import vulkan_hpp;
 #include "Graphics/backend/Vulkan/VulkanTransferBatch.h"
 #include "Graphics/Renderer/core/TextureUploadBatch.h"
 #include "Graphics/Renderer/core/StagingSlabState.h"
+#include "Graphics/Renderer/core/PipelineCacheStorage.h"
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -265,6 +267,11 @@ namespace Zero
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
         uint64_t m_nextTextureVersion = 1;
         void initBindlessTextures();
+        void initPipelineCache();
+        void savePipelineCache() noexcept;
+        vk::raii::PipelineCache m_pipelineCache{ nullptr };
+        PipelineCacheKey m_pipelineCacheKey{};
+        std::filesystem::path m_pipelineCachePath;
         uint32_t m_bindlessCapacity = 0;
         std::array<vk::raii::Sampler, 4> m_bindlessSamplers{ nullptr, nullptr, nullptr, nullptr };
         vk::raii::DescriptorSetLayout m_bindlessSetLayout{ nullptr };

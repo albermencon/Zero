@@ -199,6 +199,7 @@ namespace Zero
     VulkanDevice::~VulkanDevice()
     {
         m_device.Get().waitIdle();
+        savePipelineCache();
 #ifdef ZERO_ENABLE_TRACY
         if (m_tracyVkCtx)
         {
@@ -240,6 +241,77 @@ namespace Zero
             m_stagingMappedPtr = nullptr;
         }
         m_memoryAllocator.Shutdown();
+        m_pipelineCache.clear();
+    }
+
+    void VulkanDevice::initPipelineCache()
+    {
+        const vk::PhysicalDeviceProperties props = m_physicaldevice.Get().getProperties();
+        m_pipelineCacheKey = {};
+        m_pipelineCacheKey.backendId = kPipelineCacheBackendVulkan;
+        m_pipelineCacheKey.vendorId = props.vendorID;
+        m_pipelineCacheKey.deviceId = props.deviceID;
+        m_pipelineCacheKey.driverVersion = props.driverVersion;
+        std::memcpy(m_pipelineCacheKey.pipelineCacheUuid, props.pipelineCacheUUID.data(), sizeof(m_pipelineCacheKey.pipelineCacheUuid));
+
+        m_pipelineCachePath = std::filesystem::path("cache") / "pipelines" / FormatPipelineCacheFilename(m_pipelineCacheKey);
+        const std::vector<uint8_t> initialData = LoadPipelineCacheFile(m_pipelineCachePath, m_pipelineCacheKey);
+
+        vk::PipelineCacheCreateInfo cacheInfo{};
+        if (!initialData.empty())
+        {
+            cacheInfo.initialDataSize = initialData.size();
+            cacheInfo.pInitialData = initialData.data();
+        }
+
+        try
+        {
+            m_pipelineCache = vk::raii::PipelineCache(m_device.Get(), cacheInfo);
+            if (!initialData.empty())
+                ZERO_CORE_INFO("Loaded Vulkan pipeline cache ({} bytes): {}", initialData.size(), m_pipelineCachePath.string());
+            else
+                ZERO_CORE_INFO("Initialized empty Vulkan pipeline cache: {}", m_pipelineCachePath.string());
+        }
+        catch (const std::exception& e)
+        {
+            ZERO_CORE_WARN("Failed to initialize Vulkan pipeline cache from disk ({}). Falling back to empty cache.", e.what());
+            vk::PipelineCacheCreateInfo emptyInfo{};
+            try
+            {
+                m_pipelineCache = vk::raii::PipelineCache(m_device.Get(), emptyInfo);
+            }
+            catch (const std::exception& fallbackError)
+            {
+                ZERO_CORE_ERROR("Failed to create empty Vulkan pipeline cache: {}", fallbackError.what());
+                m_pipelineCache = nullptr;
+            }
+        }
+    }
+
+    void VulkanDevice::savePipelineCache() noexcept
+    {
+        if (!*m_pipelineCache || m_pipelineCachePath.empty())
+            return;
+
+        try
+        {
+            const std::vector<uint8_t> cacheData = m_pipelineCache.getData();
+            if (cacheData.empty())
+                return;
+
+            if (SavePipelineCacheFileAtomic(m_pipelineCachePath, m_pipelineCacheKey, cacheData))
+                ZERO_CORE_INFO("Saved Vulkan pipeline cache ({} bytes): {}", cacheData.size(), m_pipelineCachePath.string());
+            else
+                ZERO_CORE_WARN("Failed to persist Vulkan pipeline cache to {}", m_pipelineCachePath.string());
+        }
+        catch (const std::exception& e)
+        {
+            ZERO_CORE_WARN("Exception while saving Vulkan pipeline cache: {}", e.what());
+        }
+        catch (...)
+        {
+            ZERO_CORE_WARN("Unknown exception while saving Vulkan pipeline cache.");
+        }
     }
 
     void VulkanDevice::initBindlessTextures()
@@ -454,6 +526,7 @@ namespace Zero
             ZERO_CORE_ERROR("Failed to allocate persistent staging buffer.");
         }
 
+        initPipelineCache();
         initBindlessTextures();
         publishDepth();
         m_uiRenderer.Init(&m_device, &m_memoryAllocator, &m_commandcontext, *m_bindlessSamplers[0]);
@@ -661,7 +734,7 @@ namespace Zero
         initInfo.Device = *m_device.Get();
         initInfo.QueueFamily = m_device.GetFamilyGraphicsIndex();
         initInfo.Queue = *m_device.GetGraphicsQueue();
-        initInfo.PipelineCache = nullptr;
+        initInfo.PipelineCache = *m_pipelineCache ? static_cast<VkPipelineCache>(*m_pipelineCache) : VK_NULL_HANDLE;
         initInfo.DescriptorPool = *m_ImGuiDescriptorPool;
         const uint32_t swapchainImageCount = static_cast<uint32_t>(m_swapchain.GetImages().size());
         initInfo.MinImageCount = std::max(2u, swapchainImageCount);
@@ -1375,7 +1448,7 @@ namespace Zero
     {
         try
         {
-            return new VulkanGraphicsPipeline(&m_device, desc, *m_bindlessSetLayout);
+            return new VulkanGraphicsPipeline(&m_device, desc, *m_bindlessSetLayout, &m_pipelineCache);
         }
         catch (const std::exception& e)
         {
@@ -1393,7 +1466,7 @@ namespace Zero
     {
         try
         {
-            return new VulkanComputePipeline(&m_device, desc, *m_bindlessSetLayout);
+            return new VulkanComputePipeline(&m_device, desc, *m_bindlessSetLayout, &m_pipelineCache);
         }
         catch (const std::exception& e)
         {
