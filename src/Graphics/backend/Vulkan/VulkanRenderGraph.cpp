@@ -194,6 +194,8 @@ namespace Zero
         m_nextTextureLayouts.clear();
         FrameData empty;
         auto* frame=input?input:&empty;
+        m_frameFailureSnapshot = {};
+        m_frameFailureSnapshot.drawPacketCount = frame->drawPackets.size();
         auto extent=m_swapchain.GetExtent();
         const bool captureReady = prepareCapture();
         finishGraph(*frame, captureReady);
@@ -559,6 +561,9 @@ namespace Zero
         impl.rgLastScopeCount.store(totalScopes, std::memory_order_relaxed);
         impl.rgLastBarrierCount.store(totalBarriers, std::memory_order_relaxed);
         impl.rgLastTransientBytes.store(transientBytes, std::memory_order_relaxed);
+        m_frameFailureSnapshot.drawPacketCount = frame->drawPackets.size();
+        m_frameFailureSnapshot.graphStepCount = plan.steps.size();
+        m_frameFailureSnapshot.transientBytes = transientBytes;
         uint64_t peak = impl.rgPeakTransientBytes.load(std::memory_order_relaxed);
         while (transientBytes > peak && !impl.rgPeakTransientBytes.compare_exchange_weak(peak, transientBytes, std::memory_order_relaxed)) {}
 

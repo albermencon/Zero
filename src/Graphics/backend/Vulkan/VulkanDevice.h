@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <span>
+#include <string_view>
 #include <Engine/Graphics/RenderGraph.h>
 #include <vector>
 #include <Engine/Graphics/RHITypes.h>
@@ -277,6 +278,18 @@ namespace Zero
         TracyVkCtx m_tracyVkCtx = nullptr;
 #endif
     private:
+        struct FrameFailureSnapshot
+        {
+            size_t pendingBufferCopyCount = 0;
+            uint64_t pendingBufferCopyBytes = 0;
+            size_t pendingImageUploadCount = 0;
+            size_t drawPacketCount = 0;
+            size_t graphStepCount = 0;
+            uint64_t transientBytes = 0;
+        };
+        FrameFailureSnapshot m_frameFailureSnapshot{};
+        void logFrameFailureDiagnostics(std::string_view context) const;
+
         Window* m_Window;
         std::atomic<bool> m_SwapChainDirty{false};
     };

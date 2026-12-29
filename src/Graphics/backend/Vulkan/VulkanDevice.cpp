@@ -774,7 +774,64 @@ namespace Zero
         catch (const std::exception& e)
         {
             ZERO_CORE_CRITICAL("VulkanDevice::RenderFrame caught exception: {}", e.what());
+            logFrameFailureDiagnostics("RenderFrame");
             throw;
+        }
+    }
+
+    void VulkanDevice::logFrameFailureDiagnostics(std::string_view context) const
+    {
+        size_t bufferCopyCount = m_frameFailureSnapshot.pendingBufferCopyCount;
+        uint64_t bufferCopyBytes = m_frameFailureSnapshot.pendingBufferCopyBytes;
+        if (bufferCopyCount == 0 && !m_pendingBufferCopies.empty())
+        {
+            bufferCopyCount = m_pendingBufferCopies.size();
+            for (const auto& copy : m_pendingBufferCopies)
+                bufferCopyBytes += static_cast<uint64_t>(copy.size);
+        }
+
+        size_t imageUploadCount = m_frameFailureSnapshot.pendingImageUploadCount;
+        if (imageUploadCount == 0 && !m_pendingImageUploads.empty())
+            imageUploadCount = m_pendingImageUploads.size();
+
+        ZERO_CORE_CRITICAL(
+            "VulkanDevice failure diagnostics [{}]: pendingBufferCopies={} ({} bytes), pendingImageUploads={}, drawPackets={}, graphSteps={}, transientBytes={}",
+            context,
+            bufferCopyCount,
+            bufferCopyBytes,
+            imageUploadCount,
+            m_frameFailureSnapshot.drawPacketCount,
+            m_frameFailureSnapshot.graphStepCount,
+            m_frameFailureSnapshot.transientBytes
+        );
+
+        const VmaAllocator allocator = m_memoryAllocator.GetAllocator();
+        if (allocator == VK_NULL_HANDLE)
+        {
+            ZERO_CORE_CRITICAL("VulkanDevice failure diagnostics [{}]: VMA allocator is null", context);
+            return;
+        }
+
+        const VkPhysicalDeviceMemoryProperties* memProps = nullptr;
+        vmaGetMemoryProperties(allocator, &memProps);
+        const uint32_t heapCount = memProps ? std::min<uint32_t>(memProps->memoryHeapCount, VK_MAX_MEMORY_HEAPS) : 0;
+
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(allocator, budgets);
+
+        for (uint32_t i = 0; i < heapCount; ++i)
+        {
+            const VmaBudget& b = budgets[i];
+            ZERO_CORE_CRITICAL(
+                "  VMA heap[{}]: usage={} budget={} blockBytes={} allocationBytes={} allocations={} blocks={}",
+                i,
+                b.usage,
+                b.budget,
+                b.statistics.blockBytes,
+                b.statistics.allocationBytes,
+                b.statistics.allocationCount,
+                b.statistics.blockCount
+            );
         }
     }
 
@@ -2043,6 +2100,13 @@ namespace Zero
     {
         if (m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
+
+        uint64_t copyBytes = 0;
+        for (const auto& copy : m_pendingBufferCopies)
+            copyBytes += static_cast<uint64_t>(copy.size);
+        m_frameFailureSnapshot.pendingBufferCopyCount += m_pendingBufferCopies.size();
+        m_frameFailureSnapshot.pendingBufferCopyBytes += copyBytes;
+        m_frameFailureSnapshot.pendingImageUploadCount += m_pendingImageUploads.size();
 
         const TransferBatchResult batchResult = RecordBatchedBufferCopies(
             m_pendingBufferCopies,
