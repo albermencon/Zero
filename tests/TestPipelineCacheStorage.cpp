@@ -1,4 +1,5 @@
 #include "doctest.h"
+#include "Engine/File/FileSystem.h"
 #include "Graphics/Renderer/core/PipelineCacheStorage.h"
 
 #include <chrono>
@@ -45,8 +46,8 @@ TEST_CASE("PipelineCacheStorage round-trip save and load returns exact payload")
     std::filesystem::remove_all(path.parent_path(), ec);
 
     REQUIRE(Zero::SavePipelineCacheFileAtomic(path, key, payload));
-    CHECK(std::filesystem::exists(path));
-    CHECK_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    CHECK(Zero::FileSystem::Exists(path));
+    CHECK_FALSE(Zero::FileSystem::Exists(path.string() + ".tmp"));
 
     const auto loaded = Zero::LoadPipelineCacheFile(path, key);
     CHECK(loaded == payload);
@@ -110,8 +111,7 @@ TEST_CASE("PipelineCacheStorage missing file returns empty without error")
 {
     const auto key = MakeSampleKey();
     const auto missingPath = MakeTempCachePath("does_not_exist_cache.bin");
-    std::error_code ec;
-    std::filesystem::remove(missingPath, ec);
+    Zero::FileSystem::Delete(missingPath);
 
     const auto loaded = Zero::LoadPipelineCacheFile(missingPath, key);
     CHECK(loaded.empty());

@@ -1,12 +1,13 @@
 #pragma once
 
+#include <Engine/File/FileSystem.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <span>
 #include <string>
 #include <vector>
@@ -146,28 +147,31 @@ namespace Zero
         const std::vector<uint8_t> envelope = BuildPipelineCacheEnvelope(key, payload);
         const std::filesystem::path tmpPath = path.string() + ".tmp";
 
-        {
-            std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!out.is_open())
-                return false;
-            out.write(reinterpret_cast<const char*>(envelope.data()), static_cast<std::streamsize>(envelope.size()));
-            out.flush();
-            if (!out.good())
-            {
-                out.close();
-                std::filesystem::remove(tmpPath, ec);
-                return false;
-            }
-        }
+        auto openRes = FileSystem::Open(tmpPath, FileAccess::Write);
+        if (!openRes)
+            return false;
 
-        ec.clear();
-        std::filesystem::rename(tmpPath, path, ec);
-        if (ec)
+        FileHandle file = *openRes;
+        const std::span<const std::byte> bytes = std::as_bytes(std::span<const uint8_t>(envelope));
+        const auto writeRes = FileSystem::Write(file, bytes, 0);
+        const bool writeOk = writeRes.has_value() && *writeRes == bytes.size();
+        const bool syncOk = writeOk && FileSystem::Sync(file).has_value();
+        FileSystem::Close(file);
+
+        if (!writeOk || !syncOk)
         {
-            std::error_code removeEc;
-            std::filesystem::remove(tmpPath, removeEc);
+            FileSystem::Delete(tmpPath);
             return false;
         }
+
+        if (!FileSystem::AtomicRename(tmpPath, path))
+        {
+            FileSystem::Delete(tmpPath);
+            return false;
+        }
+
+        if (!parent.empty())
+            (void)FileSystem::SyncDirectory(parent);
 
         return true;
     }
@@ -179,24 +183,16 @@ namespace Zero
         if (path.empty())
             return {};
 
-        std::error_code ec;
-        if (!std::filesystem::exists(path, ec) || ec)
+        if (!FileSystem::Exists(path))
             return {};
 
-        const auto fileSize = std::filesystem::file_size(path, ec);
-        if (ec || fileSize < sizeof(PipelineCacheHeader))
+        auto readRes = FileSystem::ReadEntireFile(path);
+        if (!readRes || readRes->data.size() < sizeof(PipelineCacheHeader))
             return {};
 
-        std::vector<uint8_t> fileBytes(static_cast<size_t>(fileSize));
-        {
-            std::ifstream in(path, std::ios::binary);
-            if (!in.is_open())
-                return {};
-            in.read(reinterpret_cast<char*>(fileBytes.data()), static_cast<std::streamsize>(fileBytes.size()));
-            if (!in.good() && static_cast<size_t>(in.gcount()) != fileBytes.size())
-                return {};
-        }
-
+        const std::span<const uint8_t> fileBytes(
+            reinterpret_cast<const uint8_t*>(readRes->data.data()),
+            readRes->data.size());
         const std::span<const uint8_t> payload = ValidateAndExtractPipelineCachePayload(fileBytes, expectedKey);
         if (payload.empty())
             return {};
