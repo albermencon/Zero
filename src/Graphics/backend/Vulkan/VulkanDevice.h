@@ -26,6 +26,7 @@ import vulkan_hpp;
 #include "Graphics/backend/Vulkan/VMA/VulkanMemoryAllocator.h"
 #include "Graphics/backend/Vulkan/UI/VulkanUIRenderer.h"
 #include "Graphics/backend/Vulkan/VulkanTransferBatch.h"
+#include "Graphics/Renderer/core/TextureUploadBatch.h"
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -226,7 +227,9 @@ namespace Zero
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
         TransferBatchScratch m_transferScratch;
         std::vector<PendingImageUpload> m_pendingImageUploads;
-        std::vector<class VulkanTexture*> m_uploadedTexturesToTransition;
+        TextureUploadBatchScratch m_textureUploadScratch;
+        std::vector<PendingTextureUpload> m_pendingTextureUploadsScratch;
+        std::vector<vk::ImageMemoryBarrier2> m_imageBarrierScratch;
     private:
         VulkanInstance m_instance;
         VulkanSurface m_surface;

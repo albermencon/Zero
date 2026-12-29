@@ -812,7 +812,9 @@ namespace Zero
             m_captureBuffer.armed = false;
             m_pendingBufferCopies.clear();
             m_pendingImageUploads.clear();
-            m_uploadedTexturesToTransition.clear();
+            m_textureUploadScratch.clear();
+            m_pendingTextureUploadsScratch.clear();
+            m_imageBarrierScratch.clear();
             m_slabCursor = 0;
 
             for (auto& target : m_graphTargets[currentFrame])
@@ -2234,64 +2236,128 @@ namespace Zero
 
         if (!m_pendingImageUploads.empty())
         {
-            m_uploadedTexturesToTransition.clear();
+            m_pendingTextureUploadsScratch.clear();
+            m_pendingTextureUploadsScratch.reserve(m_pendingImageUploads.size());
 
             for (const auto& up : m_pendingImageUploads)
             {
-                if (!up.texture)
-                    continue;
+                PendingTextureUpload dst{};
+                if (up.texture)
+                {
+                    dst.textureKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(up.texture));
+                    dst.srcOffset = up.srcOffset;
+                    dst.dstX = up.dstX;
+                    dst.dstY = up.dstY;
+                    dst.dstZ = up.dstZ;
+                    dst.width = up.width;
+                    dst.height = up.height;
+                    dst.depth = up.depth;
+                    dst.mipLevel = up.mipLevel;
+                    dst.arrayLayer = up.arrayLayer;
+                    dst.isStorage = hasUsage(up.texture->GetUsage(), ImageUsage::Storage);
+                    dst.mipLevelCount = up.texture->GetMipLevels();
+                    dst.arrayLayerCount = up.texture->GetArrayLayers();
 
-                const vk::ImageLayout oldLayout = up.texture->GetLayout();
-                const uint32_t mipLevels = up.texture->GetMipLevels();
-                const uint32_t layers = up.texture->GetArrayLayers();
-                if (oldLayout == vk::ImageLayout::eUndefined)
-                {
-                    TransitionImageSubresource(
-                        commandBuffer,
-                        up.texture->GetHandle(),
-                        mipLevels,
-                        layers,
-                        vk::ImageLayout::eUndefined,
-                        vk::ImageLayout::eTransferDstOptimal,
-                        vk::PipelineStageFlagBits2::eNone,
-                        vk::AccessFlags2{},
-                        vk::PipelineStageFlagBits2::eTransfer,
-                        vk::AccessFlagBits2::eTransferWrite
-                    );
+                    const vk::ImageLayout oldLayout = up.texture->GetLayout();
+                    if (oldLayout == vk::ImageLayout::eUndefined)
+                        dst.initialState = TextureUploadState::Undefined;
+                    else if (oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal)
+                        dst.initialState = TextureUploadState::ShaderRead;
+                    else if (oldLayout == vk::ImageLayout::eGeneral)
+                        dst.initialState = TextureUploadState::Storage;
+                    else if (oldLayout == vk::ImageLayout::eTransferDstOptimal)
+                        dst.initialState = TextureUploadState::TransferDst;
+                    else
+                        dst.initialState = TextureUploadState::Other;
                 }
-                else if (oldLayout == vk::ImageLayout::eShaderReadOnlyOptimal || oldLayout == vk::ImageLayout::eGeneral)
+                m_pendingTextureUploadsScratch.push_back(dst);
+            }
+
+            auto emitBarrierBatch = [&](std::span<const TextureTransition> transitions)
+            {
+                m_imageBarrierScratch.clear();
+                m_imageBarrierScratch.reserve(transitions.size());
+
+                for (const auto& tr : transitions)
                 {
-                    TransitionImageSubresource(
-                        commandBuffer,
-                        up.texture->GetHandle(),
-                        mipLevels,
-                        layers,
-                        oldLayout,
-                        vk::ImageLayout::eTransferDstOptimal,
-                        vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-                        oldLayout == vk::ImageLayout::eGeneral
-                            ? vk::AccessFlagBits2::eShaderStorageWrite
-                            : vk::AccessFlags2{},
-                        vk::PipelineStageFlagBits2::eTransfer,
-                        vk::AccessFlagBits2::eTransferWrite
-                    );
-                }
-                else if (oldLayout == vk::ImageLayout::eTransferDstOptimal)
-                {
-                    TransitionImageSubresource(
-                        commandBuffer,
-                        up.texture->GetHandle(),
-                        mipLevels,
-                        layers,
-                        vk::ImageLayout::eTransferDstOptimal,
-                        vk::ImageLayout::eTransferDstOptimal,
-                        vk::PipelineStageFlagBits2::eTransfer,
-                        vk::AccessFlagBits2::eTransferWrite,
-                        vk::PipelineStageFlagBits2::eTransfer,
-                        vk::AccessFlagBits2::eTransferWrite
-                    );
+                    VulkanTexture* tex = reinterpret_cast<VulkanTexture*>(static_cast<uintptr_t>(tr.textureKey));
+                    if (!tex)
+                        continue;
+
+                    vk::ImageMemoryBarrier2 barrier{};
+                    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barrier.image = tex->GetHandle();
+                    barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eColor;
+                    barrier.subresourceRange.baseMipLevel = 0;
+                    barrier.subresourceRange.levelCount = tr.mipLevelCount;
+                    barrier.subresourceRange.baseArrayLayer = 0;
+                    barrier.subresourceRange.layerCount = tr.arrayLayerCount;
+
+                    if (tr.newState == TextureUploadState::TransferDst)
+                    {
+                        barrier.newLayout = vk::ImageLayout::eTransferDstOptimal;
+                        barrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                        barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+
+                        if (tr.oldState == TextureUploadState::Undefined)
+                        {
+                            barrier.oldLayout = vk::ImageLayout::eUndefined;
+                            barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+                            barrier.srcAccessMask = vk::AccessFlags2{};
+                        }
+                        else if (tr.oldState == TextureUploadState::ShaderRead || tr.oldState == TextureUploadState::Storage)
+                        {
+                            barrier.oldLayout = (tr.oldState == TextureUploadState::Storage)
+                                ? vk::ImageLayout::eGeneral
+                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+                            barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+                            barrier.srcAccessMask = (tr.oldState == TextureUploadState::Storage)
+                                ? vk::AccessFlagBits2::eShaderStorageWrite
+                                : vk::AccessFlags2{};
+                        }
+                        else if (tr.oldState == TextureUploadState::TransferDst)
+                        {
+                            barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+                            barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                            barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        const bool isStorage = (tr.newState == TextureUploadState::Storage);
+                        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+                        barrier.newLayout = isStorage
+                            ? vk::ImageLayout::eGeneral
+                            : vk::ImageLayout::eShaderReadOnlyOptimal;
+                        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+                        barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+                        barrier.dstAccessMask = isStorage
+                            ? (vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
+                            : vk::AccessFlagBits2::eShaderSampledRead;
+                    }
+
+                    m_imageBarrierScratch.push_back(barrier);
+                    tex->SetLayout(barrier.newLayout);
                 }
 
+                if (!m_imageBarrierScratch.empty())
+                {
+                    vk::DependencyInfo dep{};
+                    dep.imageMemoryBarrierCount = static_cast<uint32_t>(m_imageBarrierScratch.size());
+                    dep.pImageMemoryBarriers = m_imageBarrierScratch.data();
+                    commandBuffer.pipelineBarrier2(dep);
+                }
+            };
+
+            auto emitCopy = [&](const PendingTextureUpload& up)
+            {
+                VulkanTexture* tex = reinterpret_cast<VulkanTexture*>(static_cast<uintptr_t>(up.textureKey));
                 vk::BufferImageCopy region{};
                 region.bufferOffset = up.srcOffset;
                 region.bufferRowLength = 0;
@@ -2299,41 +2365,17 @@ namespace Zero
                 region.imageSubresource = { vk::ImageAspectFlagBits::eColor, up.mipLevel, up.arrayLayer, 1 };
                 region.imageOffset = vk::Offset3D{ static_cast<int32_t>(up.dstX), static_cast<int32_t>(up.dstY), static_cast<int32_t>(up.dstZ) };
                 region.imageExtent = vk::Extent3D{ up.width, up.height, up.depth };
-                commandBuffer.copyBufferToImage(m_stagingBuffer, up.texture->GetHandle(), vk::ImageLayout::eTransferDstOptimal, region);
+                commandBuffer.copyBufferToImage(m_stagingBuffer, tex->GetHandle(), vk::ImageLayout::eTransferDstOptimal, region);
+            };
 
-                up.texture->SetLayout(vk::ImageLayout::eTransferDstOptimal);
+            (void)RecordBatchedTextureUploads(
+                m_pendingTextureUploadsScratch,
+                m_textureUploadScratch,
+                emitBarrierBatch,
+                emitCopy
+            );
 
-                if (std::find(m_uploadedTexturesToTransition.begin(), m_uploadedTexturesToTransition.end(), up.texture) == m_uploadedTexturesToTransition.end())
-                {
-                    m_uploadedTexturesToTransition.push_back(up.texture);
-                }
-            }
-
-            for (VulkanTexture* tex : m_uploadedTexturesToTransition)
-            {
-                const bool isStorage = hasUsage(tex->GetUsage(), ImageUsage::Storage);
-                const vk::ImageLayout finalLayout = isStorage
-                    ? vk::ImageLayout::eGeneral
-                    : vk::ImageLayout::eShaderReadOnlyOptimal;
-                const vk::AccessFlags2 dstAccess = isStorage
-                    ? (vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite)
-                    : vk::AccessFlagBits2::eShaderSampledRead;
-                TransitionImageSubresource(
-                    commandBuffer,
-                    tex->GetHandle(),
-                    tex->GetMipLevels(),
-                    tex->GetArrayLayers(),
-                    vk::ImageLayout::eTransferDstOptimal,
-                    finalLayout,
-                    vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferWrite,
-                    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-                    dstAccess
-                );
-                tex->SetLayout(finalLayout);
-            }
-
-            m_uploadedTexturesToTransition.clear();
+            m_pendingTextureUploadsScratch.clear();
             m_pendingImageUploads.clear();
         }
     }
