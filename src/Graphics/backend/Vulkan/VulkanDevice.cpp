@@ -20,6 +20,7 @@
 #include <bit>
 #include <chrono>
 #include <limits>
+#include <thread>
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
@@ -486,6 +487,13 @@ namespace Zero
     {
         ZERO_PROFILE_FUNCTION();
 
+        if (m_frameSkipped)
+        {
+            m_frameSkipped = false;
+            currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+            return;
+        }
+
         vk::PresentInfoKHR presentInfo{};
         presentInfo.waitSemaphoreCount = 1;
         presentInfo.pWaitSemaphores = &*m_syncobjects.GetRenderFinishedSemaphores()[m_currentImageIndex];
@@ -611,6 +619,7 @@ namespace Zero
         }
 
         m_currentImageIndex = imageIndex;
+        m_frameSkipped = false;
 
         return true;
     }
@@ -686,6 +695,7 @@ namespace Zero
     void VulkanDevice::RenderFrame(FrameData* frame)
     {
         ZERO_PROFILE_FUNCTION();
+        bool inRecording = true;
         try
         {
             m_commandcontext.GetCommandBuffers()[currentFrame].reset();
@@ -693,6 +703,7 @@ namespace Zero
                 ZERO_PROFILE_SCOPE("RecordCommandBuffer");
                 recordCommandBuffer(m_currentImageIndex, frame);
             }
+            inRecording = false;
 
             vk::PipelineStageFlags waitMask(vk::PipelineStageFlagBits::eColorAttachmentOutput);
             vk::SubmitInfo submitInfo{};
@@ -770,6 +781,65 @@ namespace Zero
 #ifdef ZERO_ENABLE_PROFILING
             m_gpuProfiler.MarkSubmitted(currentFrame);
 #endif
+            m_consecutiveOomFrames = 0;
+        }
+        catch (const vk::OutOfDeviceMemoryError& e)
+        {
+            if (!inRecording)
+            {
+                ZERO_CORE_CRITICAL("VulkanDevice::RenderFrame submit hit OutOfDeviceMemory: {}", e.what());
+                logFrameFailureDiagnostics("RenderFrame Submit OutOfDeviceMemory");
+                throw;
+            }
+
+            ++m_consecutiveOomFrames;
+            ZERO_CORE_CRITICAL("VulkanDevice::RenderFrame recording hit OutOfDeviceMemory (consecutive {}/{}): {}",
+                               m_consecutiveOomFrames, kMaxConsecutiveOomFrames, e.what());
+            logFrameFailureDiagnostics("RenderFrame OutOfDeviceMemory");
+
+            try
+            {
+                m_commandcontext.GetCommandBuffers()[currentFrame].reset(vk::CommandBufferResetFlagBits::eReleaseResources);
+            }
+            catch (...)
+            {
+            }
+
+            m_nextBufferStates.clear();
+            m_nextTextureStates.clear();
+            m_nextTextureLayouts.clear();
+            m_recordedCapture = false;
+            m_captureBuffer.armed = false;
+            m_pendingBufferCopies.clear();
+            m_pendingImageUploads.clear();
+            m_uploadedTexturesToTransition.clear();
+            m_slabCursor = 0;
+
+            for (auto& target : m_graphTargets[currentFrame])
+            {
+                if (target.texture)
+                    DestroyTexture(target.texture);
+            }
+            m_graphTargets[currentFrame].clear();
+            for (auto& entry : m_graphBuffers[currentFrame])
+            {
+                if (entry.buffer)
+                    DestroyBuffer(entry.buffer);
+            }
+            m_graphBuffers[currentFrame].clear();
+
+            m_frameSkipped = true;
+            m_SwapChainDirty.store(true, std::memory_order_release);
+
+            if (m_consecutiveOomFrames >= kMaxConsecutiveOomFrames)
+            {
+                ZERO_CORE_CRITICAL("VulkanDevice::RenderFrame exceeded {} consecutive OutOfDeviceMemory frames; aborting",
+                                   kMaxConsecutiveOomFrames);
+                throw;
+            }
+
+            const uint32_t backoffMs = std::min(50u, 4u * m_consecutiveOomFrames);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));
         }
         catch (const std::exception& e)
         {

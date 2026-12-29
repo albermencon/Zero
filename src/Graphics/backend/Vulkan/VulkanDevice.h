@@ -246,6 +246,9 @@ namespace Zero
 
     private:
         uint32_t currentFrame = 0;
+        bool m_frameSkipped = false;
+        uint32_t m_consecutiveOomFrames = 0;
+        static constexpr uint32_t kMaxConsecutiveOomFrames = 30;
         std::atomic<uint64_t> m_submittedEpoch{0};
         std::atomic<uint64_t> m_completedEpoch{0};
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
