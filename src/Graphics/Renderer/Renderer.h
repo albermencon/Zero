@@ -3,6 +3,7 @@
 #include <memory>
 #include <Engine/Core.h>
 #include "Graphics/Renderer/core/Framequeue.h"
+#include "Graphics/Renderer/core/RenderQueueCompaction.h"
 #include <Engine/Thread/Thread.h>
 #include <Engine/Thread/Mutex.h>
 #include <functional>
@@ -104,7 +105,21 @@ namespace Zero
 		std::vector<PipelineCreateRequest> m_scratchPipelineCreates;
 		std::vector<ComputePipelineCreateRequest> m_scratchComputePipelineCreates;
 		std::vector<ResourceDestroyRequest> m_scratchResourceDestroys;
+		struct TextureMetaCreateCommit {
+			uint16_t index = 0;
+			uint16_t generation = 0;
+			uint32_t mipLevels = 0;
+			std::array<uint32_t, kMaxTextureMipLevels> storageBindlessIndices{};
+		};
+		struct TextureMetaUpdateCommit {
+			uint16_t index = 0;
+			uint16_t generation = 0;
+		};
 		std::vector<TextureOpRequest> m_scratchTextureOps;
+		std::vector<TextureMetaCreateCommit> m_scratchTextureCreateCommits;
+		std::vector<TextureMetaUpdateCommit> m_scratchTextureUpdateCommits;
+		std::vector<uint32_t> m_scratchDestroyedTextureIds;
+		FlatKeySet m_scratchDestroyedTextureSet;
 
 #ifdef ZERO_ENABLE_PROFILING
 		mutable Zero::Mutex m_timingsMutex;

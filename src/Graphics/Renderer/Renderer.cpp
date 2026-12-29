@@ -102,6 +102,9 @@ namespace Zero
 			m_scratchComputePipelineCreates.clear();
 			m_scratchResourceDestroys.clear();
 			m_scratchTextureOps.clear();
+			m_scratchTextureCreateCommits.clear();
+			m_scratchTextureUpdateCommits.clear();
+			m_scratchDestroyedTextureIds.clear();
 			impl.Clear();
 			m_deferredDestroys.clear();
 		}
@@ -628,18 +631,17 @@ namespace Zero
 			m_deferredDestroys.push_back({ req.handleValue, static_cast<uint32_t>(req.type), MAX_FRAMES_IN_FLIGHT });
 		}
 
-		for (auto it = m_deferredDestroys.begin(); it != m_deferredDestroys.end(); )
+		CompactUnorderedIf(m_deferredDestroys, [&](DeferredDestroy& item) -> bool
 		{
-			if (it->frameCountdown > 0)
+			if (item.frameCountdown > 0)
 			{
-				it->frameCountdown--;
-				++it;
-				continue;
+				item.frameCountdown--;
+				return false;
 			}
 
-			if (it->type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Buffer))
+			if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Buffer))
 			{
-				BufferHandle handle{ it->handleValue };
+				BufferHandle handle{ item.handleValue };
 				Buffer* buffer = impl.bufferRegistry.GetBackendResource(handle);
 				if (buffer) m_backend->DestroyBuffer(buffer);
 				const uint32_t idx = handle.GetIndex();
@@ -651,14 +653,14 @@ namespace Zero
 				}
 				impl.bufferRegistry.ReclaimSlot(handle);
 			}
-			else if (it->type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Texture))
+			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Texture))
 			{
-				TextureHandle handle{ it->handleValue };
+				TextureHandle handle{ item.handleValue };
 				impl.textureRegistry.ReclaimSlot(handle);
 			}
-			else if (it->type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Pipeline))
+			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Pipeline))
 			{
-				PipelineHandle handle{ it->handleValue };
+				PipelineHandle handle{ item.handleValue };
 				Pipeline* pipeline = impl.pipelineRegistry.GetBackendResource(handle);
 				if (pipeline)
 				{
@@ -670,8 +672,8 @@ namespace Zero
 				impl.pipelineRegistry.ReclaimSlot(handle);
 			}
 
-			it = m_deferredDestroys.erase(it);
-		}
+			return true;
+		});
 
 		m_scratchBufferCreates.clear();
 		m_scratchBufferOps.clear();
@@ -685,6 +687,9 @@ namespace Zero
 		auto& impl = RenderInterfaceImpl::Get();
 		m_scratchTextureOps.clear();
 		m_scratchTextureOps.swap(m_carriedTextureOps);
+		m_scratchTextureCreateCommits.clear();
+		m_scratchTextureUpdateCommits.clear();
+		m_scratchDestroyedTextureIds.clear();
 
 		{
 			Zero::ScopedLock lock(impl.queueMutex);
@@ -724,17 +729,15 @@ namespace Zero
 
 				m_backend->RegisterBindlessTexture(op.handle.GetIndex(), tex);
 				{
-					const uint32_t mipCount = std::min(tex->GetMipLevels(), kMaxTextureMipLevels);
-					Zero::ScopedLock lock(impl.queueMutex);
-					auto& meta = impl.textureMeta[op.handle.GetIndex()];
-					if (meta.alive && meta.generation == op.handle.GetGeneration())
-					{
-						for (uint32_t mip = 0; mip < kMaxTextureMipLevels; ++mip)
-							meta.storageBindlessIndices[mip].store(
-								mip < mipCount ? m_backend->GetStorageBindlessIndex(tex, mip) : UINT32_MAX,
-								std::memory_order_release);
-						meta.mipLevels.store(tex->GetMipLevels(), std::memory_order_release);
-					}
+					const uint32_t texMips = tex->GetMipLevels();
+					const uint32_t mipCount = std::min(texMips, kMaxTextureMipLevels);
+					TextureMetaCreateCommit commit{};
+					commit.index = op.handle.GetIndex();
+					commit.generation = op.handle.GetGeneration();
+					commit.mipLevels = texMips;
+					for (uint32_t mip = 0; mip < kMaxTextureMipLevels; ++mip)
+						commit.storageBindlessIndices[mip] = mip < mipCount ? m_backend->GetStorageBindlessIndex(tex, mip) : UINT32_MAX;
+					m_scratchTextureCreateCommits.push_back(commit);
 				}
 
 				if (!impl.textureRegistry.MarkReady(op.handle, tex))
@@ -779,10 +782,10 @@ namespace Zero
 				if (m_backend->UpdateTexture(tex, upd))
 				{
 					impl.totalTextureUploadedBytes.fetch_add(op.data.size(), std::memory_order_relaxed);
-					Zero::ScopedLock lock(impl.queueMutex);
-					auto& meta = impl.textureMeta[op.handle.GetIndex()];
-					if (meta.alive && meta.generation == op.handle.GetGeneration())
-						++meta.stagedUpdates;
+					m_scratchTextureUpdateCommits.push_back(TextureMetaUpdateCommit{
+						op.handle.GetIndex(),
+						op.handle.GetGeneration()
+					});
 				}
 				else
 				{
@@ -793,14 +796,7 @@ namespace Zero
 
 			case TextureOpRequest::Type::Destroy:
 			{
-				// Drop any pending carried uploads targeting this handle
-				m_carriedTextureOps.erase(
-					std::remove_if(m_carriedTextureOps.begin(), m_carriedTextureOps.end(),
-						[&op](const TextureOpRequest& carried) {
-							return carried.handle == op.handle;
-						}),
-					m_carriedTextureOps.end()
-				);
+				m_scratchDestroyedTextureIds.push_back(op.handle.GetId());
 
 				Texture* tex = impl.textureRegistry.GetBackendResource(op.handle);
 				if (!tex)
@@ -822,6 +818,38 @@ namespace Zero
 			}
 		}
 
+		FilterByRemovedKeys(
+			m_carriedTextureOps,
+			m_scratchDestroyedTextureIds,
+			m_scratchDestroyedTextureSet,
+			[](const TextureOpRequest& carried) { return carried.handle.GetId(); });
+
+		if (!m_scratchTextureCreateCommits.empty() || !m_scratchTextureUpdateCommits.empty())
+		{
+			Zero::ScopedLock lock(impl.queueMutex);
+			for (const auto& commit : m_scratchTextureCreateCommits)
+			{
+				auto& meta = impl.textureMeta[commit.index];
+				if (meta.alive && meta.generation == commit.generation)
+				{
+					for (uint32_t mip = 0; mip < kMaxTextureMipLevels; ++mip)
+						meta.storageBindlessIndices[mip].store(
+							commit.storageBindlessIndices[mip],
+							std::memory_order_release);
+					meta.mipLevels.store(commit.mipLevels, std::memory_order_release);
+				}
+			}
+			for (const auto& commit : m_scratchTextureUpdateCommits)
+			{
+				auto& meta = impl.textureMeta[commit.index];
+				if (meta.alive && meta.generation == commit.generation)
+					++meta.stagedUpdates;
+			}
+		}
+
+		m_scratchTextureCreateCommits.clear();
+		m_scratchTextureUpdateCommits.clear();
+		m_scratchDestroyedTextureIds.clear();
 		m_scratchTextureOps.clear();
 	}
 
@@ -852,25 +880,22 @@ namespace Zero
 		auto& impl = RenderInterfaceImpl::Get();
 		const uint64_t completedEpoch = m_backend->GetCompletedGpuEpoch();
 
-		for (auto it = m_retiredTextures.begin(); it != m_retiredTextures.end(); )
+		CompactUnorderedIf(m_retiredTextures, [&](RetiredTexture& r) -> bool
 		{
 			const bool fenceDone = forceDrainAll ||
-				(it->pendingQueueSubmits == 0 && completedEpoch >= it->retireFenceEpoch);
+				(r.pendingQueueSubmits == 0 && completedEpoch >= r.retireFenceEpoch);
 			if (!fenceDone)
-			{
-				++it;
-				continue;
-			}
+				return false;
 
-			if (it->resource)
+			if (r.resource)
 			{
-				m_backend->UnregisterBindlessTexture(it->handle.GetIndex(), it->resource);
-				m_backend->DestroyTexture(it->resource);
+				m_backend->UnregisterBindlessTexture(r.handle.GetIndex(), r.resource);
+				m_backend->DestroyTexture(r.resource);
 				impl.liveNativeTextures.fetch_sub(1, std::memory_order_relaxed);
 			}
-			impl.textureRegistry.ReclaimSlot(it->handle);
+			impl.textureRegistry.ReclaimSlot(r.handle);
 			impl.retiredTexturesPendingFence.fetch_sub(1, std::memory_order_relaxed);
-			it = m_retiredTextures.erase(it);
-		}
+			return true;
+		});
 	}
 }
