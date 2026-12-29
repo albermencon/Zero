@@ -2044,31 +2044,22 @@ namespace Zero
         if (m_pendingBufferCopies.empty() && m_pendingImageUploads.empty())
             return;
 
-        bool hasUnsyncedBufferTransfers = false;
-        m_scratchWrittenRanges.clear();
-        constexpr size_t kMaxTrackedWriteRanges = 256;
-
-        auto rangesOverlap = [](VkDeviceSize aOff, VkDeviceSize aSize, VkDeviceSize bOff, VkDeviceSize bSize) noexcept {
-            return aOff < bOff + bSize && bOff < aOff + aSize;
-        };
-
-        for (const auto& copy : m_pendingBufferCopies)
-        {
-            bool needsBarrier = false;
-            for (const auto& w : m_scratchWrittenRanges)
-            {
-                const bool srcHazard = (copy.srcBuffer != m_stagingBuffer) &&
-                    (copy.srcBuffer == w.buffer) && rangesOverlap(copy.srcOffset, copy.size, w.offset, w.size);
-                const bool dstHazard =
-                    (copy.dstBuffer == w.buffer) && rangesOverlap(copy.dstOffset, copy.size, w.offset, w.size);
-                if (srcHazard || dstHazard)
-                {
-                    needsBarrier = true;
-                    break;
-                }
-            }
-            if (needsBarrier || m_scratchWrittenRanges.size() >= kMaxTrackedWriteRanges)
-            {
+        const TransferBatchResult batchResult = RecordBatchedBufferCopies(
+            m_pendingBufferCopies,
+            m_stagingBuffer,
+            graphSyncedBuffers,
+            m_transferScratch,
+            [&commandBuffer](VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> regions) {
+                commandBuffer.copyBuffer(
+                    vk::Buffer(src),
+                    vk::Buffer(dst),
+                    vk::ArrayProxy<const vk::BufferCopy>(
+                        static_cast<uint32_t>(regions.size()),
+                        reinterpret_cast<const vk::BufferCopy*>(regions.data())
+                    )
+                );
+            },
+            [&commandBuffer]() {
                 vk::MemoryBarrier2 transferBarrier{};
                 transferBarrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
                 transferBarrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
@@ -2078,20 +2069,9 @@ namespace Zero
                 dep.memoryBarrierCount = 1;
                 dep.pMemoryBarriers = &transferBarrier;
                 commandBuffer.pipelineBarrier2(dep);
-                m_scratchWrittenRanges.clear();
             }
-
-            if (std::ranges::find(graphSyncedBuffers, copy.dstBuffer) == graphSyncedBuffers.end())
-                hasUnsyncedBufferTransfers = true;
-            vk::BufferCopy region{};
-            region.srcOffset = copy.srcOffset;
-            region.dstOffset = copy.dstOffset;
-            region.size = copy.size;
-            commandBuffer.copyBuffer(copy.srcBuffer, copy.dstBuffer, region);
-
-            m_scratchWrittenRanges.push_back({ copy.dstBuffer, copy.dstOffset, copy.size });
-        }
-        m_scratchWrittenRanges.clear();
+        );
+        const bool hasUnsyncedBufferTransfers = batchResult.hasUnsyncedBufferTransfers;
         m_pendingBufferCopies.clear();
 
         if (hasUnsyncedBufferTransfers)

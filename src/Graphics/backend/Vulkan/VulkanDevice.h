@@ -24,6 +24,7 @@ import vulkan_hpp;
 #include "Graphics/backend/Vulkan/Sync/VulkanSyncObjects.h"
 #include "Graphics/backend/Vulkan/VMA/VulkanMemoryAllocator.h"
 #include "Graphics/backend/Vulkan/UI/VulkanUIRenderer.h"
+#include "Graphics/backend/Vulkan/VulkanTransferBatch.h"
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -196,14 +197,7 @@ namespace Zero
         vk::raii::ImageView m_depthImageView{nullptr};
         vk::Format m_depthFormat = vk::Format::eD32Sfloat;
     private:
-        struct PendingBufferCopy
-        {
-            VkBuffer srcBuffer = VK_NULL_HANDLE;
-            VkBuffer dstBuffer = VK_NULL_HANDLE;
-            VkDeviceSize srcOffset = 0;
-            VkDeviceSize dstOffset = 0;
-            VkDeviceSize size = 0;
-        };
+        using PendingBufferCopy = Zero::PendingBufferCopy;
 
         struct PendingImageUpload
         {
@@ -228,15 +222,8 @@ namespace Zero
         size_t m_slabCursor = 0;
         uint32_t m_stagingFlushCount = 0;
 
-        struct WrittenBufferRange
-        {
-            VkBuffer buffer = VK_NULL_HANDLE;
-            VkDeviceSize offset = 0;
-            VkDeviceSize size = 0;
-        };
-
         std::vector<PendingBufferCopy> m_pendingBufferCopies;
-        std::vector<WrittenBufferRange> m_scratchWrittenRanges;
+        TransferBatchScratch m_transferScratch;
         std::vector<PendingImageUpload> m_pendingImageUploads;
         std::vector<class VulkanTexture*> m_uploadedTexturesToTransition;
     private:
