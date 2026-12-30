@@ -25,6 +25,8 @@ namespace Zero
 		const bool ok = m_queue.try_enqueue(std::move(frame));
 		if (ok)
 			Notify();
+		else
+			m_availableSlots.release();
 		return ok;
 	}
 
