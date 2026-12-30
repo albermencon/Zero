@@ -57,7 +57,7 @@ namespace Zero::RG
         bool write;
         Load load;
     };
-    struct Patch { Version value; Binding binding; uint32_t offset; Stage stage; };
+    struct Patch { Version value; Binding binding; uint32_t offset; Stage stage; uint64_t addressOffset = 0; };
     struct Command {
         Op op = Op::DrawList;
         PipelineHandle pipeline{};
@@ -155,7 +155,7 @@ namespace Zero::RG
         void read(Pass pass, Buffer value, Access access, Stage stage = Stage::Fixed);
         Image write(Pass pass, Image old, Access access, Load load, Stage stage = Stage::Fixed);
         Buffer write(Pass pass, Buffer old, Access access, Load load, Stage stage = Stage::Fixed);
-        void patch(Pass pass, Version value, Binding binding, uint32_t offset, Stage stage);
+        void patch(Pass pass, Version value, Binding binding, uint32_t offset, Stage stage, uint64_t addressOffset = 0);
         void dispatchCovering(Pass pass, Image output, std::array<uint32_t,3> localSize);
         void exportImage(Image value);
         void exportBuffer(Buffer value);

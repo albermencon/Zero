@@ -84,6 +84,17 @@ namespace Zero
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
         ImGuiFrame imguiFrame;
 #endif
+        struct FrameArenaState
+        {
+            uint64_t ringBytes = 0;
+            std::vector<uint32_t> overflowBlockIds;
+
+            void Clear() noexcept
+            {
+                ringBytes = 0;
+                overflowBlockIds.clear();
+            }
+        } frameArena;
 
         void Reserve(uint32_t drawCount, uint32_t transformCount,
             uint32_t gpuBatchCount = 0)
@@ -112,6 +123,7 @@ namespace Zero
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
             imguiFrame.Reset();
 #endif
+            frameArena.Clear();
         }
 
         FrameData() = default;

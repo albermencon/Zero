@@ -234,6 +234,7 @@ namespace Zero
             m_captureBuffer.allocation = VK_NULL_HANDLE;
             m_captureBuffer.mapped = nullptr;
         }
+        destroyFrameArena();
         if (m_stagingBuffer != VK_NULL_HANDLE && m_memoryAllocator.GetAllocator() != VK_NULL_HANDLE)
         {
             vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), m_stagingBuffer, m_stagingAllocation);
@@ -527,6 +528,7 @@ namespace Zero
             ZERO_CORE_ERROR("Failed to allocate persistent staging buffer.");
         }
 
+        initFrameArena();
         initPipelineCache();
         initBindlessTextures();
         publishDepth();
@@ -618,6 +620,8 @@ namespace Zero
         if (safe > currentCompleted)
         {
             m_completedEpoch.store(safe, std::memory_order_release);
+            Zero::ScopedLock lock(m_frameArenaMutex);
+            reclaimFrameArenaLocked(safe);
         }
     }
 
@@ -1017,7 +1021,10 @@ namespace Zero
     void VulkanDevice::OnFinished()
     {
         m_device.Get().waitIdle();
-        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
+        const uint64_t completed = m_submittedEpoch.load(std::memory_order_relaxed);
+        m_completedEpoch.store(completed, std::memory_order_release);
+        Zero::ScopedLock lock(m_frameArenaMutex);
+        reclaimFrameArenaLocked(completed);
     }
 
     void VulkanDevice::ArmFrameCapture()
@@ -1077,7 +1084,12 @@ namespace Zero
     {
         if (!m_swapchain.recreateSwapChain(m_currentPolicy))
             return false;
-        m_completedEpoch.store(m_submittedEpoch.load(std::memory_order_relaxed), std::memory_order_release);
+        const uint64_t completed = m_submittedEpoch.load(std::memory_order_relaxed);
+        m_completedEpoch.store(completed, std::memory_order_release);
+        {
+            Zero::ScopedLock lock(m_frameArenaMutex);
+            reclaimFrameArenaLocked(completed);
+        }
         m_syncobjects.recreateSyncObjects();
         destroyDepthResources();
         createDepthResources();
@@ -2189,6 +2201,186 @@ namespace Zero
                 ZERO_CORE_ERROR("Staging buffer uninitialized; dropping update for GPU buffer.");
             }
         }
+    }
+
+    void VulkanDevice::initFrameArena()
+    {
+        const vk::PhysicalDeviceProperties props = m_physicaldevice.Get().getProperties();
+        const uint64_t minAlign = std::max<uint64_t>({
+            16ull,
+            static_cast<uint64_t>(props.limits.minStorageBufferOffsetAlignment),
+            static_cast<uint64_t>(props.limits.minUniformBufferOffsetAlignment)
+        });
+
+        VkBufferCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        info.size = FRAME_RING_SIZE;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocInfo{};
+        allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        VmaAllocationInfo result{};
+        if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &info, &allocInfo,
+                            &m_frameRingBuffer, &m_frameRingAllocation, &result) == VK_SUCCESS &&
+            result.pMappedData)
+        {
+            m_frameRingMappedPtr = static_cast<uint8_t*>(result.pMappedData);
+            vk::BufferDeviceAddressInfo addrInfo{ m_frameRingBuffer };
+            m_frameRingDeviceAddress = static_cast<uint64_t>(m_device.Get().getBufferAddress(addrInfo));
+            m_frameRingArena.Init(FRAME_RING_SIZE, minAlign);
+            ZERO_CORE_INFO("Frame ring arena initialized ({} MB, minAlign={} B).",
+                FRAME_RING_SIZE / (1024 * 1024), m_frameRingArena.MinAlignment());
+        }
+        else
+        {
+            ZERO_CORE_ERROR("Failed to allocate frame ring arena.");
+        }
+    }
+
+    void VulkanDevice::destroyFrameArena() noexcept
+    {
+        Zero::ScopedLock lock(m_frameArenaMutex);
+        const VmaAllocator allocator = m_memoryAllocator.GetAllocator();
+        if (allocator != VK_NULL_HANDLE)
+        {
+            for (auto& block : m_frameArenaOverflows)
+            {
+                if (block.buffer != VK_NULL_HANDLE)
+                    vmaDestroyBuffer(allocator, block.buffer, block.allocation);
+            }
+            if (m_frameRingBuffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(allocator, m_frameRingBuffer, m_frameRingAllocation);
+        }
+        m_frameArenaOverflows.clear();
+        m_frameRingBuffer = VK_NULL_HANDLE;
+        m_frameRingAllocation = VK_NULL_HANDLE;
+        m_frameRingMappedPtr = nullptr;
+        m_frameRingDeviceAddress = 0u;
+        m_frameRingArena.Reset();
+    }
+
+    void VulkanDevice::reclaimFrameArenaLocked(uint64_t completedEpoch) noexcept
+    {
+        m_frameRingArena.ReclaimCompleted(completedEpoch);
+        const VmaAllocator allocator = m_memoryAllocator.GetAllocator();
+        for (size_t i = 0; i < m_frameArenaOverflows.size(); )
+        {
+            auto& block = m_frameArenaOverflows[i];
+            if (block.sealed && completedEpoch >= block.retireEpoch)
+            {
+                if (allocator != VK_NULL_HANDLE && block.buffer != VK_NULL_HANDLE)
+                    vmaDestroyBuffer(allocator, block.buffer, block.allocation);
+                block = m_frameArenaOverflows.back();
+                m_frameArenaOverflows.pop_back();
+            }
+            else
+            {
+                ++i;
+            }
+        }
+    }
+
+    FrameAllocation VulkanDevice::AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment) noexcept
+    {
+        if (byteSize == 0u || !m_frameRingMappedPtr)
+            return {};
+
+        const uint64_t completed = m_completedEpoch.load(std::memory_order_acquire);
+        {
+            Zero::ScopedLock lock(m_frameArenaMutex);
+            reclaimFrameArenaLocked(completed);
+            const auto slice = m_frameRingArena.Allocate(byteSize, alignment);
+            if (slice.IsValid())
+            {
+                frame.frameArena.ringBytes += slice.consumedBytes;
+                return {
+                    slice.offset,
+                    slice.size,
+                    m_frameRingDeviceAddress + slice.offset,
+                    m_frameRingMappedPtr + slice.offset
+                };
+            }
+        }
+
+        const uint64_t alignedSize = std::max<uint64_t>(byteSize, m_frameRingArena.MinAlignment());
+        VkBufferCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        info.size = alignedSize;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocInfo{};
+        allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        VmaAllocationInfo result{};
+        if (vmaCreateBuffer(m_memoryAllocator.GetAllocator(), &info, &allocInfo,
+                            &buffer, &allocation, &result) != VK_SUCCESS || !result.pMappedData)
+        {
+            ZERO_CORE_ERROR("VulkanDevice::AllocateFrameBuffer overflow allocation failed ({} B)", byteSize);
+            return {};
+        }
+
+        vk::BufferDeviceAddressInfo addrInfo{ buffer };
+        const uint64_t deviceAddress = static_cast<uint64_t>(m_device.Get().getBufferAddress(addrInfo));
+        try
+        {
+            Zero::ScopedLock lock(m_frameArenaMutex);
+            const uint32_t id = m_nextFrameOverflowId++;
+            m_frameArenaOverflows.push_back({
+                id,
+                buffer,
+                allocation,
+                static_cast<uint8_t*>(result.pMappedData),
+                alignedSize,
+                deviceAddress,
+                0u,
+                false
+            });
+            frame.frameArena.overflowBlockIds.push_back(id);
+        }
+        catch (...)
+        {
+            vmaDestroyBuffer(m_memoryAllocator.GetAllocator(), buffer, allocation);
+            return {};
+        }
+
+        return { 0u, byteSize, deviceAddress, result.pMappedData };
+    }
+
+    void VulkanDevice::CommitFrameAllocations(FrameData* frame, bool) noexcept
+    {
+        if (!frame || (frame->frameArena.ringBytes == 0u && frame->frameArena.overflowBlockIds.empty()))
+            return;
+
+        const uint64_t targetEpoch = m_submittedEpoch.load(std::memory_order_relaxed);
+        Zero::ScopedLock lock(m_frameArenaMutex);
+        if (frame->frameArena.ringBytes > 0u)
+            m_frameRingArena.SealFrame(frame->frameArena.ringBytes, targetEpoch);
+        for (uint32_t id : frame->frameArena.overflowBlockIds)
+        {
+            for (auto& block : m_frameArenaOverflows)
+            {
+                if (block.id == id)
+                {
+                    block.sealed = true;
+                    block.retireEpoch = targetEpoch;
+                    break;
+                }
+            }
+        }
+        frame->frameArena.Clear();
     }
 
     void VulkanDevice::CopyBuffer(Buffer* src, size_t srcOffset, Buffer* dst, size_t dstOffset, size_t sizeBytes)

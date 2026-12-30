@@ -667,6 +667,22 @@ namespace Zero
         return true;
     }
 
+    FrameAllocation RenderInterface::AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment) const noexcept
+    {
+        return Renderer::Get().AllocateFrameBuffer(frame, byteSize, alignment);
+    }
+
+    FrameAllocation RenderInterface::UploadFrameBuffer(FrameData& frame, const void* data, uint64_t byteSize, uint64_t alignment) const noexcept
+    {
+        if (!data || byteSize == 0)
+            return {};
+        FrameAllocation alloc = AllocateFrameBuffer(frame, byteSize, alignment);
+        if (!alloc)
+            return {};
+        std::memcpy(alloc.mappedPtr, data, static_cast<size_t>(byteSize));
+        return alloc;
+    }
+
     RenderInterface::RenderGraphStats RenderInterface::GetRenderGraphStats() const noexcept
     {
         auto& impl = RenderInterfaceImpl::Get();

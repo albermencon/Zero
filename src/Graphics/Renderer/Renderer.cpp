@@ -358,7 +358,10 @@ namespace Zero
 #endif
 			{
 				if (frame)
+				{
+					m_backend->CommitFrameAllocations(frame, false);
 					frame->Clear();
+				}
 				ProcessTextureRequests(false);
 				AdvanceRetiredTextureSubmits(false);
 				AdvanceDeferredDestroySubmits(false);
@@ -418,7 +421,12 @@ namespace Zero
 #ifdef ZERO_ENABLE_PROFILING
 			const auto tPostStart = Clock::now();
 #endif
-			if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
+			if (frame)
+			{
+				m_backend->CommitFrameAllocations(frame, true);
+				frame->graph.clear();
+				frame->sceneGraph = {};
+			}
 			m_queue.FrameConsumed();
 			AdvanceRetiredTextureSubmits(true);
 			AdvanceDeferredDestroySubmits(true);
@@ -475,6 +483,13 @@ namespace Zero
 		if (!m_initialized.load(std::memory_order_acquire) || !m_backend)
 			return 0;
 		return m_backend->GetCompletedGpuEpoch();
+	}
+
+	FrameAllocation Renderer::AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment) noexcept
+	{
+		if (!m_initialized.load(std::memory_order_acquire) || !m_backend)
+			return {};
+		return m_backend->AllocateFrameBuffer(frame, byteSize, alignment);
 	}
 
 	void Renderer::ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept

@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <Engine/Graphics/RHITypes.h>
+#include <Engine/Graphics/RenderInterface.h>
 
 namespace Zero
 {
@@ -15,6 +16,8 @@ namespace Zero
     struct ComputePipelineDesc;
     struct ImageDesc;
     struct TextureUpdate;
+    struct FrameAllocation;
+    struct FrameData;
 
     class GraphicsDevice
     {
@@ -74,6 +77,9 @@ namespace Zero
         // If dst is CPU-visible, memcpy directly.
         // If dst is GPU-only, memcpy to internal staging buffer and record copy command.
         virtual void CopyBuffer(Buffer* src, size_t srcOffset, Buffer* dst, size_t dstOffset, size_t sizeBytes) = 0;
+
+        [[nodiscard]] virtual FrameAllocation AllocateFrameBuffer(FrameData&, uint64_t, uint64_t = 0) noexcept { return {}; }
+        virtual void CommitFrameAllocations(FrameData*, bool) noexcept {}
 
         virtual void OnFinished() = 0;
 

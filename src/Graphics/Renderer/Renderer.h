@@ -61,6 +61,7 @@ namespace Zero
 		void ToggleGpuProfilePipelineExpanded(uint32_t pipelineId);
 		[[nodiscard]] uint64_t GetLastSubmittedEpoch() const noexcept;
 		[[nodiscard]] uint64_t GetCompletedGpuEpoch() const noexcept;
+		[[nodiscard]] FrameAllocation AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment = 0) noexcept;
 		void ReportMainThreadTimings(float frameMs, float acquireSlotMs) noexcept;
 
 	private:

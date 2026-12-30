@@ -30,6 +30,8 @@ import vulkan_hpp;
 #include "Graphics/Renderer/core/TextureUploadBatch.h"
 #include "Graphics/Renderer/core/StagingSlabState.h"
 #include "Graphics/Renderer/core/PipelineCacheStorage.h"
+#include "Graphics/Renderer/core/FrameRingArena.h"
+#include <Engine/Thread/Mutex.h>
 
 #ifdef ZERO_ENABLE_PROFILING
 #include "Graphics/backend/Vulkan/Debug/VulkanGpuProfiler.h"
@@ -79,6 +81,8 @@ namespace Zero
         virtual void DestroyBuffer(Buffer* buffer) override;
         virtual void UpdateBuffer(Buffer* dst, size_t dstOffset, const void* data, size_t sizeBytes) override;
         virtual void CopyBuffer(Buffer* src, size_t srcOffset, Buffer* dst, size_t dstOffset, size_t sizeBytes) override;
+        [[nodiscard]] virtual FrameAllocation AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment = 0) noexcept override;
+        virtual void CommitFrameAllocations(FrameData* frame, bool attemptedSubmit) noexcept override;
 
         virtual GraphicsPipeline* CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
         virtual void DestroyGraphicsPipeline(GraphicsPipeline* pipeline) override;
@@ -266,6 +270,29 @@ namespace Zero
         std::atomic<uint64_t> m_completedEpoch{0};
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
         void pollCompletedEpochs() noexcept;
+        void initFrameArena();
+        void destroyFrameArena() noexcept;
+        void reclaimFrameArenaLocked(uint64_t completedEpoch) noexcept;
+        static constexpr size_t FRAME_RING_SIZE = 4u * 1024u * 1024u;
+        struct FrameArenaOverflow
+        {
+            uint32_t id = 0u;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            uint8_t* mappedPtr = nullptr;
+            uint64_t size = 0u;
+            uint64_t deviceAddress = 0u;
+            uint64_t retireEpoch = 0u;
+            bool sealed = false;
+        };
+        Zero::Mutex m_frameArenaMutex;
+        VkBuffer m_frameRingBuffer = VK_NULL_HANDLE;
+        VmaAllocation m_frameRingAllocation = VK_NULL_HANDLE;
+        uint8_t* m_frameRingMappedPtr = nullptr;
+        uint64_t m_frameRingDeviceAddress = 0u;
+        FrameRingArena m_frameRingArena;
+        std::vector<FrameArenaOverflow> m_frameArenaOverflows;
+        uint32_t m_nextFrameOverflowId = 1u;
         uint64_t m_nextTextureVersion = 1;
         void initBindlessTextures();
         void initPipelineCache();

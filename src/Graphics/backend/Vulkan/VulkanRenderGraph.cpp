@@ -515,6 +515,9 @@ namespace Zero
                             if(!p.buffer) return fail(node.name, ": missing buffer for device address");
                             auto addr=p.buffer->GetDeviceAddress();
                             if(!addr) return fail(node.name, ": missing device address");
+                            if(patch.addressOffset > p.buffer->GetSize())
+                                return fail(node.name, ": device address offset out of bounds");
+                            addr += patch.addressOffset;
                             std::memcpy(c.constants.data()+patch.offset,&addr,sizeof(addr)); continue;
                         }
                         case Binding::SampledIndex: value=p.sampled; break;

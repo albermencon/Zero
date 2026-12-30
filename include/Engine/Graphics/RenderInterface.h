@@ -9,6 +9,18 @@
 
 namespace Zero
 {
+    struct FrameData;
+
+    struct FrameAllocation
+    {
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        uint64_t deviceAddress = 0;
+        void* mappedPtr = nullptr;
+
+        [[nodiscard]] explicit operator bool() const noexcept { return mappedPtr != nullptr; }
+    };
+
     // RenderInterface
     //
     //   Single public entry point for all GPU resource operations.
@@ -140,6 +152,11 @@ namespace Zero
 
         // Lock-free host copy into a persistently mapped coherent CPUtoGPU buffer.
         [[nodiscard]] bool WriteMappedBuffer(BufferHandle handle, const void* data, uint64_t byteSize, uint64_t offset = 0) const noexcept;
+
+        // Allocates a GPU-epoch-gated slice from Zero's persistently mapped HOST_COHERENT frame ring arena.
+        // Returns a synchronous device address valid until the GPU finishes the associated FrameData.
+        [[nodiscard]] FrameAllocation AllocateFrameBuffer(FrameData& frame, uint64_t byteSize, uint64_t alignment = 0) const noexcept;
+        [[nodiscard]] FrameAllocation UploadFrameBuffer(FrameData& frame, const void* data, uint64_t byteSize, uint64_t alignment = 0) const noexcept;
 
         [[nodiscard]] RHI::FrameTimingStats GetFrameTimings() const;
         void SetGpuProfilerEnabled(bool enabled);

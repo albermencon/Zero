@@ -216,8 +216,8 @@ namespace Zero::RG
     void Graph::read(Pass p, Buffer v, Access a, Stage s) { use(p,v,Kind::Buffer,a,s,false,Load::Preserve); }
     Image Graph::write(Pass p, Image v, Access a, Load l, Stage s) { return {use(p,v,Kind::Image,a,s,true,l)}; }
     Buffer Graph::write(Pass p, Buffer v, Access a, Load l, Stage s) { return {use(p,v,Kind::Buffer,a,s,true,l)}; }
-    void Graph::patch(Pass p, Version v, Binding b, uint32_t offset, Stage s) {
-        if (check(p)) nodes_[p.index].patches.push_back({v,b,offset,s});
+    void Graph::patch(Pass p, Version v, Binding b, uint32_t offset, Stage s, uint64_t addressOffset) {
+        if (check(p)) nodes_[p.index].patches.push_back({v,b,offset,s,addressOffset});
     }
     void Graph::exportImage(Image value) { read(add("Export image", {.op=Op::Export}), value, Access::External); }
     void Graph::exportBuffer(Buffer value) { read(add("Export buffer", {.op=Op::Export}), value, Access::External); }
