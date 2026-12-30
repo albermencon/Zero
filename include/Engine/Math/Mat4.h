@@ -15,7 +15,10 @@ namespace Zero
 
 		static Mat4 LookAt(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept;
 		static Mat4 Perspective(float fovRadians, float aspect, float zNear, float zFar) noexcept;
+		static Mat4 PerspectiveReverseZ(float fovRadians, float aspect, float zNear, float zFar) noexcept;
+		static Mat4 PerspectiveReverseZInfinite(float fovRadians, float aspect, float zNear) noexcept;
 		static Mat4 Orthographic(float left, float right, float bottom, float top, float zNear, float zFar) noexcept;
+		static Mat4 OrthographicReverseZ(float left, float right, float bottom, float top, float zNear, float zFar) noexcept;
 
 		static Mat4 Translate(const Vec3& v) noexcept;
 		static Mat4 Scale(const Vec3& v) noexcept;

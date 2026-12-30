@@ -439,6 +439,62 @@ TEST_CASE("Mat4 Operations")
 		CHECK(ApproxEqual(farNdcZ, 1.0f, 1e-4f));
 	}
 
+	SUBCASE("PerspectiveReverseZ (Vulkan NDC [1, 0], Y inverted)")
+	{
+		constexpr float fov = 1.04719755f;
+		constexpr float aspect = 16.0f / 9.0f;
+		constexpr float zNear = 0.1f;
+		constexpr float zFar = 1000.0f;
+
+		Mat4 p = Mat4::PerspectiveReverseZ(fov, aspect, zNear, zFar);
+
+		float tanHalfFov = std::tan(fov * 0.5f);
+		CHECK(ApproxEqual(p.m[5], -1.0f / tanHalfFov));
+
+		Vec4 nearClip = p * Vec4(0.0f, 0.0f, -zNear, 1.0f);
+		CHECK(ApproxEqual(nearClip.z / nearClip.w, 1.0f, 1e-4f));
+
+		const float zMid = 10.0f;
+		Vec4 midClip = p * Vec4(0.0f, 0.0f, -zMid, 1.0f);
+		const float midExpected = (zNear * (zFar - zMid)) / (zMid * (zFar - zNear));
+		CHECK(ApproxEqual(midClip.z / midClip.w, midExpected, 1e-4f));
+
+		Vec4 farClip = p * Vec4(0.0f, 0.0f, -zFar, 1.0f);
+		CHECK(ApproxEqual(farClip.z / farClip.w, 0.0f, 1e-4f));
+
+		Mat4 inv = p.Inverse();
+		CHECK(Mat4ApproxEqual(p * inv, Mat4::Identity(), 1e-4f));
+	}
+
+	SUBCASE("PerspectiveReverseZInfinite (Vulkan NDC [1, 0], Y inverted)")
+	{
+		constexpr float fov = 1.04719755f;
+		constexpr float aspect = 16.0f / 9.0f;
+		constexpr float zNear = 0.1f;
+
+		Mat4 p = Mat4::PerspectiveReverseZInfinite(fov, aspect, zNear);
+
+		float tanHalfFov = std::tan(fov * 0.5f);
+		CHECK(ApproxEqual(p.m[5], -1.0f / tanHalfFov));
+		CHECK(p.m[10] == 0.0f);
+		CHECK(p.m[11] == -1.0f);
+		CHECK(p.m[14] == zNear);
+
+		Vec4 nearClip = p * Vec4(0.0f, 0.0f, -zNear, 1.0f);
+		CHECK(ApproxEqual(nearClip.z / nearClip.w, 1.0f, 1e-4f));
+
+		Vec4 midClip = p * Vec4(0.0f, 0.0f, -10.0f, 1.0f);
+		CHECK(ApproxEqual(midClip.z / midClip.w, zNear / 10.0f, 1e-5f));
+
+		Vec4 veryFarClip = p * Vec4(0.0f, 0.0f, -1.0e6f, 1.0f);
+		CHECK(ApproxEqual(veryFarClip.z / veryFarClip.w, zNear / 1.0e6f, 1e-6f));
+		CHECK((veryFarClip.z / veryFarClip.w) > 0.0f);
+
+		Mat4 inv = p.Inverse();
+		CHECK(Mat4ApproxEqual(p * inv, Mat4::Identity(), 1e-4f));
+		CHECK(Mat4ApproxEqual(inv * p, Mat4::Identity(), 1e-4f));
+	}
+
 	SUBCASE("Orthographic (Vulkan NDC [0, 1] depth)")
 	{
 		constexpr float left = -10.0f;
@@ -473,6 +529,39 @@ TEST_CASE("Mat4 Operations")
 
 		Vec4 bottomPoint(0.0f, bottom, -zNear, 1.0f);
 		Vec4 bottomClip = ortho * bottomPoint;
+		CHECK(ApproxEqual(bottomClip.y, 1.0f, 1e-4f));
+	}
+
+	SUBCASE("OrthographicReverseZ (Vulkan NDC [1, 0] depth)")
+	{
+		constexpr float left = -10.0f;
+		constexpr float right = 10.0f;
+		constexpr float bottom = -5.0f;
+		constexpr float top = 5.0f;
+		constexpr float zNear = 1.0f;
+		constexpr float zFar = 100.0f;
+
+		Mat4 ortho = Mat4::OrthographicReverseZ(left, right, bottom, top, zNear, zFar);
+
+		Vec4 nearClip = ortho * Vec4(0.0f, 0.0f, -zNear, 1.0f);
+		CHECK(ApproxEqual(nearClip.z, 1.0f, 1e-4f));
+
+		Vec4 midClip = ortho * Vec4(0.0f, 0.0f, -50.5f, 1.0f);
+		CHECK(ApproxEqual(midClip.z, 0.5f, 1e-4f));
+
+		Vec4 farClip = ortho * Vec4(0.0f, 0.0f, -zFar, 1.0f);
+		CHECK(ApproxEqual(farClip.z, 0.0f, 1e-4f));
+
+		Vec4 rightClip = ortho * Vec4(right, 0.0f, -zNear, 1.0f);
+		CHECK(ApproxEqual(rightClip.x, 1.0f, 1e-4f));
+
+		Vec4 leftClip = ortho * Vec4(left, 0.0f, -zNear, 1.0f);
+		CHECK(ApproxEqual(leftClip.x, -1.0f, 1e-4f));
+
+		Vec4 topClip = ortho * Vec4(0.0f, top, -zNear, 1.0f);
+		CHECK(ApproxEqual(topClip.y, -1.0f, 1e-4f));
+
+		Vec4 bottomClip = ortho * Vec4(0.0f, bottom, -zNear, 1.0f);
 		CHECK(ApproxEqual(bottomClip.y, 1.0f, 1e-4f));
 	}
 

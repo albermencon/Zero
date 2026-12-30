@@ -63,6 +63,34 @@ namespace Zero
 		return res;
 	}
 
+	Mat4 Mat4::PerspectiveReverseZ(float fovRadians, float aspect, float zNear, float zFar) noexcept
+	{
+		Mat4 res{};
+		const float tanHalfFov = std::tan(fovRadians * 0.5f);
+
+		res.m[0] = 1.0f / (aspect * tanHalfFov);
+		res.m[5] = -1.0f / tanHalfFov;
+		res.m[10] = zNear / (zFar - zNear);
+		res.m[11] = -1.0f;
+		res.m[14] = (zFar * zNear) / (zFar - zNear);
+
+		return res;
+	}
+
+	Mat4 Mat4::PerspectiveReverseZInfinite(float fovRadians, float aspect, float zNear) noexcept
+	{
+		Mat4 res{};
+		const float tanHalfFov = std::tan(fovRadians * 0.5f);
+
+		res.m[0] = 1.0f / (aspect * tanHalfFov);
+		res.m[5] = -1.0f / tanHalfFov;
+		res.m[10] = 0.0f;
+		res.m[11] = -1.0f;
+		res.m[14] = zNear;
+
+		return res;
+	}
+
 	Mat4 Mat4::Orthographic(float left, float right, float bottom, float top, float zNear, float zFar) noexcept
 	{
 		Mat4 res{};
@@ -72,6 +100,19 @@ namespace Zero
 		res.m[12] = -(right + left) / (right - left);
 		res.m[13] = (top + bottom) / (top - bottom);
 		res.m[14] = zNear / (zNear - zFar);
+		res.m[15] = 1.0f;
+		return res;
+	}
+
+	Mat4 Mat4::OrthographicReverseZ(float left, float right, float bottom, float top, float zNear, float zFar) noexcept
+	{
+		Mat4 res{};
+		res.m[0] = 2.0f / (right - left);
+		res.m[5] = -2.0f / (top - bottom);
+		res.m[10] = 1.0f / (zFar - zNear);
+		res.m[12] = -(right + left) / (right - left);
+		res.m[13] = (top + bottom) / (top - bottom);
+		res.m[14] = zFar / (zFar - zNear);
 		res.m[15] = 1.0f;
 		return res;
 	}

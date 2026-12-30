@@ -143,6 +143,52 @@ TEST_CASE("Frustum Plane Extraction and AABB Culling")
 	}
 }
 
+TEST_CASE("Frustum Plane Extraction Reverse-Z Finite and Infinite")
+{
+	constexpr float fov = 1.57079632679f; // 90 degrees
+	constexpr float aspect = 1.0f;
+	constexpr float zNear = 1.0f;
+	constexpr float zFar = 100.0f;
+	const Mat4 view = Mat4::Identity();
+
+	SUBCASE("Finite reverse-Z")
+	{
+		const Mat4 vp = Mat4::PerspectiveReverseZ(fov, aspect, zNear, zFar) * view;
+		const Frustum frustum = Frustum::FromViewProj(vp, true);
+
+		CHECK(frustum.TestAABB(-1.0f, -1.0f, -11.0f, 1.0f, 1.0f, -9.0f));
+		CHECK_FALSE(frustum.TestAABB(-1.0f, -1.0f, 9.0f, 1.0f, 1.0f, 11.0f));
+		CHECK_FALSE(frustum.TestAABB(-0.1f, -0.1f, -0.6f, 0.1f, 0.1f, -0.4f));
+		CHECK_FALSE(frustum.TestAABB(-1.0f, -1.0f, -120.0f, 1.0f, 1.0f, -110.0f));
+		CHECK_FALSE(frustum.TestAABB(45.0f, -1.0f, -11.0f, 55.0f, 1.0f, -9.0f));
+		CHECK(frustum.TestAABB(-12.0f, -1.0f, -11.0f, -8.0f, 1.0f, -9.0f));
+	}
+
+	SUBCASE("Infinite reverse-Z")
+	{
+		const Mat4 vp = Mat4::PerspectiveReverseZInfinite(fov, aspect, zNear) * view;
+		const Frustum frustum = Frustum::FromViewProj(vp, true);
+
+		for (int i = 0; i < 6; ++i)
+		{
+			CHECK(std::isfinite(frustum.planes[i].a));
+			CHECK(std::isfinite(frustum.planes[i].b));
+			CHECK(std::isfinite(frustum.planes[i].c));
+			CHECK(std::isfinite(frustum.planes[i].d));
+		}
+		CHECK(frustum.planes[5].a == 0.0f);
+		CHECK(frustum.planes[5].b == 0.0f);
+		CHECK(frustum.planes[5].c == 0.0f);
+		CHECK(frustum.planes[5].d == zNear);
+
+		CHECK(frustum.TestAABB(-1.0f, -1.0f, -11.0f, 1.0f, 1.0f, -9.0f));
+		CHECK(frustum.TestAABB(-1.0f, -1.0f, -1.0e5f, 1.0f, 1.0f, -9.0e4f));
+		CHECK_FALSE(frustum.TestAABB(-1.0f, -1.0f, 9.0f, 1.0f, 1.0f, 11.0f));
+		CHECK_FALSE(frustum.TestAABB(-0.1f, -0.1f, -0.6f, 0.1f, 0.1f, -0.4f));
+		CHECK_FALSE(frustum.TestAABB(45.0f, -1.0f, -11.0f, 55.0f, 1.0f, -9.0f));
+	}
+}
+
 TEST_CASE("Frustum SIMD Batch Culling Equivalence")
 {
 	Mat4 proj{};

@@ -25,7 +25,7 @@ namespace Zero
 	{
 		FrustumPlane planes[6];
 
-		static Frustum FromViewProj(const Mat4& vp) noexcept;
+		static Frustum FromViewProj(const Mat4& vp, bool reverseDepth = false) noexcept;
 
 		[[nodiscard]] bool TestAABB(float minX, float minY, float minZ,
 		                            float maxX, float maxY, float maxZ,

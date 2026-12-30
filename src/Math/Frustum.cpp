@@ -25,7 +25,7 @@ namespace Zero
 		}
 	}
 
-	Frustum Frustum::FromViewProj(const Mat4& vp) noexcept
+	Frustum Frustum::FromViewProj(const Mat4& vp, bool reverseDepth) noexcept
 	{
 		Frustum f;
 		const float m00 = vp.m[0],  m01 = vp.m[4],  m02 = vp.m[8],  m03 = vp.m[12];
@@ -33,18 +33,20 @@ namespace Zero
 		const float m20 = vp.m[2],  m21 = vp.m[6],  m22 = vp.m[10], m23 = vp.m[14];
 		const float m30 = vp.m[3],  m31 = vp.m[7],  m32 = vp.m[11], m33 = vp.m[15];
 
-		// Left plane: r3 + r0
 		f.planes[0] = { m30 + m00, m31 + m01, m32 + m02, m33 + m03 };
-		// Right plane: r3 - r0
 		f.planes[1] = { m30 - m00, m31 - m01, m32 - m02, m33 - m03 };
-		// Bottom plane: r3 + r1
 		f.planes[2] = { m30 + m10, m31 + m11, m32 + m12, m33 + m13 };
-		// Top plane: r3 - r1
 		f.planes[3] = { m30 - m10, m31 - m11, m32 - m12, m33 - m13 };
-		// Near plane: r2 (Vulkan depth [0, 1])
-		f.planes[4] = { m20,       m21,       m22,       m23 };
-		// Far plane: r3 - r2
-		f.planes[5] = { m30 - m20, m31 - m21, m32 - m22, m33 - m23 };
+		if (reverseDepth)
+		{
+			f.planes[4] = { m30 - m20, m31 - m21, m32 - m22, m33 - m23 };
+			f.planes[5] = { m20,       m21,       m22,       m23 };
+		}
+		else
+		{
+			f.planes[4] = { m20,       m21,       m22,       m23 };
+			f.planes[5] = { m30 - m20, m31 - m21, m32 - m22, m33 - m23 };
+		}
 
 		for (int i = 0; i < 6; ++i)
 		{
