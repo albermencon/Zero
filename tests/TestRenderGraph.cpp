@@ -481,7 +481,7 @@ TEST_CASE("RenderGraph - R32F Hi-Z mip chain frame 0 and frame 1+ WAR ordering")
         auto prepass = g.add("DepthPrepass", {.op = Op::DrawList});
         depth = g.write(prepass, depth, Access::DepthWrite, Load::Clear);
 
-        auto cull = g.add("ChunkCull", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 8}, true);
+        auto cull = g.add("Cull", {.op = Op::Dispatch, .pipeline = {1}, .constantSize = 8}, true);
         auto hiz = g.importTexture({7}, Format::R32F, {17, 9, 1}, prevValid);
         if (prevValid || readUninitialized) {
             g.read(cull, hiz, Access::Sample, Stage::Compute);
@@ -569,7 +569,7 @@ TEST_CASE("RenderGraph - R32F Hi-Z mip chain frame 0 and frame 1+ WAR ordering")
             return e.value.resource == hizRes1 && e.value.number == 1 && std::string(e.reason) == "WAR";
         });
         REQUIRE(warIt != p1.edges.end());
-        CHECK(g1.nodes()[warIt->from].name == "ChunkCull");
+        CHECK(g1.nodes()[warIt->from].name == "Cull");
         CHECK(g1.nodes()[warIt->to].name == "HiZ mip 0");
 
         for (const auto& step : p1.steps) {
