@@ -951,3 +951,97 @@ TEST_CASE("RenderGraph - typed push constant command helpers") {
     CHECK(g.nodes()[composite.index].command.op == Op::FullscreenTriangle);
     CHECK(g.nodes()[composite.index].command.constantSize == sizeof(FullscreenParams));
 }
+
+TEST_CASE("RenderGraph - DepthRead stays DepthReadOnly before DepthWrite Preserve") {
+    Graph g;
+    auto depth = g.image("Depth", {.source = Source::SceneDepth, .format = Format::Depth32});
+    auto aux = g.image("AuxId", {.format = Format::R32UInt});
+    auto halfRes = g.image("HalfRes", {.format = Format::R32UInt, .extent = {.divisor = 2}});
+    auto color = g.image("Color", {.source = Source::Swapchain, .format = Format::Surface});
+
+    auto prepass = g.add("Depth prepass", {.op = Op::DrawList});
+    aux = g.write(prepass, aux, Access::Color, Load::Clear);
+    depth = g.write(prepass, depth, Access::DepthWrite, Load::Clear);
+
+    auto halfPass = g.add("Half-res compute", {.op = Op::Dispatch, .pipeline = {1}});
+    g.read(halfPass, depth, Access::Sample, Stage::Compute);
+    g.read(halfPass, aux, Access::Sample, Stage::Compute);
+    halfRes = g.write(halfPass, halfRes, Access::StorageWrite, Load::Discard, Stage::Compute);
+    g.dispatchCovering(halfPass, halfRes, {8, 8, 1});
+
+    auto resolve = g.add("Resolve", {.op = Op::FullscreenTriangle, .pipeline = {2}});
+    color = g.write(resolve, color, Access::Color, Load::Clear);
+    g.read(resolve, depth, Access::DepthRead);
+    g.read(resolve, aux, Access::Sample, Stage::Fragment);
+    g.read(resolve, halfRes, Access::Sample, Stage::Fragment);
+
+    auto opaque = g.add("Opaque", {.op = Op::DrawList});
+    color = g.write(opaque, color, Access::Color, Load::Preserve);
+    depth = g.write(opaque, depth, Access::DepthWrite, Load::Preserve);
+    g.after(opaque, resolve);
+    g.present(color);
+
+    const auto plan = g.compile(128, 72);
+    REQUIRE_MESSAGE(bool(plan), plan.error);
+
+    auto findStep = [&](Pass p) -> const Step* {
+        for (const auto& s : plan.steps) {
+            for (const uint32_t idx : s.passes) {
+                if (idx == p.index)
+                    return &s;
+            }
+        }
+        return nullptr;
+    };
+
+    const Step* prepassStep = findStep(prepass);
+    const Step* halfStep = findStep(halfPass);
+    const Step* resolveStep = findStep(resolve);
+    const Step* opaqueStep = findStep(opaque);
+    REQUIRE(prepassStep != nullptr);
+    REQUIRE(halfStep != nullptr);
+    REQUIRE(resolveStep != nullptr);
+    REQUIRE(opaqueStep != nullptr);
+
+    CHECK_FALSE(prepassStep->depth.readOnly);
+    CHECK(prepassStep->depth.store);
+    CHECK(resolveStep->depth.readOnly);
+    CHECK_FALSE(opaqueStep->depth.readOnly);
+    CHECK(opaqueStep->depth.load == Load::Preserve);
+    CHECK(resolveStep != opaqueStep);
+
+    int depthToReadOnly = 0;
+    int readOnlyToDepth = 0;
+    for (const auto& s : plan.steps) {
+        for (const auto& b : s.barriers) {
+            if (b.resource != depth.resource)
+                continue;
+            if (b.before.layout == Layout::Depth && b.after.layout == Layout::DepthReadOnly) {
+                ++depthToReadOnly;
+                CHECK((b.after.stages & bit(Stage::Compute)) != 0);
+                CHECK((b.after.accesses & bit(Access::Sample)) != 0);
+                CHECK((b.after.accesses & bit(Access::DepthRead)) != 0);
+            } else if (b.before.layout == Layout::DepthReadOnly && b.after.layout == Layout::Depth) {
+                ++readOnlyToDepth;
+                CHECK(&s == opaqueStep);
+                CHECK((b.before.stages & bit(Stage::Compute)) != 0);
+                CHECK((b.before.stages & bit(Stage::Fixed)) != 0);
+                CHECK((b.before.accesses & bit(Access::DepthWrite)) != 0);
+                CHECK((b.after.accesses & bit(Access::DepthWrite)) != 0);
+            }
+        }
+    }
+    CHECK(depthToReadOnly == 1);
+    CHECK(readOnlyToDepth == 1);
+
+    bool sawHalfWar = false;
+    bool sawResolveWar = false;
+    for (const auto& e : plan.edges) {
+        if (e.to == opaque.index && e.from == halfPass.index)
+            sawHalfWar = true;
+        if (e.to == opaque.index && e.from == resolve.index)
+            sawResolveWar = true;
+    }
+    CHECK(sawHalfWar);
+    CHECK(sawResolveWar);
+}
