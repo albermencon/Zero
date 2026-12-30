@@ -154,7 +154,10 @@ namespace Zero
             const auto& cam = scene->m_impl->camera;
             Mat4 viewProj = cam.proj * cam.view;
             if (sceneIdx == 0)
+            {
                 frame->viewProj = viewProj;
+                frame->depthClear = cam.reverseDepth ? 0.0f : 1.0f;
+            }
 
             frame->sceneRanges[sceneIdx] = { cpuOffset, count, sceneIdx, path };
             frame->cameras[sceneIdx] = cam;
@@ -173,7 +176,7 @@ namespace Zero
 
             if (path == RenderPath::CPUDriven && count > 0)
             {
-                Frustum frustum = Frustum::FromViewProj(viewProj);
+                Frustum frustum = Frustum::FromViewProj(viewProj, cam.reverseDepth);
 
                 m_impl->visibleIndices.resize(count);
                 uint32_t visibleCount = frustum.CullAABBBatch(
@@ -246,7 +249,7 @@ namespace Zero
                         cullDispatch.groupCountZ = 1;
 
                         RHI::CullPushConstants pushData{};
-                        Frustum frustum = Frustum::FromViewProj(viewProj);
+                        Frustum frustum = Frustum::FromViewProj(viewProj, cam.reverseDepth);
                         for (int p = 0; p < 6; ++p)
                         {
                             pushData.frustumPlanes[p * 4 + 0] = frustum.planes[p].a;

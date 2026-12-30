@@ -1333,3 +1333,129 @@ TEST_CASE("Vulkan RenderGraph - rejects out-of-bounds push constant patch")
         fx.SubmitEmpty();
     Renderer::Get().WaitIdle();
 }
+
+TEST_CASE("Vulkan RenderGraph - reverse-Z depth clear and CompareOp::Greater")
+{
+    static_assert(ReverseDepthCompareOp(CompareOp::Less) == CompareOp::Greater);
+    static_assert(ReverseDepthCompareOp(CompareOp::Greater) == CompareOp::Less);
+    static_assert(ReverseDepthCompareOp(CompareOp::LessEqual) == CompareOp::GreaterEqual);
+    static_assert(ReverseDepthCompareOp(CompareOp::GreaterEqual) == CompareOp::LessEqual);
+    static_assert(ReverseDepthCompareOp(CompareOp::Equal) == CompareOp::Equal);
+    static_assert(ReverseDepthCompareOp(CompareOp::Never) == CompareOp::Never);
+    static_assert(ReverseDepthCompareOp(CompareOp::Always) == CompareOp::Always);
+    static_assert(DepthStencilState::Default().depthCompareOp == CompareOp::Less);
+    static_assert(DepthStencilState::DefaultReverseZ().depthCompareOp == CompareOp::Greater);
+    static_assert(DepthStencilState::DefaultReverseZ().depthWriteEnable == true);
+    static_assert(DepthStencilState::ReadOnlyReverseZ().depthCompareOp == CompareOp::Greater);
+    static_assert(DepthStencilState::ReadOnlyReverseZ().depthWriteEnable == false);
+    static_assert(RasterizerState::ShadowMapReverseZ().depthBiasConstant == -RasterizerState::ShadowMap().depthBiasConstant);
+    static_assert(RasterizerState::ShadowMapReverseZ().depthBiasSlopeFactor == -RasterizerState::ShadowMap().depthBiasSlopeFactor);
+
+    RgTestFixture fx(64, 64, "RGReverseZ");
+    auto& ri = RenderInterface::Get();
+
+    GraphicsPipelineDesc desc{};
+    desc.debugName = "RgTestReverseZ";
+    desc.shaders.vertex.spvData = kRgSceneVert;
+    desc.shaders.vertex.spvSize = sizeof(kRgSceneVert);
+    desc.shaders.fragment.spvData = kRgSceneFrag;
+    desc.shaders.fragment.spvSize = sizeof(kRgSceneFrag);
+    desc.rasterizerState.cullMode = CullMode::None;
+    desc.depthStencilState = DepthStencilState::DefaultReverseZ();
+    desc.renderTargetLayout.colorCount = 1;
+    desc.renderTargetLayout.colorFormats[0] = PixelFormat::BGRA8_UNorm_sRGB;
+    desc.renderTargetLayout.depthStencilFormat = PixelFormat::D32_Float;
+    const PipelineHandle revPipe = ri.CreateGraphicsPipeline(desc);
+    fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+    REQUIRE(ri.IsReady(revPipe));
+
+    const auto [fbW, fbH] = fx.window.GetFrameBufferSize();
+    const uint32_t halfW = (fbW + 1) / 2;
+    const uint32_t halfH = (fbH + 1) / 2;
+    ImageDesc hdrDesc = ImageDesc::StorageTarget(halfW, halfH, PixelFormat::RGBA16_Float);
+    hdrDesc.usage = hdrDesc.usage | ImageUsage::CopySrc;
+    TextureHandle hdrTex = ri.CreateTexture(hdrDesc);
+    REQUIRE(hdrTex.IsValid());
+    fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+    REQUIRE(ri.IsReady(hdrTex));
+
+    auto submitWithClear = [&](float depthClear) {
+        ri.ArmFrameCapture();
+        Renderer::Get().RequestFrame();
+        FrameData* frame = SceneManager::Get().BuildFrame(fx.frameIndex++, 0.016f);
+        frame->depthClear = depthClear;
+        RHI::DrawPacket packet{};
+        packet.sortKey = RHI::CreateSortKey(RHI::RenderPass::Opaque, 0, revPipe.GetIndex(), 0, 0.0f);
+        packet.geometryId = 0xFFu;
+        packet.cmdType = static_cast<uint8_t>(RHI::DrawCmdType::Arrays);
+        packet.arrays.vertexCount = 12;
+        frame->drawPackets.push_back(packet);
+
+        auto& g = frame->graph;
+        auto& scene = frame->BeginSceneGraph();
+        auto hdrImg = g.importTexture(hdrTex, Format::RGBA16F, { halfW, halfH, 1 }, false);
+        DepthVisPush dpc{};
+        dpc.hdrScale = 1.0f;
+        Command rayCmd{ .op = Op::Dispatch, .pipeline = fx.depthVisPipe, .constantSize = sizeof(dpc) };
+        std::memcpy(rayCmd.constants.data(), &dpc, sizeof(dpc));
+        auto ray = g.add("ReverseZ DepthVis", rayCmd);
+        g.read(ray, scene.depth, Access::Sample, Stage::Compute);
+        hdrImg = g.write(ray, hdrImg, Access::StorageWrite, Load::Discard, Stage::Compute);
+        g.patch(ray, scene.depth, Binding::SampledIndex, offsetof(DepthVisPush, depthIndex), Stage::Compute);
+        g.patch(ray, hdrImg, Binding::StorageIndex, offsetof(DepthVisPush, outputIndex), Stage::Compute);
+        g.patch(ray, hdrImg, Binding::Width, offsetof(DepthVisPush, outWidth), Stage::Compute);
+        g.patch(ray, hdrImg, Binding::Height, offsetof(DepthVisPush, outHeight), Stage::Compute);
+        g.dispatchCovering(ray, hdrImg, { 8, 8, 1 });
+        g.exportImage(hdrImg);
+
+        Renderer::Get().SubmitFrame(frame);
+        Renderer::Get().WaitIdle();
+        CHECK(ri.GetRenderGraphStats().fallbackCount == 0);
+    };
+
+    // Clear = 0.0: both z=0.25 and z=0.75 pass Greater and background depth is 0.0.
+    {
+        submitWithClear(0.0f);
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0, h = 0;
+        REQUIRE(ri.ReadCapturedFrame(rgba, w, h));
+        const auto leftPx = SampleCaptured(rgba, w, w / 4, h / 2);
+        const auto rightPx = SampleCaptured(rgba, w, (w * 3) / 4, h / 2);
+        CHECK(leftPx.b > leftPx.g + 80);
+        CHECK(rightPx.g > rightPx.b + 80);
+
+        std::vector<uint8_t> bytes;
+        REQUIRE(ri.ReadbackTexture(hdrTex, bytes));
+        const auto leftD = SampleHalfImage(bytes, halfW, halfW / 4, halfH / 2);
+        const auto rightD = SampleHalfImage(bytes, halfW, (halfW * 3) / 4, halfH / 2);
+        const auto bgD = SampleHalfImage(bytes, halfW, halfW / 2, halfH / 2);
+        CHECK(leftD.r == doctest::Approx(0.25f).epsilon(0.05));
+        CHECK(rightD.r == doctest::Approx(0.75f).epsilon(0.05));
+        CHECK(bgD.r == doctest::Approx(0.0f).epsilon(0.02));
+    }
+
+    // Clear = 1.0 (default): both z=0.25 and z=0.75 fail Greater.
+    {
+        submitWithClear(1.0f);
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0, h = 0;
+        REQUIRE(ri.ReadCapturedFrame(rgba, w, h));
+        const auto leftPx = SampleCaptured(rgba, w, w / 4, h / 2);
+        const auto rightPx = SampleCaptured(rgba, w, (w * 3) / 4, h / 2);
+        const auto bgPx = SampleCaptured(rgba, w, w / 2, h / 2);
+        CHECK(leftPx.r == bgPx.r);
+        CHECK(leftPx.g == bgPx.g);
+        CHECK(leftPx.b == bgPx.b);
+        CHECK(rightPx.r == bgPx.r);
+        CHECK(rightPx.g == bgPx.g);
+        CHECK(rightPx.b == bgPx.b);
+    }
+
+    ri.DestroyPipeline(revPipe);
+    ri.DestroyTexture(hdrTex);
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT + 1; ++i)
+        fx.SubmitEmpty();
+    Renderer::Get().WaitIdle();
+}

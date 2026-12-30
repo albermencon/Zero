@@ -16,6 +16,7 @@ namespace Zero
         RVec3 position{};
         float nearPlane = 0.1f;
         float farPlane = 1000.f;
+        bool  reverseDepth = false;
     };
 
     // Scene

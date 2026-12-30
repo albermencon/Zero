@@ -47,6 +47,7 @@ namespace Zero
         float    deltaTime = 0.f;
 
         Mat4     viewProj{};
+        float    depthClear = 1.0f;
         bool     wireframe = false;
 
         // One CameraDesc per active scene — RenderThread derives viewProj locally
@@ -119,6 +120,7 @@ namespace Zero
             dirLights.clear();
             pointLights.clear();
             sceneCount = 0;
+            depthClear = 1.0f;
             ui.Reset();
 #ifdef ZERO_ENABLE_IMGUI_TOOLS
             imguiFrame.Reset();

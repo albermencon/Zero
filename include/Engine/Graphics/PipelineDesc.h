@@ -95,6 +95,14 @@ namespace Zero
             return s;
         }
 
+        [[nodiscard]] static constexpr RasterizerState ShadowMapReverseZ() noexcept
+        {
+            RasterizerState s = ShadowMap();
+            s.depthBiasConstant = -s.depthBiasConstant;
+            s.depthBiasSlopeFactor = -s.depthBiasSlopeFactor;
+            return s;
+        }
+
         [[nodiscard]] static constexpr RasterizerState NoCull()
         {
             RasterizerState s;
@@ -111,6 +119,18 @@ namespace Zero
         StencilOp passOp = StencilOp::Keep;    // both pass
         CompareOp compareOp = CompareOp::Always;
     };
+
+    [[nodiscard]] constexpr CompareOp ReverseDepthCompareOp(CompareOp op) noexcept
+    {
+        switch (op)
+        {
+        case CompareOp::Less:         return CompareOp::Greater;
+        case CompareOp::Greater:      return CompareOp::Less;
+        case CompareOp::LessEqual:    return CompareOp::GreaterEqual;
+        case CompareOp::GreaterEqual: return CompareOp::LessEqual;
+        default:                      return op;
+        }
+    }
 
     struct DepthStencilState
     {
@@ -143,6 +163,21 @@ namespace Zero
         {
             DepthStencilState s;
             s.depthWriteEnable = false;
+            return s;
+        }
+
+        [[nodiscard]] static constexpr DepthStencilState DefaultReverseZ() noexcept
+        {
+            DepthStencilState s;
+            s.depthCompareOp = CompareOp::Greater;
+            return s;
+        }
+
+        [[nodiscard]] static constexpr DepthStencilState ReadOnlyReverseZ() noexcept
+        {
+            DepthStencilState s;
+            s.depthWriteEnable = false;
+            s.depthCompareOp = CompareOp::Greater;
             return s;
         }
 

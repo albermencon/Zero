@@ -106,7 +106,7 @@ namespace Zero
             }
             g.present(color);
         }
-        vk::RenderingAttachmentInfo makeAttachment(const Attachment& a,const std::vector<VulkanDevice::RGPhysical>& resources,bool depth) {
+        vk::RenderingAttachmentInfo makeAttachment(const Attachment& a,const std::vector<VulkanDevice::RGPhysical>& resources,bool depth,float depthClear = 1.0f) {
             vk::RenderingAttachmentInfo info{};
             if(a.resource==Invalid) return info;
             info.imageView=resources[a.resource].view;
@@ -114,7 +114,7 @@ namespace Zero
             info.loadOp=a.load==Load::Clear ? vk::AttachmentLoadOp::eClear : a.load==Load::Preserve ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eDontCare;
             info.storeOp=a.readOnly ? vk::AttachmentStoreOp::eNone : a.store ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare;
             info.clearValue=depth
-                ? vk::ClearValue(vk::ClearDepthStencilValue(1,0))
+                ? vk::ClearValue(vk::ClearDepthStencilValue(depthClear,0))
                 : (resources[a.resource].format == vk::Format::eR32Uint
                     ? vk::ClearValue(vk::ClearColorValue(std::array<uint32_t, 4>{0xFFFFFFFFu, 0u, 0u, 0u}))
                     : vk::ClearValue(vk::ClearColorValue(0.45f,0.68f,0.95f,1.f)));
@@ -616,7 +616,7 @@ namespace Zero
                 flushCoalescedZone();
 #endif
                 computeState = {};
-                auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true);
+                auto color=makeAttachment(step.color,physical,false), depth=makeAttachment(step.depth,physical,true,frame->depthClear);
                 const auto& size=plan.lifetimes[step.color.resource!=Invalid ? step.color.resource : step.depth.resource];
                 vk::Rect2D rect{{0,0},{size.width,size.height}};
                 vk::RenderingInfo info{}; info.renderArea=rect; info.layerCount=1;
