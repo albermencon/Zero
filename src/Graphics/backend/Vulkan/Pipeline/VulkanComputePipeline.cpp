@@ -92,6 +92,11 @@ namespace Zero
         computeInfo.stage = stageInfo;
         computeInfo.layout = *m_pipelineLayout;
 
+        ZERO_CORE_INFO("Created compute pipeline {0} with path {1} and {2} push constants",
+            desc.debugName ? desc.debugName : "<unnamed>",
+            shader.path ? shader.path : "<embedded>",
+            m_pushConstantSize);
+
         m_pipeline = (pipelineCache && **pipelineCache)
             ? vk::raii::Pipeline(m_device->Get(), *pipelineCache, computeInfo)
             : vk::raii::Pipeline(m_device->Get(), nullptr, computeInfo);
