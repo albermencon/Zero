@@ -40,30 +40,70 @@ namespace Zero
             }
         }
 
-        [[nodiscard]] void* AcquireMappedBuffer(BufferHandle handle, uint64_t byteSize, uint64_t offset, uint8_t requiredAccess) noexcept
+        struct MappedBufferLease
+        {
+            BufferMetadata* meta = nullptr;
+            void* ptr = nullptr;
+
+            MappedBufferLease() = default;
+            MappedBufferLease(BufferMetadata* metaIn, void* ptrIn) noexcept
+                : meta(metaIn), ptr(ptrIn)
+            {
+            }
+            MappedBufferLease(const MappedBufferLease&) = delete;
+            MappedBufferLease& operator=(const MappedBufferLease&) = delete;
+            MappedBufferLease(MappedBufferLease&& other) noexcept
+                : meta(std::exchange(other.meta, nullptr)), ptr(std::exchange(other.ptr, nullptr))
+            {
+            }
+            MappedBufferLease& operator=(MappedBufferLease&& other) noexcept
+            {
+                if (this != &other)
+                {
+                    if (meta)
+                        meta->activeHostAccess.fetch_sub(1u, std::memory_order_release);
+                    meta = std::exchange(other.meta, nullptr);
+                    ptr = std::exchange(other.ptr, nullptr);
+                }
+                return *this;
+            }
+            ~MappedBufferLease()
+            {
+                if (meta)
+                    meta->activeHostAccess.fetch_sub(1u, std::memory_order_release);
+            }
+
+            explicit operator bool() const noexcept { return ptr != nullptr; }
+        };
+
+        [[nodiscard]] MappedBufferLease AcquireMappedBuffer(BufferHandle handle, uint64_t byteSize, uint64_t offset, uint8_t requiredAccess) noexcept
         {
             if (!handle.IsValid() || byteSize == 0)
-                return nullptr;
+                return {};
 
             auto& impl = RenderInterfaceImpl::Get();
             const uint32_t idx = handle.GetIndex();
             if (idx == 0 || idx >= impl.bufferMeta.size())
-                return nullptr;
+                return {};
 
             if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
-                return nullptr;
+                return {};
 
-            const auto& meta = impl.bufferMeta[idx];
+            auto& meta = impl.bufferMeta[idx];
+            meta.activeHostAccess.fetch_add(1u, std::memory_order_acq_rel);
+            MappedBufferLease lease{ &meta, nullptr };
+
+            if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
+                return {};
+
             void* ptr = meta.mappedPtr.load(std::memory_order_acquire);
             const uint64_t capacity = meta.byteSize.load(std::memory_order_acquire);
             const uint8_t access = meta.hostAccess.load(std::memory_order_acquire);
             if (!ptr || (access & requiredAccess) == 0 || offset > capacity || byteSize > capacity - offset)
-                return nullptr;
+                return {};
 
-            if (impl.bufferRegistry.GetState(handle) != ResourceState::Ready)
-                return nullptr;
-
-            return static_cast<uint8_t*>(ptr) + offset;
+            lease.ptr = static_cast<uint8_t*>(ptr) + offset;
+            return lease;
         }
 
         template <typename RequestT, typename DescT, typename QueueT>
@@ -609,10 +649,10 @@ namespace Zero
     {
         if (!outData)
             return false;
-        const void* src = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostRead);
-        if (!src)
+        const MappedBufferLease lease = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostRead);
+        if (!lease)
             return false;
-        std::memcpy(outData, src, static_cast<size_t>(byteSize));
+        std::memcpy(outData, lease.ptr, static_cast<size_t>(byteSize));
         return true;
     }
 
@@ -620,10 +660,10 @@ namespace Zero
     {
         if (!data)
             return false;
-        void* dst = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostWrite);
-        if (!dst)
+        const MappedBufferLease lease = AcquireMappedBuffer(handle, byteSize, offset, kBufferHostWrite);
+        if (!lease)
             return false;
-        std::memcpy(dst, data, static_cast<size_t>(byteSize));
+        std::memcpy(lease.ptr, data, static_cast<size_t>(byteSize));
         return true;
     }
 

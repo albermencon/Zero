@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Graphics/backend/Vulkan/VulkanDevice.h"
+#include "Graphics/Renderer/core/GpuEpochTracker.h"
 #include "Graphics/backend/Vulkan/Buffer/VulkanBuffer.h"
 #include "Graphics/backend/Vulkan/Texture/VulkanTexture.h"
 #include "Engine/Graphics/MemoryDomain.h"
@@ -594,9 +595,36 @@ namespace Zero
 
         currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
     }
+    void VulkanDevice::pollCompletedEpochs() noexcept
+    {
+        const uint64_t currentCompleted = m_completedEpoch.load(std::memory_order_relaxed);
+        std::array<bool, MAX_FRAMES_IN_FLIGHT> signaled{};
+        const VkDevice rawDevice = static_cast<VkDevice>(*m_device.Get());
+        const auto vkGetFenceStatusFn = m_device.Get().getDispatcher()->vkGetFenceStatus;
+        for (uint32_t s = 0; s < MAX_FRAMES_IN_FLIGHT; ++s)
+        {
+            const uint64_t epoch = m_frameEpochs[s];
+            if (epoch > currentCompleted)
+            {
+                const VkFence fence = static_cast<VkFence>(*m_syncobjects.GetInFlightFences()[s]);
+                signaled[s] = (vkGetFenceStatusFn(rawDevice, fence) == VK_SUCCESS);
+            }
+            else
+            {
+                signaled[s] = false;
+            }
+        }
+        const uint64_t safe = ComputeSafeCompletedEpoch(currentCompleted, m_frameEpochs, signaled);
+        if (safe > currentCompleted)
+        {
+            m_completedEpoch.store(safe, std::memory_order_release);
+        }
+    }
+
     bool VulkanDevice::BeginFrame()
     {
         ZERO_PROFILE_FUNCTION();
+        pollCompletedEpochs();
 
         PresentModePolicy requestedPolicy = m_Window->GetPresentModePolicy();
         if (m_currentPolicy != requestedPolicy)
@@ -632,7 +660,7 @@ namespace Zero
                 m_SwapChainDirty.store(true, std::memory_order_release);
             return false;
         }
-        m_completedEpoch.store(std::max(m_completedEpoch.load(std::memory_order_relaxed), m_frameEpochs[currentFrame]), std::memory_order_release);
+        pollCompletedEpochs();
 
 #ifdef ZERO_ENABLE_PROFILING
         m_lastFrameTimings.cpuFenceWaitMs = Milliseconds(Clock::now() - frameWait).count();
@@ -829,7 +857,7 @@ namespace Zero
                                                     static_cast<int>(imgWaitResult));
                                     return;
                                 }
-                                m_completedEpoch.store(std::max(completed, imgEpoch), std::memory_order_release);
+                                pollCompletedEpochs();
                             }
                             break;
                         }
@@ -2101,15 +2129,20 @@ namespace Zero
             const auto last = m_bufferStates.find(vkDst->GetHandle());
             if (last != m_bufferStates.end() && last->second.epoch > m_completedEpoch.load(std::memory_order_relaxed))
             {
-                const auto& fence = m_syncobjects.GetInFlightFences()[last->second.slot];
-                const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kFrameFenceTimeoutNs);
-                if (waitResult != vk::Result::eSuccess)
+                pollCompletedEpochs();
+                if (ShouldWaitForBufferSlot(last->second.epoch, last->second.slot,
+                                            m_completedEpoch.load(std::memory_order_relaxed), m_frameEpochs))
                 {
-                    ZERO_CORE_ERROR("VulkanDevice::UpdateBuffer waitForFences failed (VkResult={}); skipping mapped buffer write",
-                                    static_cast<int>(waitResult));
-                    return;
+                    const auto& fence = m_syncobjects.GetInFlightFences()[last->second.slot];
+                    const vk::Result waitResult = m_device.Get().waitForFences(*fence, vk::True, kFrameFenceTimeoutNs);
+                    if (waitResult != vk::Result::eSuccess)
+                    {
+                        ZERO_CORE_ERROR("VulkanDevice::UpdateBuffer waitForFences failed (VkResult={}); skipping mapped buffer write",
+                                        static_cast<int>(waitResult));
+                        return;
+                    }
+                    pollCompletedEpochs();
                 }
-                m_completedEpoch.store(std::max(m_completedEpoch.load(std::memory_order_relaxed), last->second.epoch), std::memory_order_release);
             }
             VmaAllocationInfo allocResult{};
             vmaGetAllocationInfo(m_memoryAllocator.GetAllocator(), vkDst->GetAllocation(), &allocResult);
@@ -2117,12 +2150,6 @@ namespace Zero
             if (allocResult.pMappedData)
             {
                 memcpy(static_cast<uint8_t*>(allocResult.pMappedData) + dstOffset, data, sizeBytes);
-
-                // Direct PCIe write into GPU memory (BAR / ReBAR)    
-                if (vkDst->GetMemoryDomain() == MemoryDomain::CPUtoGPU)
-                {
-                    vmaFlushAllocation(m_memoryAllocator.GetAllocator(), vkDst->GetAllocation(), dstOffset, sizeBytes);
-                }
             }
         }
         else

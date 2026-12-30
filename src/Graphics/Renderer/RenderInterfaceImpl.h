@@ -56,12 +56,14 @@ namespace Zero
         std::atomic<void*> mappedPtr{ nullptr };
         std::atomic<uint64_t> byteSize{ 0 };
         std::atomic<uint8_t> hostAccess{ 0 };
+        std::atomic<uint32_t> activeHostAccess{ 0 };
 
         void Reset() noexcept
         {
             mappedPtr.store(nullptr, std::memory_order_relaxed);
             byteSize.store(0, std::memory_order_relaxed);
             hostAccess.store(0, std::memory_order_relaxed);
+            activeHostAccess.store(0, std::memory_order_relaxed);
         }
     };
 

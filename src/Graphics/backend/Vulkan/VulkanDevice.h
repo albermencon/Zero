@@ -265,6 +265,7 @@ namespace Zero
         std::atomic<uint64_t> m_submittedEpoch{0};
         std::atomic<uint64_t> m_completedEpoch{0};
         uint64_t m_frameEpochs[MAX_FRAMES_IN_FLIGHT]{};
+        void pollCompletedEpochs() noexcept;
         uint64_t m_nextTextureVersion = 1;
         void initBindlessTextures();
         void initPipelineCache();

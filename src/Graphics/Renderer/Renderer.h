@@ -3,6 +3,7 @@
 #include <memory>
 #include <Engine/Core.h>
 #include "Graphics/Renderer/core/Framequeue.h"
+#include "Graphics/Renderer/core/GpuEpochTracker.h"
 #include "Graphics/Renderer/core/RenderQueueCompaction.h"
 #include <Engine/Thread/Thread.h>
 #include <Engine/Thread/Mutex.h>
@@ -68,6 +69,8 @@ namespace Zero
 		void ProcessTextureRequests(bool canStageUploads);
 		void ReclaimRetiredTextures(bool forceDrainAll);
 		void AdvanceRetiredTextureSubmits(bool wasSubmitted);
+		void ReclaimDeferredDestroys(bool forceDrainAll);
+		void AdvanceDeferredDestroySubmits(bool wasSubmitted);
 		void ExecuteRenderCommands();
 
 	private:
@@ -84,12 +87,7 @@ namespace Zero
 		std::atomic<bool> m_hasPendingCommands{false};
 		std::atomic<bool> m_gpuProfilerEnabled{true};
 
-		struct DeferredDestroy {
-			uint32_t handleValue;
-			uint32_t type; // casted from ResourceDestroyRequest::Type
-			uint32_t frameCountdown;
-		};
-		std::vector<DeferredDestroy> m_deferredDestroys;
+		std::vector<DeferredDestroyEntry> m_deferredDestroys;
 
 		struct RetiredTexture {
 			TextureHandle handle{};

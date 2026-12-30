@@ -72,6 +72,7 @@ namespace Zero
 
 			auto& impl = RenderInterfaceImpl::Get();
 			
+			ReclaimDeferredDestroys(true);
 			impl.bufferRegistry.ForEach([this](BufferHandle h, Buffer* b) {
 				if (b) m_backend->DestroyBuffer(b);
 			});
@@ -127,7 +128,11 @@ namespace Zero
 		std::binary_semaphore sem(0);
 		SubmitRenderCommand([this, &sem]() {
 			if (m_backend)
+			{
 				m_backend->OnFinished();
+				ReclaimRetiredTextures(true);
+				ReclaimDeferredDestroys(true);
+			}
 			sem.release();
 		});
 		sem.acquire();
@@ -356,7 +361,9 @@ namespace Zero
 					frame->Clear();
 				ProcessTextureRequests(false);
 				AdvanceRetiredTextureSubmits(false);
+				AdvanceDeferredDestroySubmits(false);
 				ReclaimRetiredTextures(false);
+				ReclaimDeferredDestroys(false);
 				m_queue.FrameConsumed();
 				Thread::Sleep(1);
 #ifdef ZERO_ENABLE_PROFILING
@@ -414,6 +421,7 @@ namespace Zero
 			if (frame) { frame->graph.clear(); frame->sceneGraph = {}; }
 			m_queue.FrameConsumed();
 			AdvanceRetiredTextureSubmits(true);
+			AdvanceDeferredDestroySubmits(true);
 			ZERO_PROFILE_FRAME_NAME("Render");
 #ifdef ZERO_ENABLE_PROFILING
 			accumPostFrameMs = elapsedMs(tPostStart, Clock::now());
@@ -628,52 +636,15 @@ namespace Zero
 
 		for (const auto& req : m_scratchResourceDestroys)
 		{
-			m_deferredDestroys.push_back({ req.handleValue, static_cast<uint32_t>(req.type), MAX_FRAMES_IN_FLIGHT });
+			m_deferredDestroys.push_back(DeferredDestroyEntry{
+				req.handleValue,
+				static_cast<uint32_t>(req.type),
+				MAX_FRAMES_IN_FLIGHT,
+				0u
+			});
 		}
 
-		CompactUnorderedIf(m_deferredDestroys, [&](DeferredDestroy& item) -> bool
-		{
-			if (item.frameCountdown > 0)
-			{
-				item.frameCountdown--;
-				return false;
-			}
-
-			if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Buffer))
-			{
-				BufferHandle handle{ item.handleValue };
-				Buffer* buffer = impl.bufferRegistry.GetBackendResource(handle);
-				if (buffer) m_backend->DestroyBuffer(buffer);
-				const uint32_t idx = handle.GetIndex();
-				if (idx > 0 && idx < impl.bufferMeta.size())
-				{
-					impl.bufferMeta[idx].hostAccess.store(0u, std::memory_order_release);
-					impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
-					impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
-				}
-				impl.bufferRegistry.ReclaimSlot(handle);
-			}
-			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Texture))
-			{
-				TextureHandle handle{ item.handleValue };
-				impl.textureRegistry.ReclaimSlot(handle);
-			}
-			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Pipeline))
-			{
-				PipelineHandle handle{ item.handleValue };
-				Pipeline* pipeline = impl.pipelineRegistry.GetBackendResource(handle);
-				if (pipeline)
-				{
-					if (pipeline->IsCompute())
-						m_backend->DestroyComputePipeline(static_cast<ComputePipeline*>(pipeline));
-					else
-						m_backend->DestroyGraphicsPipeline(static_cast<GraphicsPipeline*>(pipeline));
-				}
-				impl.pipelineRegistry.ReclaimSlot(handle);
-			}
-
-			return true;
-		});
+		ReclaimDeferredDestroys(false);
 
 		m_scratchBufferCreates.clear();
 		m_scratchBufferOps.clear();
@@ -895,6 +866,74 @@ namespace Zero
 			}
 			impl.textureRegistry.ReclaimSlot(r.handle);
 			impl.retiredTexturesPendingFence.fetch_sub(1, std::memory_order_relaxed);
+			return true;
+		});
+	}
+
+	void Renderer::AdvanceDeferredDestroySubmits(bool wasSubmitted)
+	{
+		if (m_deferredDestroys.empty())
+			return;
+
+		(void)wasSubmitted;
+		Zero::AdvanceDeferredDestroySubmits(m_deferredDestroys, m_backend->GetLastSubmittedEpoch());
+	}
+
+	void Renderer::ReclaimDeferredDestroys(bool forceDrainAll)
+	{
+		if (m_deferredDestroys.empty())
+			return;
+
+		auto& impl = RenderInterfaceImpl::Get();
+		const uint64_t completedEpoch = m_backend->GetCompletedGpuEpoch();
+
+		CompactUnorderedIf(m_deferredDestroys, [&](DeferredDestroyEntry& item) -> bool
+		{
+			uint32_t activeHostAccess = 0u;
+			if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Buffer))
+			{
+				BufferHandle handle{ item.handleValue };
+				const uint32_t idx = handle.GetIndex();
+				if (idx > 0 && idx < impl.bufferMeta.size())
+					activeHostAccess = impl.bufferMeta[idx].activeHostAccess.load(std::memory_order_acquire);
+			}
+
+			if (!CanReclaimDeferredDestroy(item, completedEpoch, activeHostAccess, forceDrainAll))
+				return false;
+
+			if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Buffer))
+			{
+				BufferHandle handle{ item.handleValue };
+				Buffer* buffer = impl.bufferRegistry.GetBackendResource(handle);
+				if (buffer) m_backend->DestroyBuffer(buffer);
+				const uint32_t idx = handle.GetIndex();
+				if (idx > 0 && idx < impl.bufferMeta.size())
+				{
+					impl.bufferMeta[idx].hostAccess.store(0u, std::memory_order_release);
+					impl.bufferMeta[idx].mappedPtr.store(nullptr, std::memory_order_release);
+					impl.bufferMeta[idx].byteSize.store(0u, std::memory_order_release);
+				}
+				impl.bufferRegistry.ReclaimSlot(handle);
+			}
+			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Texture))
+			{
+				TextureHandle handle{ item.handleValue };
+				impl.textureRegistry.ReclaimSlot(handle);
+			}
+			else if (item.type == static_cast<uint32_t>(ResourceDestroyRequest::Type::Pipeline))
+			{
+				PipelineHandle handle{ item.handleValue };
+				Pipeline* pipeline = impl.pipelineRegistry.GetBackendResource(handle);
+				if (pipeline)
+				{
+					if (pipeline->IsCompute())
+						m_backend->DestroyComputePipeline(static_cast<ComputePipeline*>(pipeline));
+					else
+						m_backend->DestroyGraphicsPipeline(static_cast<GraphicsPipeline*>(pipeline));
+				}
+				impl.pipelineRegistry.ReclaimSlot(handle);
+			}
+
 			return true;
 		});
 	}
